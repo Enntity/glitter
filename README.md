@@ -1,4 +1,6 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+<p align="center"><img src="docs/assets/banner.gif" alt="Glitter: minimal C++20/CUDA SM121 multi-model inference runtime with dynamic Sparkle plugins for NVIDIA DGX Spark. 1 shared CUDA stream, 1.4 s cold boot, 0 baked-in models." width="100%"></p>
+
 # Glitter
 
 **Minimal C++20/CUDA multi-model inference runtime with dynamic model plugins (*Sparkles*), built for NVIDIA DGX Spark (GB10 / SM121).**

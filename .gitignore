@@ -12,6 +12,7 @@ compile_commands.json
 *.plan
 *.wav
 *.png
+!docs/assets/*.png
 .DS_Store
 __pycache__/
 *.pyc

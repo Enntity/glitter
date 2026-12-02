@@ -1,0 +1,546 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Glitter cards in the Enntity arcade style. Rendered by render_cards.py:
+     ?card=social (1280 x 640), ?card=banner (2172 x 724), or
+     ?card=banner&t=0..1 for the seamless animated README hero (banner.gif). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Glitter cards</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=block" rel="stylesheet">
+<style>
+  :root {
+    --bg: #04050d; --ink: #f6f7ff; --dim: #95a0d8; --cyan: #3ee8ff; --blue: #2f6bff;
+    --pink: #ff4fd8; --violet: #a46bff; --yellow: #ffe23d; --orange: #ff7a1a; --green: #45f59a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: var(--bg); }
+  body { width: var(--w); height: var(--h); overflow: hidden; position: relative; font-family: "Press Start 2P", monospace; color: var(--ink); line-height: 1.25; }
+  #bgfx { position: absolute; inset: 0; }
+  .frame { position: absolute; inset: 18px; border-radius: 30px; border: 5px solid transparent;
+    background: linear-gradient(var(--bg), var(--bg)) padding-box,
+                linear-gradient(var(--border-ang, 120deg), var(--pink), var(--yellow) 28%, var(--cyan) 62%, var(--violet) 86%, var(--pink)) border-box;
+    box-shadow: 0 0 28px rgba(255, 79, 216, 0.38), 0 0 44px rgba(62, 232, 255, 0.30), inset 0 0 46px rgba(164, 107, 255, 0.16); }
+  .frame-inner { position: absolute; inset: 0; border-radius: 26px; overflow: hidden; }
+  #stars { position: absolute; inset: 0; pointer-events: none; }
+  .brand { position: absolute; display: flex; align-items: center; gap: 14px; font-family: "Press Start 2P"; font-weight: 700; letter-spacing: 1px; }
+  .brand svg { display: block; }
+  .title-wrap { position: absolute; }
+  .title { position: relative; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 2px;
+    background-clip: text; -webkit-background-clip: text; color: transparent;
+    background-image: linear-gradient(105deg,
+      #ff4fd8 0%, #ff82e8 14%, #ffe23d 32%, #fff8cc 40%, #3ee8ff 54%, #9c6dff 74%, #ff4fd8 90%, #ffe23d 100%);
+    background-size: 240% 100%;
+    background-position: var(--sheen, 12%) 0%; }
+  .title-shadow { position: absolute; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 2px; color: #36126b; }
+  .title-glow { position: absolute; inset: 0; font-family: "Press Start 2P"; font-weight: 700; line-height: 1; white-space: nowrap; letter-spacing: 2px; color: transparent;
+    -webkit-text-stroke: 2px rgba(255, 255, 255, 0.18); pointer-events: none; }
+  .sub { position: absolute; display: flex; align-items: center; font-weight: 700; letter-spacing: 0.4px; white-space: nowrap; }
+  .sub .sep { display: inline-flex; align-items: center; justify-content: center; margin: 0 0.52em; filter: drop-shadow(0 0 6px rgba(255, 79, 216, 0.85)); }
+  .stats { position: absolute; display: flex; }
+  .stats.col { flex-direction: column; row-gap: var(--rowgap, 34px); }
+  .stats.col .stat { padding: 0 0 0 24px; border-left: 3px solid rgba(255, 79, 216, 0.72); }
+  .stat { padding: 0 var(--gap, 22px); border-left: 3px solid rgba(255, 79, 216, 0.72); }
+  .stat:first-child { padding-left: 0; border-left: 0; }
+  .stat .k { font-family: "Press Start 2P"; font-weight: 700; color: var(--violet); letter-spacing: 0; white-space: nowrap; }
+  .stat .v { font-family: "Press Start 2P"; font-weight: 700; color: var(--yellow); line-height: 1; white-space: nowrap;
+    text-shadow: 0 0 18px rgba(255, 226, 61, 0.58), 4px 4px 0 #6b3200; }
+  .stat .v small { font-size: 0.36em; color: var(--cyan); text-shadow: 0 0 10px rgba(62, 232, 255, 0.55); margin-left: 0.14em; }
+  .stat .n { color: var(--dim); white-space: nowrap; margin-top: 8px; }
+  .feats { position: absolute; display: grid; }
+  .feat { display: flex; align-items: center; gap: 15px; white-space: nowrap; }
+  .feat b { color: var(--cyan); font-weight: 700; }
+  .feat em { font-style: normal; color: var(--pink); font-weight: 700; }
+  .ico { flex: none; border: 3px solid var(--pink); border-radius: 7px; display: grid; place-items: center;
+    background: rgba(255, 79, 216, 0.09);
+    box-shadow: 0 0 12px rgba(255, 79, 216, 0.48), inset 0 0 8px rgba(62, 232, 255, 0.25); }
+  .ico svg { display: block; width: 64%; height: 64%; }
+  .gh { position: absolute; display: flex; align-items: center; gap: 12px; font-weight: 700; color: var(--violet); white-space: nowrap;
+    text-shadow: 0 0 14px rgba(164, 107, 255, 0.55); }
+  .foot { position: absolute; color: #8a94c4; white-space: nowrap; }
+  #viz { position: absolute; }
+  #glints { position: absolute; inset: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="bgfx"></canvas>
+<div class="frame"><div class="frame-inner"><canvas id="stars"></canvas></div></div>
+<div class="brand" id="brand"></div>
+<div class="title-shadow" id="tshadow">Glitter</div>
+<div class="title-wrap" id="title">
+  <div class="title" id="tface">Glitter</div>
+  <div class="title-glow" aria-hidden="true">Glitter</div>
+</div>
+<div class="sub" id="sub">
+  <span>SM121 Multi-Model Runtime</span>
+  <span class="sep"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 0L9.8 6.2L16 8L9.8 9.8L8 16L6.2 9.8L0 8L6.2 6.2Z" fill="#ff4fd8"/><rect x="7" y="7" width="2" height="2" fill="#fff"/></svg></span>
+  <span>Sparkles SDK</span>
+  <span class="sep"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 0L9.8 6.2L16 8L9.8 9.8L8 16L6.2 9.8L0 8L6.2 6.2Z" fill="#ffe23d"/><rect x="7" y="7" width="2" height="2" fill="#fff"/></svg></span>
+  <span>DGX Spark</span>
+</div>
+<div class="stats" id="stats">
+  <div class="stat"><div class="k">Shared context</div><div class="v">1<small>stream</small></div><div class="n">N models · 1 GPU</div></div>
+  <div class="stat"><div class="k">Cold boot</div><div class="v">1.4<small>s</small></div><div class="n">16 GiB .glit pack</div></div>
+  <div class="stat"><div class="k">Core runtime</div><div class="v">0<small>models</small></div><div class="n">pure dlopen() ABI</div></div>
+</div>
+<div class="feats" id="feats">
+  <div class="feat">
+    <div class="ico" style="border-color:#ff4fd8">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <path d="M7 1h2v4h1v1h1v1h4v2h-4v1h-1v1H9v4H7v-4H6v-1H5V9H1V7h4V6h1V5h1V1z" fill="#ffe23d"/>
+        <rect x="7" y="7" width="2" height="2" fill="#ffffff"/>
+      </svg>
+    </div>
+    <span>Dynamic <em>Sparkle</em> plugins — install <b>only what you run</b></span>
+  </div>
+  <div class="feat">
+    <div class="ico" style="border-color:#3ee8ff;box-shadow:0 0 12px rgba(62,232,255,0.48),inset 0 0 8px rgba(164,107,255,0.28)">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <polygon points="8,1 15,5 8,9 1,5" fill="#3ee8ff"/>
+        <polygon points="8,3 12,5 8,7 4,5" fill="#060816"/>
+        <path d="M2 8.5L8 12l6-3.5v2L8 14l-6-3.5z" fill="#a46bff"/>
+        <path d="M2 11.5L8 15l6-3.5v1.6L8 16l-6-2.9z" fill="#ff4fd8"/>
+      </svg>
+    </div>
+    <span>Shared <b>WeightArena · KvPagePool · TensorBus</b> in UMA</span>
+  </div>
+  <div class="feat">
+    <div class="ico" style="border-color:#a46bff;box-shadow:0 0 12px rgba(164,107,255,0.52),inset 0 0 8px rgba(69,245,154,0.22)">
+      <svg viewBox="0 0 16 16" shape-rendering="crispEdges">
+        <polygon points="9,1 3,9 7.5,9 6,15 13,7 8.5,7" fill="#45f59a"/>
+        <polygon points="8.5,3 5,8 8,8 7.3,12 11,8 8,8" fill="#ffe23d"/>
+      </svg>
+    </div>
+    <span>Deadline <b>QuantumScheduler</b> + CMake <b>find_package(Glitter)</b></span>
+  </div>
+</div>
+<canvas id="viz"></canvas>
+<div class="gh" id="gh"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>github.com/Enntity/glitter</span></div>
+<div class="foot" id="foot">C++20 · CUDA SM121 · Apache-2.0 · v0.2.0</div>
+<canvas id="glints"></canvas>
+<script>
+const P = new URLSearchParams(location.search);
+const CARD = P.get("card") || "social";
+const T = parseFloat(P.get("t") ?? "0.04"); // 0..1 seamless animation phase
+
+const L = {
+  social: {
+    w: 1280, h: 640,
+    brand: [58, 48, 19],
+    title: [58, 106, 80],
+    sub: [60, 218, 13.5],
+    stats: [60, 282, 11.5, 42, 10.5], statsCol: false, gap: 20,
+    feats: [60, 444, 12.2, 46, 30],
+    viz: [828, 36, 412, 504],
+    gh: [868, 570, 12, 22],
+    foot: null,
+  },
+  banner: {
+    w: 2172, h: 724,
+    brand: [82, 58, 25],
+    title: [80, 140, 104],
+    sub: [84, 290, 20],
+    stats: [1222, 76, 17, 56, 14.5], statsCol: true, rowgap: 38,
+    feats: [84, 378, 18.2, 66, 42],
+    viz: [1626, 46, 488, 540],
+    gh: [1484, 634, 19, 30],
+    foot: [84, 640, 16],
+  },
+}[CARD];
+
+document.body.style.setProperty("--w", `${L.w}px`);
+document.body.style.setProperty("--h", `${L.h}px`);
+document.body.style.setProperty("--border-ang", `${115 + Math.sin(T * Math.PI * 2) * 35}deg`);
+document.body.style.setProperty("--sheen", `${(8 + T * 100) % 100}%`);
+
+const at = (id, x, y) => Object.assign(document.getElementById(id).style, { left: `${x}px`, top: `${y}px` });
+
+// Enntity mark (matches SparkScore & SparkLing sibling cards).
+const brand = document.getElementById("brand");
+const bs = L.brand[2];
+brand.innerHTML = `<svg width="${bs * 1.2}" height="${bs * 1.2}" viewBox="0 0 48 48" fill="none" stroke="#fff" stroke-width="5">
+  <circle cx="24" cy="24" r="20"/><circle cx="24" cy="19" r="7"/><path d="M10.5 38.5c3-6.5 8-9.5 13.5-9.5s10.5 3 13.5 9.5"/></svg><span style="font-size:${bs}px">ENNTITY</span>`;
+at("brand", L.brand[0], L.brand[1]);
+
+const title = document.getElementById("title"), ts = document.getElementById("tshadow");
+title.style.fontSize = ts.style.fontSize = `${L.title[2]}px`;
+at("title", L.title[0], L.title[1]);
+at("tshadow", L.title[0] + L.title[2] * 0.055, L.title[1] + L.title[2] * 0.075);
+title.style.filter = "drop-shadow(0 0 22px rgba(255, 79, 216, 0.44)) drop-shadow(0 0 12px rgba(62, 232, 255, 0.36))";
+
+const subEl = document.getElementById("sub");
+subEl.style.fontSize = `${L.sub[2]}px`;
+subEl.querySelectorAll(".sep svg").forEach((s) => {
+  const sz = Math.round(L.sub[2] * 0.85);
+  s.setAttribute("width", sz);
+  s.setAttribute("height", sz);
+});
+at("sub", L.sub[0], L.sub[1]);
+
+const st = document.getElementById("stats");
+at("stats", L.stats[0], L.stats[1]);
+if (L.statsCol) { st.classList.add("col"); st.style.setProperty("--rowgap", `${L.rowgap}px`); }
+if (L.gap) st.style.setProperty("--gap", `${L.gap}px`);
+st.querySelectorAll(".k").forEach((e) => (e.style.fontSize = `${L.stats[2]}px`));
+st.querySelectorAll(".v").forEach((e) => { e.style.fontSize = `${L.stats[3]}px`; e.style.marginTop = `${L.stats[3] * 0.16}px`; });
+st.querySelectorAll(".n").forEach((e) => (e.style.fontSize = `${L.stats[4]}px`));
+
+const fe = document.getElementById("feats");
+at("feats", L.feats[0], L.feats[1]);
+fe.style.fontSize = `${L.feats[2]}px`;
+fe.style.rowGap = `${L.feats[3] - L.feats[4]}px`;
+fe.querySelectorAll(".ico").forEach((e) => { e.style.width = e.style.height = `${L.feats[4]}px`; });
+
+const gh = document.getElementById("gh");
+at("gh", L.gh[0], L.gh[1]);
+gh.style.fontSize = `${L.gh[2]}px`;
+gh.querySelector("svg").setAttribute("width", L.gh[3]);
+gh.querySelector("svg").setAttribute("height", L.gh[3]);
+
+const foot = document.getElementById("foot");
+if (L.foot) { at("foot", L.foot[0], L.foot[1]); foot.style.fontSize = `${L.foot[2]}px`; } else foot.remove();
+
+// Helper: crisp arcade 4-point sparkle burst
+function drawSparkleStar(ctx, x, y, r, color, alpha, rot = 0) {
+  if (alpha <= 0.02 || r <= 0.5) return;
+  ctx.save();
+  ctx.translate(x, y);
+  if (rot) ctx.rotate(rot);
+  ctx.globalAlpha = Math.min(1, alpha);
+
+  const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 1.45);
+  grad.addColorStop(0, color);
+  grad.addColorStop(0.35, color + "88");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 1.45, 0, Math.PI * 2);
+  ctx.fill();
+
+  const w = Math.max(1.2, r * 0.22);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, -r);
+  ctx.lineTo(w, -w);
+  ctx.lineTo(r, 0);
+  ctx.lineTo(w, w);
+  ctx.lineTo(0, r);
+  ctx.lineTo(-w, w);
+  ctx.lineTo(-r, 0);
+  ctx.lineTo(-w, -w);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#ffffff";
+  const c = Math.max(1.2, r * 0.24);
+  ctx.fillRect(-c, -c, c * 2, c * 2);
+  ctx.restore();
+}
+
+// 1. Cosmic background + twinkling iridescent glitter starfield
+const bgcv = document.getElementById("bgfx");
+bgcv.width = L.w; bgcv.height = L.h;
+const bg = bgcv.getContext("2d");
+bg.fillStyle = "#04050d";
+bg.fillRect(0, 0, L.w, L.h);
+
+const stcv = document.getElementById("stars");
+stcv.width = L.w - 36; stcv.height = L.h - 36;
+const sg = stcv.getContext("2d");
+
+const [vx, vy, vw, vh] = L.viz;
+const neb1 = sg.createRadialGradient(vx + vw * 0.5 - 18, vy + vh * 0.45 - 18, 12, vx + vw * 0.5 - 18, vy + vh * 0.45 - 18, vw * 0.92);
+neb1.addColorStop(0, "rgba(255, 79, 216, 0.18)");
+neb1.addColorStop(0.42, "rgba(62, 232, 255, 0.11)");
+neb1.addColorStop(0.76, "rgba(164, 107, 255, 0.05)");
+neb1.addColorStop(1, "rgba(4, 5, 13, 0)");
+sg.fillStyle = neb1;
+sg.fillRect(0, 0, stcv.width, stcv.height);
+
+const neb2 = sg.createRadialGradient(L.title[0] + 240, L.title[1] + 28, 10, L.title[0] + 240, L.title[1] + 28, 440);
+neb2.addColorStop(0, "rgba(255, 79, 216, 0.13)");
+neb2.addColorStop(0.55, "rgba(62, 232, 255, 0.06)");
+neb2.addColorStop(1, "rgba(4, 5, 13, 0)");
+sg.fillStyle = neb2;
+sg.fillRect(0, 0, stcv.width, stcv.height);
+
+let seed = 42;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const palette = ["#ffe23d", "#3ee8ff", "#ff4fd8", "#a46bff", "#45f59a", "#ffffff"];
+const nStars = Math.floor((stcv.width * stcv.height) / 2900);
+for (let i = 0; i < nStars; i++) {
+  const x = rnd() * stcv.width;
+  const y = rnd() * stcv.height;
+  const r = rnd();
+  const phase = rnd() * Math.PI * 2;
+  const freq = rnd() > 0.62 ? 2 : 1;
+  const tw = 0.36 + 0.64 * Math.pow(0.5 + 0.5 * Math.sin(T * Math.PI * 2 * freq + phase), 2);
+  const col = r > 0.68 ? palette[Math.floor(rnd() * 5)] : "#ffffff";
+  if (r > 0.94) {
+    drawSparkleStar(sg, x, y, 5 + rnd() * 7, col, tw * 0.92);
+  } else {
+    sg.globalAlpha = tw * (r > 0.7 ? 0.95 : 0.65);
+    sg.fillStyle = col;
+    const s = r > 0.86 ? 4 : r > 0.56 ? 3 : 2;
+    sg.fillRect(Math.round(x), Math.round(y), s, s);
+  }
+}
+sg.globalAlpha = 1;
+
+// 2. Centerpiece 3D Neon Wireframe Glitter Prism + Orbiting Modular Sparkle Plugins
+const vcv = document.getElementById("viz");
+Object.assign(vcv.style, { left: `${vx}px`, top: `${vy}px` });
+vcv.width = vw; vcv.height = vh;
+const ctx = vcv.getContext("2d");
+
+const cx = vw * 0.50;
+const cy = vh * 0.45;
+const R = Math.min(vw, vh) * 0.285;
+
+// Holographic arcade pedestal rings underneath the floating crystal
+ctx.save();
+const pedY = cy + R * 1.48;
+for (let k = 0; k < 3; k++) {
+  const rx = R * (0.48 + k * 0.34);
+  const ry = rx * 0.24;
+  ctx.beginPath();
+  ctx.ellipse(cx, pedY, rx, ry, 0, 0, Math.PI * 2);
+  ctx.strokeStyle = k === 0 ? "rgba(62, 232, 255, 0.45)" : k === 1 ? "rgba(255, 79, 216, 0.30)" : "rgba(164, 107, 255, 0.18)";
+  ctx.lineWidth = k === 0 ? 1.8 : 1.1;
+  ctx.stroke();
+}
+// Tilted orbital tracks around the prism
+const ringTilt = 0.36;
+for (let k = 0; k < 3; k++) {
+  const rr = R * (1.36 + k * 0.17);
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rr, rr * ringTilt, -0.24 + k * 0.24, 0, Math.PI * 2);
+  ctx.strokeStyle = k === 0 ? "rgba(62, 232, 255, 0.30)" : k === 1 ? "rgba(255, 79, 216, 0.24)" : "rgba(164, 107, 255, 0.18)";
+  ctx.lineWidth = k === 0 ? 1.6 : 1.1;
+  ctx.setLineDash(k === 1 ? [6, 6] : []);
+  ctx.stroke();
+}
+ctx.setLineDash([]);
+ctx.restore();
+
+// 3D Cut-Diamond Glitter Prism (4-fold symmetric -> rotating 90 deg = exact seamless loop)
+const angY = T * (Math.PI / 2) + 0.34;
+const angX = 0.26 + Math.sin(T * Math.PI * 2) * 0.06;
+
+function rot3(p) {
+  let [x, y, z] = p;
+  const cy1 = Math.cos(angY), sy1 = Math.sin(angY);
+  const x1 = x * cy1 + z * sy1;
+  const z1 = -x * sy1 + z * cy1;
+  const cx1 = Math.cos(angX), sx1 = Math.sin(angX);
+  const y2 = y * cx1 - z1 * sx1;
+  const z2 = y * sx1 + z1 * cx1;
+  return [x1, y2, z2];
+}
+function proj(p) {
+  const d = 4.4;
+  const sc = d / (d - p[2] * 0.42);
+  return [cx + p[0] * R * sc, cy + p[1] * R * sc, p[2], sc];
+}
+
+const V_RAW = [
+  [0, -1.24, 0],
+  [0.72, -0.34, 0], [0, -0.34, 0.72], [-0.72, -0.34, 0], [0, -0.34, -0.72],
+  [0.64, 0.34, 0.64], [-0.64, 0.34, 0.64], [-0.64, 0.34, -0.64], [0.64, 0.34, -0.64],
+  [0, 1.24, 0],
+];
+const V3 = V_RAW.map(rot3);
+const VP = V3.map(proj);
+
+const FACES = [
+  [0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1],
+  [1, 5, 2], [2, 5, 6], [2, 6, 3], [3, 6, 7],
+  [3, 7, 4], [4, 7, 8], [4, 8, 1], [1, 8, 5],
+  [9, 6, 5], [9, 7, 6], [9, 8, 7], [9, 5, 8],
+];
+
+// 4 modular Sparkle plugin gems on two counter-tilted 3D orbital rings (180 deg apart per ring ->
+// clean 4-quadrant symmetry at hero phase T=0.04 and zero collisions across the full 360 deg loop)
+const SPARKLES = [
+  { name: "sparkscore", color: "#ffe23d", orbitR: 1.56, yTilt:  0.64, phase: 0.06 },
+  { name: "qwen.so",    color: "#3ee8ff", orbitR: 1.56, yTilt:  0.64, phase: 0.56 },
+  { name: "custom.so",  color: "#45f59a", orbitR: 1.52, yTilt: -0.60, phase: 0.92 },
+  { name: "vision.so",  color: "#ff4fd8", orbitR: 1.52, yTilt: -0.60, phase: 0.42 },
+];
+
+const satStates = SPARKLES.map((sp) => {
+  const th = (T + sp.phase) * Math.PI * 2;
+  const ox = Math.cos(th) * sp.orbitR;
+  const oz = Math.sin(th) * sp.orbitR;
+  const oy = Math.cos(th) * sp.yTilt;
+  const [sx, sy, sz, sc] = proj([ox, oy, oz]);
+  return { ...sp, sx, sy, sz, sc, th };
+});
+
+function drawSatellite(s) {
+  ctx.save();
+  const pulse = 0.58 + 0.42 * Math.sin(T * Math.PI * 2 * 2 + s.phase * 12);
+  const beam = ctx.createLinearGradient(cx, cy, s.sx, s.sy);
+  beam.addColorStop(0, "rgba(255, 255, 255, 0.58)");
+  beam.addColorStop(0.45, s.color + "aa");
+  beam.addColorStop(1, s.color + "ee");
+  ctx.strokeStyle = beam;
+  ctx.lineWidth = (s.sz > 0 ? 2.2 : 1.4) * s.sc;
+  ctx.globalAlpha = (s.sz > 0 ? 0.78 : 0.42) * pulse;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(s.sx, s.sy);
+  ctx.stroke();
+
+  // Data packet pulse along tether
+  const u = (T * 2 + s.phase) % 1;
+  const px = cx + (s.sx - cx) * u, py = cy + (s.sy - cy) * u;
+  ctx.globalAlpha = s.sz > 0 ? 0.96 : 0.50;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(px - 2.2, py - 2.2, 4.4, 4.4);
+
+  const gemR = (CARD === "banner" ? 18 : 15) * s.sc;
+  drawSparkleStar(ctx, s.sx, s.sy, gemR, s.color, s.sz > 0 ? 1.0 : 0.72);
+
+  const fs = Math.round((CARD === "banner" ? 11.5 : 9.2) * Math.min(1.08, Math.max(0.84, s.sc)));
+  ctx.font = `700 ${fs}px "Press Start 2P", monospace`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  const tw = ctx.measureText(s.name).width;
+  const padX = 7, padY = 4;
+  const ly = s.sy + gemR * 0.80;
+  ctx.globalAlpha = s.sz > 0 ? 0.95 : 0.74;
+  ctx.fillStyle = "#060816";
+  ctx.strokeStyle = s.color;
+  ctx.lineWidth = 1.7;
+  const rx = Math.max(4, Math.min(vw - tw - padX * 2 - 4, s.sx - tw / 2 - padX));
+  const ry = ly - padY, rw = tw + padX * 2, rh = fs + padY * 2;
+  ctx.beginPath();
+  ctx.roundRect(rx, ry, rw, rh, 4);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = "#f6f7ff";
+  ctx.fillText(s.name, rx + rw / 2, ly + 1);
+  ctx.restore();
+}
+
+// Back satellites first
+satStates.filter((s) => s.sz < 0).sort((a, b) => a.sz - b.sz).forEach(drawSatellite);
+
+// Painter-sorted translucent holographic crystal facets
+const sortedFaces = FACES.map((f, idx) => {
+  const a = V3[f[0]], b = V3[f[1]], c = V3[f[2]];
+  const avgZ = (a[2] + b[2] + c[2]) / 3;
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx1 = c[0] - a[0], vy1 = c[1] - a[1], vz1 = c[2] - a[2];
+  const nx = uy * vz1 - uz * vy1, ny = uz * vx1 - ux * vz1, nz = ux * vy1 - uy * vx1;
+  const nl = Math.hypot(nx, ny, nz) || 1;
+  const light = Math.max(0, (nx / nl) * 0.45 + (ny / nl) * -0.55 + (nz / nl) * 0.70);
+  return { f, avgZ, light, idx };
+}).sort((a, b) => a.avgZ - b.avgZ);
+
+const coreGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, R * 0.98);
+coreGrad.addColorStop(0, "rgba(255, 255, 255, 0.88)");
+coreGrad.addColorStop(0.24, "rgba(255, 79, 216, 0.44)");
+coreGrad.addColorStop(0.56, "rgba(62, 232, 255, 0.22)");
+coreGrad.addColorStop(1, "rgba(4, 5, 13, 0)");
+ctx.fillStyle = coreGrad;
+ctx.beginPath();
+ctx.arc(cx, cy, R * 0.98, 0, Math.PI * 2);
+ctx.fill();
+
+for (const { f, avgZ, light, idx } of sortedFaces) {
+  const p0 = VP[f[0]], p1 = VP[f[1]], p2 = VP[f[2]];
+  ctx.beginPath();
+  ctx.moveTo(p0[0], p0[1]);
+  ctx.lineTo(p1[0], p1[1]);
+  ctx.lineTo(p2[0], p2[1]);
+  ctx.closePath();
+
+  const front = avgZ >= -0.05;
+  const tint = idx % 3 === 0 ? [255, 79, 216] : idx % 3 === 1 ? [62, 232, 255] : [164, 107, 255];
+  const fillAlpha = front ? 0.14 + light * 0.24 : 0.05;
+  ctx.fillStyle = `rgba(${tint[0]},${tint[1]},${tint[2]},${fillAlpha.toFixed(3)})`;
+  ctx.fill();
+
+  ctx.save();
+  ctx.shadowColor = front ? (idx % 2 === 0 ? "#3ee8ff" : "#ff4fd8") : "#a46bff";
+  ctx.shadowBlur = front ? 12 : 4;
+  ctx.strokeStyle = front
+    ? (light > 0.65 ? "#fff6c2" : idx % 2 === 0 ? "#7cf3ff" : "#ff8be8")
+    : "rgba(164, 107, 255, 0.42)";
+  ctx.lineWidth = front ? 2.2 : 1.1;
+  ctx.stroke();
+  ctx.restore();
+}
+
+const corePulse = 0.78 + 0.22 * Math.sin(T * Math.PI * 2 * 2);
+drawSparkleStar(ctx, cx, cy, R * 0.35 * corePulse, "#ffe23d", 0.96, T * Math.PI * 0.5);
+drawSparkleStar(ctx, VP[0][0], VP[0][1], R * 0.20, "#ffffff", 0.96);
+drawSparkleStar(ctx, VP[9][0], VP[9][1], R * 0.16, "#3ee8ff", 0.88);
+
+// Front satellites on top of crystal
+satStates.filter((s) => s.sz >= 0).sort((a, b) => a.sz - b.sz).forEach(drawSatellite);
+
+// Subtle pixel glitter confetti drifting near prism
+let gseed = 1337;
+const grnd = () => ((gseed = (gseed * 16807) % 2147483647) / 2147483647);
+for (let i = 0; i < 38; i++) {
+  const a0 = grnd() * Math.PI * 2;
+  const rad = R * (0.48 + grnd() * 1.18);
+  const a = a0 + T * Math.PI * 2 * (grnd() > 0.5 ? 1 : -1) * 0.25;
+  const px = cx + Math.cos(a) * rad;
+  const py = cy + Math.sin(a) * rad * 0.88 + Math.sin(T * Math.PI * 2 + i) * 5;
+  const tw = Math.pow(0.5 + 0.5 * Math.sin(T * Math.PI * 2 * 2 + i * 1.7), 3);
+  if (tw > 0.22) {
+    ctx.globalAlpha = tw;
+    ctx.fillStyle = palette[i % palette.length];
+    const sz = tw > 0.78 ? 4 : 2.5;
+    ctx.fillRect(Math.round(px), Math.round(py), sz, sz);
+  }
+}
+ctx.globalAlpha = 1;
+
+// 3. Foreground pixel sparkle glints popping off the "Glitter" title!
+const gcv = document.getElementById("glints");
+gcv.width = L.w; gcv.height = L.h;
+const gg = gcv.getContext("2d");
+
+document.fonts.ready.then(() => {
+  const tb = document.getElementById("title").getBoundingClientRect();
+  const titleGlints = [
+    { x: tb.left - 10,                 y: tb.top + 8,              r: CARD === "banner" ? 28 : 21, col: "#ffe23d", ph: 0.00 },
+    { x: tb.left + tb.width * 0.33,    y: tb.top - 5,              r: CARD === "banner" ? 23 : 18, col: "#3ee8ff", ph: 0.25 },
+    { x: tb.left + tb.width * 0.74,    y: tb.top + tb.height - 6,  r: CARD === "banner" ? 22 : 17, col: "#ff4fd8", ph: 0.50 },
+    { x: tb.right + 12,                y: tb.top + 8,              r: CARD === "banner" ? 30 : 22, col: "#ffffff", ph: 0.75 },
+    { x: tb.left + tb.width * 0.14,    y: tb.bottom - 2,           r: CARD === "banner" ? 16 : 12, col: "#45f59a", ph: 0.40 },
+  ];
+  for (const s of titleGlints) {
+    const wave = 0.42 + 0.58 * Math.pow(0.5 + 0.5 * Math.sin((T + s.ph) * Math.PI * 2), 2);
+    drawSparkleStar(gg, s.x, s.y, s.r * wave, s.col, 0.58 + 0.42 * wave);
+  }
+
+  // Overlap & frame-bounds self-check
+  const ids = ["brand", "title", "sub", "stats", "feats", "viz", "gh", "foot"].filter((i) => document.getElementById(i));
+  const box = (i) => document.getElementById(i).getBoundingClientRect();
+  const inner = { left: 30, top: 30, right: L.w - 30, bottom: L.h - 30 };
+  const bad = [];
+  for (const i of ids) {
+    const r = box(i);
+    if (r.left < inner.left || r.top < inner.top || r.right > inner.right || r.bottom > inner.bottom) {
+      bad.push(`${i} outside frame (${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)})`);
+    }
+  }
+  for (let a = 0; a < ids.length; a++) for (let b = a + 1; b < ids.length; b++) {
+    const p = box(ids[a]), q = box(ids[b]);
+    if (p.left < q.right - 2 && q.left < p.right - 2 && p.top < q.bottom - 2 && q.top < p.bottom - 2) {
+      bad.push(`${ids[a]} overlaps ${ids[b]}`);
+    }
+  }
+  document.body.dataset.problems = bad.join("; ");
+  document.body.dataset.ready = "1";
+});
+</script>
+</body>
+</html>
