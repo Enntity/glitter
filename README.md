@@ -16,6 +16,8 @@ Glitter runs any combination of models that fit in unified memory inside one pro
   3. **Shared `Scratchpad` + zero-copy `TensorBus`:** Single transient activation arena and direct in-process tensor handoff.
 - **Deadline-aware `QuantumScheduler` & cooperative GPU preemption:** `PriorityGpuLock` + `GpuYieldHook` let Hard-RT audio/video workloads share one GB10 stream cleanly alongside background LLMs and scorers.
 
+<p align="center"><img src="docs/assets/glitter-meme.gif" alt="How do you run N models on 1 GPU? Glitter — just dlopen() the Sparkles." width="78%"></p>
+
 ## Ecosystem
 
 - **[SparkScore](https://github.com/Enntity/sparkscore)** — First public out-of-tree Glitter Sparkle (`sparkle/libglitter_sparkle_sparkscore.so`): typed, calibrated System One decisions from `d3-ultra` 27B NVFP4 + native 27-layer ViT vision + UMA/NVMe FP8 pack store (`107 ms` JevBench p50, `1.4 s` boot, `58+` photos/s re-sort on one DGX Spark).
