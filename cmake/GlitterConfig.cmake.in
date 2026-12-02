@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+include(GNUInstallDirs)
+find_dependency(Threads)
+
+set(GLITTER_HAS_CUDA "@GLITTER_ENABLE_CUDA@")
+set(GLITTER_CUDA_ARCH_NUM "@GLITTER_CUDA_ARCH_NUM@")
+set(GLITTER_HAS_TRT "@GLITTER_ENABLE_TRT@")
+set(GLITTER_SPARKLE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/glitter/sparkles")
+
+if(GLITTER_HAS_CUDA)
+  find_dependency(CUDAToolkit)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/GlitterTargets.cmake")
+
+# Helper for out-of-tree Sparkle plugins built against an installed Glitter SDK.
+# Usage:
+#   find_package(Glitter REQUIRED)
+#   glitter_add_external_sparkle(my_model [IEEE_CUDA|STRICT_CUDA] src1.cpp kern.cu ...)
+function(glitter_add_external_sparkle arch_name)
+  set(options STRICT_CUDA IEEE_CUDA)
+  cmake_parse_arguments(ARG "${options}" "" "" ${ARGN})
+  set(tgt "glitter_sparkle_${arch_name}")
+  add_library(${tgt} SHARED ${ARG_UNPARSED_ARGUMENTS})
+  target_compile_features(${tgt} PRIVATE cxx_std_20)
+  set_target_properties(${tgt} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(${tgt} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -O3 -fno-rtti>
+  )
+  target_link_libraries(${tgt} PRIVATE Glitter::runtime)
+  if(GLITTER_HAS_CUDA)
+    set_target_properties(${tgt} PROPERTIES
+      CUDA_STANDARD 20
+      CUDA_STANDARD_REQUIRED ON
+      CUDA_ARCHITECTURES OFF
+      CUDA_RUNTIME_LIBRARY Shared
+    )
+    set(_arch "${GLITTER_CUDA_ARCH_NUM}")
+    if(DEFINED GLITTER_CUDA_ARCH AND NOT GLITTER_CUDA_ARCH STREQUAL "")
+      string(REGEX REPLACE "^sm_" "" _arch "${GLITTER_CUDA_ARCH}")
+    endif()
+    if(ARG_STRICT_CUDA)
+      set(_math --fmad=false)
+    elseif(ARG_IEEE_CUDA)
+      set(_math --fmad=true)
+    else()
+      set(_math --use_fast_math)
+    endif()
+    target_compile_options(${tgt} PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:
+        -gencode=arch=compute_${_arch},code=sm_${_arch}
+        -O3
+        ${_math}
+        --expt-relaxed-constexpr
+        --threads=0
+        -lineinfo
+        -Xcompiler=-O3,-Wall,-Wextra,-fPIC
+      >
+    )
+  endif()
+  if(APPLE)
+    set(_rpath "@loader_path/../..")
+  else()
+    set(_rpath "\$ORIGIN/../..")
+  endif()
+  set_target_properties(${tgt} PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sparkles"
+    BUILD_RPATH "${_rpath}"
+    INSTALL_RPATH "${_rpath}"
+  )
+endfunction()
+
+check_required_components(Glitter)
