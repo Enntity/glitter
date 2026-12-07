@@ -2071,7 +2071,7 @@ void handle_client(int fd, LiveEngineState* st) {
     const std::string lat_b64 =
         b64_encode(reinterpret_cast<const std::uint8_t*>(lat_bin.data()), lat_bin.size());
     std::ostringstream resp;
-    resp << "{\"ok\":true,\"shape\":[16,5,64,64],\"dtype\":\"BF16\",\"encode_ms\":" << enc_ms
+    resp << "{\"ok\":true,\"shape\":[128,5,16,16],\"dtype\":\"BF16\",\"encode_ms\":" << enc_ms
          << ",\"bytes\":" << lat_bin.size() << ",\"latent_b64\":\"" << lat_b64 << "\"}";
     send_json(fd, 200, resp.str());
     ::close(fd);

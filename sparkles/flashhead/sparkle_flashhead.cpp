@@ -589,7 +589,7 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     }
     if (json_out) {
       std::ostringstream ss;
-      ss << "{\"ok\":true,\"shape\":[16,5,64,64],\"dtype\":\"BF16\",\"encode_ms\":" << enc_ms
+      ss << "{\"ok\":true,\"shape\":[128,5,16,16],\"dtype\":\"BF16\",\"encode_ms\":" << enc_ms
          << ",\"bytes\":" << (anchor_bf16.size() * sizeof(std::uint16_t)) << "}";
       *json_out = ss.str();
     }
