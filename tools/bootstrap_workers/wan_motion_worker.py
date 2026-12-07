@@ -69,9 +69,21 @@ def main() -> int:
     first_img = Image.open(args.first_frame).convert("RGB").resize((args.size, args.size), Image.LANCZOS)
     last_img = Image.open(args.last_frame).convert("RGB").resize((args.size, args.size), Image.LANCZOS)
 
-    vae = AutoencoderKLWan.from_pretrained(args.model, subfolder="vae", torch_dtype=torch.float32)
-    pipe = WanImageToVideoPipeline.from_pretrained(args.model, vae=vae, torch_dtype=dtype)
-    pipe.to(device)
+    try:
+        vae = AutoencoderKLWan.from_pretrained(args.model, subfolder="vae", dtype=torch.float32, local_files_only=True)
+        pipe = WanImageToVideoPipeline.from_pretrained(args.model, vae=vae, dtype=dtype, local_files_only=True)
+    except Exception:
+        vae = AutoencoderKLWan.from_pretrained(args.model, subfolder="vae", dtype=torch.float32)
+        pipe = WanImageToVideoPipeline.from_pretrained(args.model, vae=vae, dtype=dtype)
+    if device == "cuda":
+        for comp in pipe.components.values():
+            if isinstance(comp, torch.nn.Module):
+                for p in comp.parameters():
+                    p.data = p.data.clone().to(device)
+                for b in comp.buffers():
+                    b.data = b.data.clone().to(device)
+    else:
+        pipe.to(device)
 
     gen = torch.Generator(device=device)
     if args.seed:

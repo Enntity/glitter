@@ -27,8 +27,21 @@ def main() -> int:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
-    pipe = Flux2KleinPipeline.from_pretrained(args.model, torch_dtype=dtype)
-    pipe.to(device)
+    try:
+        pipe = Flux2KleinPipeline.from_pretrained(args.model, dtype=dtype, local_files_only=True)
+    except Exception:
+        pipe = Flux2KleinPipeline.from_pretrained(args.model, dtype=dtype)
+    if device == "cuda":
+        # On GB10 unified memory, calling `.to("cuda")` directly on file-backed mmap safetensors
+        # triggers slow per-page faults (~94 s). Cloning out of mmap first drops transfer to ~3 s.
+        for comp in pipe.components.values():
+            if isinstance(comp, torch.nn.Module):
+                for p in comp.parameters():
+                    p.data = p.data.clone().to(device)
+                for b in comp.buffers():
+                    b.data = b.data.clone().to(device)
+    else:
+        pipe.to(device)
 
     gen = torch.Generator(device=device)
     if args.seed:
