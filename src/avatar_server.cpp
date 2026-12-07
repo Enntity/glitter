@@ -101,6 +101,53 @@ void send_http(int fd, int status, const char* reason, const char* content_type,
   if (body && body_len > 0) (void)send_all(fd, body, body_len);
 }
 
+std::string b64_encode(const std::uint8_t* data, std::size_t len) {
+  static constexpr char kTab[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (std::size_t i = 0; i < len; i += 3) {
+    const std::uint32_t b0 = data[i];
+    const std::uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0;
+    const std::uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0;
+    const std::uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(kTab[(v >> 18) & 63]);
+    out.push_back(kTab[(v >> 12) & 63]);
+    out.push_back((i + 1 < len) ? kTab[(v >> 6) & 63] : '=');
+    out.push_back((i + 2 < len) ? kTab[v & 63] : '=');
+  }
+  return out;
+}
+
+std::vector<std::uint8_t> b64_decode(std::string_view s) {
+  static const auto kDec = []() {
+    std::array<std::int8_t, 256> t{};
+    t.fill(-1);
+    for (int i = 0; i < 26; ++i) t['A' + i] = static_cast<std::int8_t>(i);
+    for (int i = 0; i < 26; ++i) t['a' + i] = static_cast<std::int8_t>(26 + i);
+    for (int i = 0; i < 10; ++i) t['0' + i] = static_cast<std::int8_t>(52 + i);
+    t['+'] = 62;
+    t['/'] = 63;
+    return t;
+  }();
+  std::vector<std::uint8_t> out;
+  out.reserve((s.size() * 3) / 4);
+  std::uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char c : s) {
+    if (c == '=') break;
+    const int v = kDec[c];
+    if (v < 0) continue;
+    acc = (acc << 6) | static_cast<std::uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<std::uint8_t>((acc >> bits) & 0xFFu));
+    }
+  }
+  return out;
+}
+
 void send_json(int fd, int status, std::string_view json_body,
                const std::vector<std::pair<std::string, std::string>>& extra = {}) {
   const char* reason = (status == 200) ? "OK" :
@@ -1974,7 +2021,70 @@ void handle_client(int fd, LiveEngineState* st) {
     return;
   }
 
+  if (req.method == "POST" && req.path == "/v1/live/encode_anchor") {
+    if (st->fh_id == kInvalidModelId) {
+      send_json(fd, 503, "{\"ok\":false,\"error\":\"FlashHead Sparkle not loaded\"}");
+      ::close(fd);
+      return;
+    }
+    constexpr std::size_t kExpectRgb = 512ull * 512ull * 3ull;
+    std::vector<std::uint8_t> rgb_buf;
+    const std::string ctype_lo = to_lower_str(req.content_type);
+    if (ctype_lo.find("application/octet-stream") != std::string::npos) {
+      rgb_buf.resize(req.body.size());
+      if (!req.body.empty()) std::memcpy(rgb_buf.data(), req.body.data(), req.body.size());
+    } else {
+      std::string rgb_b64;
+      (void)json::get_string(body_sv, "rgb512_b64", rgb_b64);
+      if (!rgb_b64.empty()) rgb_buf = b64_decode(rgb_b64);
+    }
+    if (rgb_buf.size() != kExpectRgb) {
+      send_json(fd, 400,
+                "{\"ok\":false,\"error\":\"requires 512x512x3 RGB (786432 bytes) as octet-stream or rgb512_b64\"}");
+      ::close(fd);
+      return;
+    }
+    std::string out_j, err;
+    std::vector<std::byte> lat_bin;
+    bool ok = false;
+    {
+      RtGpuGuard lk(st->gpu_lock);
+      BusTensor bt{};
+      bt.topic = "live/encode_anchor_rgb512";
+      bt.dtype = DType::FP8_E4M3;
+      bt.rank = 3;
+      bt.shape = {512, 512, 3, 0};
+      bt.ptr = rgb_buf.data();
+      bt.byte_size = rgb_buf.size();
+      bt.on_device = false;
+      st->host->bus().publish(std::move(bt));
+      ok = st->host->command(st->fh_id, "encode_anchor",
+                             "{\"topic\":\"live/encode_anchor_rgb512\"}", &out_j, &lat_bin, &err);
+    }
+    if (!ok || lat_bin.empty()) {
+      send_json(fd, 500, "{\"ok\":false,\"error\":\"" + json::escape(err) + "\"}");
+      ::close(fd);
+      return;
+    }
+    double enc_ms = 0.0;
+    (void)json::get_number(out_j, "encode_ms", enc_ms);
+    const std::string lat_b64 =
+        b64_encode(reinterpret_cast<const std::uint8_t*>(lat_bin.data()), lat_bin.size());
+    std::ostringstream resp;
+    resp << "{\"ok\":true,\"shape\":[16,5,64,64],\"dtype\":\"BF16\",\"encode_ms\":" << enc_ms
+         << ",\"bytes\":" << lat_bin.size() << ",\"latent_b64\":\"" << lat_b64 << "\"}";
+    send_json(fd, 200, resp.str());
+    ::close(fd);
+    return;
+  }
+
   if (req.method == "GET" && req.path == "/v1/live/next_chunk") {
+    if (st->fh_id != kInvalidModelId && st->avail_entities_json == "[]" &&
+        st->mode != "voice_only") {
+      send_json(fd, 503, "{\"ok\":false,\"error\":\"no_avatar_loaded\"}");
+      ::close(fd);
+      return;
+    }
     int max_bg_wait_ms = 0;
     int speech_fg_slice_ms = 0;
     int buffered_frames = -1;
@@ -2678,7 +2788,7 @@ void handle_client(int fd, LiveEngineState* st) {
     double tower_temp = 0.0, tower_top_p = 0.0, ras_temp = 1.0, ras_top_p = 0.95;
     int top_k = 0, ras_window = 16, max_hist_frames = 0;
     bool bypass_prefix_cache = false, continue_conv = false, record_hist = false,
-         reset_conv = false;
+         reset_conv = false, return_codes = false;
     if (!json::get_string(body_sv, "input", input)) (void)json::get_string(body_sv, "text", input);
     if (!json::get_string(body_sv, "voice", voice)) (void)json::get_string(body_sv, "entity", voice);
     if (!json::get_string(body_sv, "voice_register", voice_reg)) {
@@ -2686,6 +2796,8 @@ void handle_client(int fd, LiveEngineState* st) {
     }
     (void)json::get_string(body_sv, "extra_refs", extra_refs);
     (void)json::get_string(body_sv, "response_format", fmt);
+    (void)json::get_bool(body_sv, "return_codes", return_codes);
+    if (fmt == "json") return_codes = true;
     (void)json::get_number(body_sv, "temperature", temp);
     (void)json::get_number(body_sv, "top_p", top_p);
     (void)json::get_int(body_sv, "top_k", top_k);
@@ -2733,6 +2845,7 @@ void handle_client(int fd, LiveEngineState* st) {
     if (has_record_hist) args << ",\"record_history\":" << (record_hist ? "true" : "false");
     if (reset_conv) args << ",\"reset_conversation\":true";
     if (max_hist_frames > 0) args << ",\"max_history_frames\":" << max_hist_frames;
+    if (return_codes) args << ",\"return_codes\":true";
     args << "}";
     if (!st->host->command(st->drama_id, "synth_wav", args.str(), &out_j, &audio_bin, &err)) {
       send_json(fd, 500, "{\"ok\":false,\"error\":\"" + json::escape(err) + "\"}");
@@ -2751,6 +2864,20 @@ void handle_client(int fd, LiveEngineState* st) {
     (void)json::get_int(out_j, "top_k", used_top_k);
     (void)json::get_bool(out_j, "prefix_cache_hit", prefix_hit);
     st->refresh_telemetry_locked();
+    if (return_codes) {
+      const std::string wav_b64 =
+          b64_encode(reinterpret_cast<const std::uint8_t*>(audio_bin.data()), audio_bin.size());
+      std::string resp = out_j;
+      if (!resp.empty() && resp.back() == '}') {
+        resp.pop_back();
+        resp += ",\"sample_rate\":44100,\"wav_b64\":\"" + wav_b64 + "\"}";
+      } else {
+        resp = "{\"ok\":true,\"sample_rate\":44100,\"wav_b64\":\"" + wav_b64 + "\"}";
+      }
+      send_json(fd, 200, resp);
+      ::close(fd);
+      return;
+    }
     const char* ctype = (fmt == "pcm") ? "audio/pcm; rate=44100; channels=1" : "audio/wav";
     send_http(fd, 200, "OK", ctype, audio_bin.data(), audio_bin.size(),
               {{"x-sparklive-ms-per-frame", std::to_string(f_ms)},

@@ -109,6 +109,14 @@ class FlashHeadModelSlot final : public ModelSlot {
                                                   const CudaContext& cuda,
                                                   std::string* err_out = nullptr);
 
+  /// Encode a single `[512, 512, 3]` RGB portrait into a `[16, 5, 64, 64]` BF16 still-anchor
+  /// latent via TRT `ltx_vae_enc9` (~4 ms, zero PyTorch required for cold-start Avatar Studio).
+  [[nodiscard]] bool encode_still_anchor_rgb512(const std::uint8_t* rgb_512,
+                                                const CudaContext& cuda,
+                                                std::vector<std::uint16_t>& anchor_bf16_out,
+                                                double* ms_out = nullptr,
+                                                std::string* err_out = nullptr);
+
   /// Whether a smooth FlashHead DiT transition chunk is needed before the next idle clip
   /// (either a cross-anchor mood change like warm -> angry, or bridging mid-base-idle to home
   /// for a queued action gesture). Never preempts an active one-shot gesture clip mid-flight.

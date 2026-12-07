@@ -596,6 +596,58 @@ bool FlashHeadModelSlot::sync_motion_prefix_from_rgb9(const std::uint8_t* rgb_9f
 #endif
 }
 
+bool FlashHeadModelSlot::encode_still_anchor_rgb512(const std::uint8_t* rgb_512,
+                                                    const CudaContext& cuda,
+                                                    std::vector<std::uint16_t>& anchor_bf16_out,
+                                                    double* ms_out,
+                                                    std::string* err_out) {
+#if !GLITTER_HAS_CUDA
+  (void)rgb_512; (void)cuda; (void)anchor_bf16_out; (void)ms_out;
+  if (err_out) *err_out = "FlashHead encode_still_anchor requires CUDA";
+  return false;
+#else
+  if (!rgb_512 || !vae_enc9_trt_.valid()) {
+    if (err_out) *err_out = "FlashHead ltx_vae_enc9 TRT engine not loaded";
+    return false;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  constexpr std::size_t kHw = static_cast<std::size_t>(kVideoH) * kVideoW;
+  constexpr std::size_t kFrameBytes = kHw * 3;
+  std::vector<std::uint8_t> rgb_9f(9 * kFrameBytes);
+  for (int i = 0; i < 9; ++i) {
+    std::memcpy(rgb_9f.data() + static_cast<std::size_t>(i) * kFrameBytes, rgb_512, kFrameBytes);
+  }
+  cudaStream_t stream = cuda.stream();
+  cudaMemcpyAsync(rgb_u8_dev_, rgb_9f.data(), rgb_9f.size(), cudaMemcpyHostToDevice, stream);
+  kernels::flashhead::launch_rgb_u8_thwc_to_fp16_cthw(rgb_u8_dev_, vae_enc_in_fp16_, 9,
+                                                      static_cast<int>(kHw), stream);
+  if (!vae_enc9_trt_.enqueue(stream, err_out)) return false;
+  kernels::flashhead::launch_fp16_to_bf16(vae_enc_out_fp16_, motion_prefix_bf16_, kMotionElems,
+                                          stream);
+  std::vector<std::uint16_t> lat2(kMotionElems);
+  cudaMemcpyAsync(lat2.data(), motion_prefix_bf16_, kMotionElems * 2, cudaMemcpyDeviceToHost,
+                  stream);
+  cudaStreamSynchronize(stream);
+
+  // Expand causal `[16, 2, 64, 64]` (t0=frame0, t1=frames1..8) -> `[16, 5, 64, 64]` (`[t0, t1, t1, t1, t1]`).
+  anchor_bf16_out.resize(kLatentElems);
+  for (int c = 0; c < kLtxLatentC; ++c) {
+    const std::uint16_t* src0 = lat2.data() + (static_cast<std::size_t>(c) * 2 + 0) * kLtxSpatial;
+    const std::uint16_t* src1 = lat2.data() + (static_cast<std::size_t>(c) * 2 + 1) * kLtxSpatial;
+    std::uint16_t* dst = anchor_bf16_out.data() + static_cast<std::size_t>(c) * 5 * kLtxSpatial;
+    std::memcpy(dst + 0 * kLtxSpatial, src0, kLtxSpatial * 2);
+    for (int t = 1; t < 5; ++t) {
+      std::memcpy(dst + static_cast<std::size_t>(t) * kLtxSpatial, src1, kLtxSpatial * 2);
+    }
+  }
+  if (ms_out) {
+    *ms_out =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return true;
+#endif
+}
+
 std::string FlashHeadModelSlot::desired_next_idle_anchor() const {
   if (!bank_ || !bank_->loaded()) return "neutral";
   if (!pending_gestures_.empty()) {

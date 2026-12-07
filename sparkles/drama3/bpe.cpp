@@ -358,7 +358,8 @@ std::vector<std::string_view> pretokenize_qwen(std::string_view s) {
   return pieces;
 }
 
-bool parse_single_voice_ref(JsonCursor& cur, VoiceRefSpec& spec) {
+bool parse_single_voice_ref(JsonCursor& cur, VoiceRefSpec& spec,
+                            std::unordered_map<std::string, VoiceRefSpec>* registers_out = nullptr) {
   if (!cur.consume('{')) return false;
   spec = VoiceRefSpec{};
   if (!cur.consume('}')) {
@@ -397,6 +398,22 @@ bool parse_single_voice_ref(JsonCursor& cur, VoiceRefSpec& spec) {
             ++cb;
             if (!cur.consume(',')) {
               if (!cur.consume(']')) return false;
+              break;
+            }
+          }
+        }
+      } else if (key == "registers" && registers_out != nullptr) {
+        if (!cur.consume('{')) return false;
+        if (!cur.consume('}')) {
+          while (cur.p < cur.end) {
+            std::string rname;
+            if (!cur.parse_string(rname)) return false;
+            if (!cur.consume(':')) return false;
+            VoiceRefSpec rspec{};
+            if (!parse_single_voice_ref(cur, rspec, nullptr)) return false;
+            if (!rname.empty()) (*registers_out)[to_lower_ascii(rname)] = std::move(rspec);
+            if (!cur.consume(',')) {
+              if (!cur.consume('}')) return false;
               break;
             }
           }
@@ -608,11 +625,16 @@ bool Drama3PromptBuilder::load_entity_ref_file(const std::string& entity,
   }
   JsonCursor cur{raw.data(), raw.data() + raw.size()};
   VoiceRefSpec spec{};
-  if (!parse_single_voice_ref(cur, spec)) {
+  std::unordered_map<std::string, VoiceRefSpec> regs;
+  if (!parse_single_voice_ref(cur, spec, &regs)) {
     if (err_out) *err_out = "failed to parse entity voice ref: " + json_path;
     return false;
   }
-  refs_[to_lower_ascii(entity)] = std::move(spec);
+  const std::string base_key = to_lower_ascii(entity);
+  refs_[base_key] = std::move(spec);
+  for (auto& [rname, rspec] : regs) {
+    refs_[base_key + ":" + rname] = std::move(rspec);
+  }
   return true;
 }
 

@@ -120,6 +120,37 @@ void test_prompt_builder_multiref_and_multiturn() {
   }
   D3_CHECK(found_hist_frame);
 
+  // 4. Single entity voice_ref.json with nested `registers` loads both base + `<entity>:<reg>` keys.
+  const fs::path reg_ref = dir / "nova_voice_ref.json";
+  {
+    std::ofstream ofs(reg_ref);
+    ofs << R"({
+      "entity": "nova",
+      "transcript": "Hey there.",
+      "sample_rate": 44100,
+      "num_frames": 2,
+      "codes": [[1,2],[1,2],[1,2],[1,2],[1,2],[1,2],[1,2],[1,2],[1,2],[1,2]],
+      "registers": {
+        "warm": {
+          "transcript": "Hey there warm.",
+          "sample_rate": 44100,
+          "num_frames": 2,
+          "codes": [[3,4],[3,4],[3,4],[3,4],[3,4],[3,4],[3,4],[3,4],[3,4],[3,4]]
+        },
+        "playful": {
+          "transcript": "Haha totally.",
+          "sample_rate": 44100,
+          "num_frames": 2,
+          "codes": [[5,6],[5,6],[5,6],[5,6],[5,6],[5,6],[5,6],[5,6],[5,6],[5,6]]
+        }
+      }
+    })";
+  }
+  D3_CHECK(pb.load_entity_ref_file("nova", reg_ref.string(), &err));
+  D3_CHECK(pb.has_ref("nova"));
+  D3_CHECK(pb.has_ref("nova:warm"));
+  D3_CHECK(pb.has_ref("nova:playful"));
+
   fs::remove_all(dir);
 }
 

@@ -564,6 +564,38 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     return true;
   }
 
+  if (cmd == "encode_anchor") {
+    if (!cuda_ref_ || !bus_ref_) {
+      if (err_out) *err_out = "FlashHead encode_anchor requires CUDA and TensorBus";
+      return false;
+    }
+    std::string topic = "live/encode_anchor_rgb512";
+    (void)json::get_string(json_args, "topic", topic);
+    const BusTensor* bt = bus_ref_->latest(topic);
+    constexpr std::size_t kExpectBytes = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+    if (!bt || !bt->ptr || bt->byte_size < kExpectBytes) {
+      if (err_out) *err_out = "FlashHead encode_anchor missing 512x512x3 RGB tensor on bus";
+      return false;
+    }
+    std::vector<std::uint16_t> anchor_bf16;
+    double enc_ms = 0.0;
+    if (!encode_still_anchor_rgb512(static_cast<const std::uint8_t*>(bt->ptr), *cuda_ref_,
+                                    anchor_bf16, &enc_ms, err_out)) {
+      return false;
+    }
+    if (bin_out) {
+      bin_out->resize(anchor_bf16.size() * sizeof(std::uint16_t));
+      std::memcpy(bin_out->data(), anchor_bf16.data(), bin_out->size());
+    }
+    if (json_out) {
+      std::ostringstream ss;
+      ss << "{\"ok\":true,\"shape\":[16,5,64,64],\"dtype\":\"BF16\",\"encode_ms\":" << enc_ms
+         << ",\"bytes\":" << (anchor_bf16.size() * sizeof(std::uint16_t)) << "}";
+      *json_out = ss.str();
+    }
+    return true;
+  }
+
   if (err_out) *err_out = "FlashHead unknown command: " + std::string(cmd);
   return false;
 }
