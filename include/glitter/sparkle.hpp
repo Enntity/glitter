@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #pragma once
 
 #include <cstddef>
@@ -140,7 +138,7 @@ struct SparkleRuntime {
 /// Versioned C ABI exported by every `libglitter_sparkle_<arch>.{so,dylib}` via `glitter_sparkle_v1()`.
 struct GlitterSparkleV1 {
   std::uint32_t abi_version;
-  const char* arch;     // Canonical arch name ("qwen", "sparkscore", etc.)
+  const char* arch;     // Canonical arch name ("drama3", "flashhead", "qwen")
   const char* aliases;  // Optional comma-separated aliases ("qwen2,qwen3,qwen3_embedding")
   const char* version;
   ModelKind kind;
@@ -273,14 +271,11 @@ class SparkleHost {
     gpu_yield_.user = user;
   }
 
-  /// Resolve the shared-library path for an architecture (or alias) across search dirs.
-  [[nodiscard]] std::string resolve_library_for_arch(std::string_view arch) const;
-  /// Map common architecture aliases to canonical Sparkle plugin names.
-  [[nodiscard]] static std::string canonical_arch_alias(std::string_view arch);
-
   [[nodiscard]] SparkleRuntime runtime() noexcept {
     return SparkleRuntime{&cuda_, &weights_, &kv_pool_, &scratch_, &bus_, &gpu_yield_};
   }
+
+  [[nodiscard]] static std::string canonical_arch_alias(std::string_view arch);
 
  private:
   struct PluginHandle {
@@ -301,6 +296,7 @@ class SparkleHost {
 
   PluginHandle* acquire_plugin(std::string_view arch, std::string* err_out);
   void release_plugin(const std::string& plugin_key);
+  std::string resolve_library_for_arch(std::string_view arch) const;
 
   std::vector<std::string> search_dirs_;
   std::unordered_map<std::string, PluginHandle> plugins_;

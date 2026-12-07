@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #pragma once
 
 #include <cstddef>
@@ -54,9 +52,16 @@ void launch_bf16_gemv_bf16(void* out_bf16, const void* x_bf16, const void* w_bf1
                            const void* bias_bf16, int M, int K, cudaStream_t stream);
 
 /// Multi-row BF16 GEMV: out[r, M] = W_bf16[M, K] * x[r, K] [+ bias_bf16].
+/// Batches up to 4 rows per weight read so B=2 CFG and prefill stay bandwidth-bound.
 void launch_bf16_gemv_rows_bf16(void* out_bf16, const void* x_bf16, const void* w_bf16,
                                 const void* bias_bf16, int rows, int M, int K,
                                 cudaStream_t stream);
+
+/// Fused multi-row BF16 SwiGLU MLP up-projection (`rows >= 1`):
+///   `out[r, m] = silu(W_gate[m,:] * x[r,:]) * (W_up[m,:] * x[r,:])`.
+void launch_bf16_gemv_swiglu_rows_bf16(void* out_bf16, const void* x_bf16, const void* gate_w_bf16,
+                                       const void* up_w_bf16, int rows, int M, int K,
+                                       cudaStream_t stream);
 
 /// NeoX half-split RoPE applied in-place to Q [num_q_heads, head_dim] and K [num_kv_heads, head_dim].
 void launch_rope_qk_inplace_bf16(void* q_bf16, void* k_bf16, int num_q_heads, int num_kv_heads,

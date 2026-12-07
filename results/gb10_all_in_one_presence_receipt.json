@@ -1,0 +1,142 @@
+{
+  "schema": "sparklive.gb10_presence_receipt.v1",
+  "engine": "glitter-sm121-sparkles",
+  "device": "NVIDIA GB10",
+  "tests": {
+    "parakeet_stt": {
+      "raw_wav_wall_ms": 91.72,
+      "multipart_wall_ms": 206.74,
+      "text": "Hey there! No more looping tapes. Every single frame here is being generated live on Spark right next to my voice. Feels pretty good, huh?",
+      "timing": null
+    },
+    "sparkscore_systemone": {
+      "cold_wall_ms": 178.75,
+      "warm_wall_ms": 176.57,
+      "answers": {
+        "positive": {
+          "type": "noul",
+          "noul": 0.732616
+        },
+        "mood": {
+          "type": "choice",
+          "choice": "playful",
+          "confidence": 0.104131,
+          "probabilities": {
+            "warm": 0.226773,
+            "playful": 0.283305,
+            "laugh": 0.261985,
+            "curious": 0.157173,
+            "uneasy": 0.0707633
+          }
+        },
+        "energy": {
+          "type": "score",
+          "score": 2.51356,
+          "confidence": 0.201793,
+          "legend": {
+            "0": "very calm",
+            "1": "relaxed",
+            "2": "engaged",
+            "3": "enthusiastic",
+            "4": "ecstatic"
+          },
+          "probabilities": {
+            "0": 0.0891128,
+            "1": 0.123808,
+            "2": 0.20719,
+            "3": 0.344184,
+            "4": 0.235706
+          }
+        }
+      },
+      "timing": {
+        "render_ms": 0.916913,
+        "engine_ms": 172.55,
+        "total_ms": 173.47
+      }
+    },
+    "inkling_chat": {
+      "math_wall_ms": 1222.1,
+      "math_answer": "391",
+      "timing": {
+        "prefill_ms": 86.7299,
+        "decode_ms": 1132.82,
+        "tok_per_sec": 44.1377
+      },
+      "tool_call_finish": "tool_calls",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\":\"Denver\"}"
+          }
+        }
+      ],
+      "sse_verified": true
+    },
+    "all_in_one_presence_turn": {
+      "wall_ms": 5148.52,
+      "transcript": "Hey there! No more looping tapes. Every single frame here is being generated live on Spark right next to my voice. Feels pretty good, huh?",
+      "reply": "Ha, glad it feels alive. Live frames next to the voice is the whole point\u2014no tape loop, just Spark doing the thing right beside you.",
+      "mood": "playful",
+      "gesture": "nod",
+      "timing": {
+        "stt_ms": 88.0433,
+        "llm_ms": 3395.66,
+        "llm_tok_per_sec": 40.123,
+        "score_ms": 300.804,
+        "tts_prefill_ms": 1077.15,
+        "total_ms": 5122.98
+      }
+    },
+    "concurrent_av_stress": {
+      "samples": 61,
+      "speak_samples": 30,
+      "min_gateway_buf_frames": 0,
+      "audio_underruns": 0,
+      "rt_yields": 31,
+      "avg_voice_ms_per_frame": 12.5,
+      "avg_flashhead_chunk_ms": 475.0,
+      "avg_gb10_duty_pct": 77.0,
+      "concurrent_inkling_wall_ms": 8814.82,
+      "concurrent_inkling_reply": "Hey there, hope your day\u2019s as bright as a grin!",
+      "entity_switch_to_pixel_ms": 1.12,
+      "entity_switch_back_ms": 128.84
+    }
+  },
+  "initial_health": {
+    "load_secs": 147.253,
+    "weight_arena_gib": 52.998,
+    "capabilities": {
+      "tts": true,
+      "video": true,
+      "stt": true,
+      "scorer": true,
+      "llm": true
+    },
+    "available_entities": [
+      "avatar_a",
+      "avatar_b",
+      "avatar_c"
+    ],
+    "loaded_sparkles": [
+      "drama3",
+      "flashhead",
+      "parakeet",
+      "sparkscore",
+      "inkling"
+    ],
+    "advertised_models": [
+      "inkling-2-mini",
+      "sparkinkling",
+      "sparkscore-d3",
+      "sparkscore-latest",
+      "jev-latest",
+      "parakeet-0.6b",
+      "drama3",
+      "flashhead"
+    ]
+  }
+}

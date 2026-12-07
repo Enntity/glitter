@@ -1,0 +1,132 @@
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "bpe.hpp"
+
+#define D3_CHECK(cond)                                                                        \
+  do {                                                                                        \
+    if (!(cond)) {                                                                            \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                    \
+      std::exit(1);                                                                           \
+    }                                                                                         \
+  } while (0)
+
+namespace {
+
+void write_tiny_tokenizer_and_refs(const std::filesystem::path& dir, std::string& tok_path,
+                                   std::string& ref1_path, std::string& ref2_path) {
+  std::filesystem::create_directories(dir);
+  tok_path = (dir / "tokenizer.json").string();
+  ref1_path = (dir / "ref1.json").string();
+  ref2_path = (dir / "ref2.json").string();
+
+  // Minimal valid byte-level BPE tokenizer covering ASCII + Drama 3 special tokens.
+  {
+    std::ofstream ofs(tok_path);
+    ofs << R"({"added_tokens":[)"
+        << R"({"id":248044,"content":"<|im_start|>","special":true},)"
+        << R"({"id":248046,"content":"<|im_end|>","special":true},)"
+        << R"({"id":248096,"content":"<|voice|>","special":true},)"
+        << R"({"id":248099,"content":"<|semantic:0|>","special":true})"
+        << R"(],"model":{"vocab":{)";
+    for (int c = 33; c <= 126; ++c) {
+      std::string s(1, static_cast<char>(c));
+      if (c == '"' || c == '\\') s = "\\" + s;
+      ofs << "\"" << s << "\":" << c << ",";
+    }
+    // GPT-2 byte-level BPE space ('\u0120' -> UTF-8 C4 A0) and newline ('\u010A' -> UTF-8 C4 8A)
+    ofs << "\"\xC4\xA0\":32,\"\xC4\x8A\":10";
+    ofs << R"(},"merges":[]}})";
+  }
+  {
+    std::ofstream ofs(ref1_path);
+    ofs << R"({"transcript":"Hi there.","sample_rate":44100,"num_frames":3,"codes":[)"
+        << R"([11,12,13],[1,2,3],[4,5,6],[7,8,9],[10,11,12],[13,14,15],[16,17,18],[19,20,21],[22,23,24],[25,26,27]]})";
+  }
+  {
+    std::ofstream ofs(ref2_path);
+    ofs << R"({"transcript":"Second take.","sample_rate":44100,"num_frames":2,"codes":[)"
+        << R"([21,22],[2,3],[5,6],[8,9],[11,12],[14,15],[17,18],[20,21],[23,24],[26,27]]})";
+  }
+}
+
+void test_prompt_builder_multiref_and_multiturn() {
+  namespace fs = std::filesystem;
+  const fs::path dir = "/tmp/glitter_test_drama3_bpe";
+  fs::remove_all(dir);
+  std::string tok_path, ref1_path, ref2_path;
+  write_tiny_tokenizer_and_refs(dir, tok_path, ref1_path, ref2_path);
+
+  glitter::Drama3PromptBuilder pb;
+  std::string err;
+  D3_CHECK(pb.load(tok_path, "", &err));
+  D3_CHECK(pb.load_entity_ref_file("demo", ref1_path, &err));
+  D3_CHECK(pb.load_entity_ref_file("demo:soft", ref2_path, &err));
+  D3_CHECK(pb.has_ref("demo") && pb.has_ref("demo:soft"));
+
+  // 1. Single-ref prefix_len must be identical and byte-for-byte invariant across utterances.
+  std::vector<std::array<std::uint32_t, 11>> p1, p2;
+  std::size_t pref1 = 0, pref2 = 0;
+  D3_CHECK(pb.build_prompt("demo", "Hello!", p1, &err, &pref1));
+  D3_CHECK(pb.build_prompt("demo", "Totally different sentence.", p2, &err, &pref2));
+  D3_CHECK(pref1 > 10 && pref1 == pref2);
+  for (std::size_t i = 0; i <= pref1; ++i) {
+    D3_CHECK(p1[i] == p2[i]);
+  }
+
+  // 2. Multi-ref ([Reference 1] + [Reference 2]) extends invariant prefix cleanly and stays invariant.
+  std::vector<std::array<std::uint32_t, 11>> m1, m2;
+  std::size_t mpref1 = 0, mpref2 = 0;
+  D3_CHECK(pb.build_prompt_ex({"demo", "demo:soft"}, nullptr, "Turn A", m1, &err, &mpref1));
+  D3_CHECK(pb.build_prompt_ex({"demo", "demo:soft"}, nullptr, "Turn B longer", m2, &err, &mpref2));
+  D3_CHECK(mpref1 > pref1 && mpref1 == mpref2);
+  for (std::size_t i = 0; i <= mpref1; ++i) {
+    D3_CHECK(m1[i] == m2[i]);
+  }
+
+  // 3. Multi-turn conversational history keeps the EXACT same system prefix_len (100% cache hit!)
+  //    and appends prior assistant audio frames verbatim before the new user turn.
+  std::vector<glitter::Drama3ConvTurn> hist;
+  glitter::Drama3ConvTurn t1;
+  t1.text = "Hey, you still up?";
+  t1.frames = {
+      {248099 + 101, 101, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+      {248099 + 102, 102, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+  };
+  hist.push_back(t1);
+
+  std::vector<std::array<std::uint32_t, 11>> h1;
+  std::size_t hpref = 0;
+  D3_CHECK(pb.build_prompt_ex({"demo"}, &hist, "Wait, really?", h1, &err, &hpref));
+  D3_CHECK(hpref == pref1);
+  for (std::size_t i = 0; i <= hpref; ++i) {
+    D3_CHECK(h1[i] == p1[i]);
+  }
+  D3_CHECK(h1.size() > p1.size() + t1.frames.size());
+
+  // Verify the prior turn's audio frames appear intact inside h1.
+  bool found_hist_frame = false;
+  for (std::size_t i = hpref; i + 1 < h1.size(); ++i) {
+    if (h1[i] == t1.frames[0] && h1[i + 1] == t1.frames[1]) {
+      found_hist_frame = true;
+      break;
+    }
+  }
+  D3_CHECK(found_hist_frame);
+
+  fs::remove_all(dir);
+}
+
+}  // namespace
+
+int main() {
+  test_prompt_builder_multiref_and_multiturn();
+  std::printf("ALL DRAMA3 TESTS PASSED\n");
+  return 0;
+}

@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #include "glitter/trt_runner.hpp"
 
 #include <fstream>

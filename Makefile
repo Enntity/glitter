@@ -1,27 +1,30 @@
-# SPDX-License-Identifier: Apache-2.0
 BUILD_DIR ?= build
-CUDA ?= AUTO
-CUDA_ARCH ?= 120f
-SPARKLES ?= qwen
+CUDA      ?= AUTO
+ARCH      ?= sm_120f
+GEN       := $(shell command -v ninja >/dev/null 2>&1 && echo -GNinja || echo "")
+STAMP     := $(if $(GEN),$(BUILD_DIR)/build.ninja,$(BUILD_DIR)/Makefile)
 
-.PHONY: all build test clean info bench
+.PHONY: all build test bench clean info
 
 all: build
 
-build:
-	cmake -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release \
-		-DGLITTER_CUDA=$(CUDA) -DGLITTER_CUDA_ARCH=$(CUDA_ARCH) \
-		-DGLITTER_SPARKLES="$(SPARKLES)"
+$(STAMP): CMakeLists.txt
+	cmake -B $(BUILD_DIR) $(GEN) \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DGLITTER_CUDA=$(CUDA) \
+		-DGLITTER_CUDA_ARCH=$(ARCH)
+
+build: $(STAMP)
 	cmake --build $(BUILD_DIR) --parallel
 
 test: build
 	./$(BUILD_DIR)/glitter_tests
 
-info: build
-	./$(BUILD_DIR)/glitter info
-
 bench: build
 	./$(BUILD_DIR)/glitter bench
+
+info: build
+	./$(BUILD_DIR)/glitter info
 
 clean:
 	rm -rf $(BUILD_DIR)

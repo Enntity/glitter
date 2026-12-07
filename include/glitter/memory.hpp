@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #pragma once
 
 #include <cstddef>
@@ -122,7 +120,7 @@ class Scratchpad {
 /// Global physical KV / recurrent-state page pool shared across ALL resident models.
 ///
 /// Every page is a uniform byte block (e.g., 64 KiB or 256 KiB, 256B aligned).
-/// Heterogeneous models (GQA LLM, MLA LLM, streaming TTS, streaming STT) map their
+/// Heterogeneous models (GQA LLM, MLA LLM, Drama3 TTS, streaming STT) map their
 /// logical KV blocks onto physical page IDs from this single slab:
 ///   - Active pages are pinned (`ref_count > 0`) and cannot be evicted.
 ///   - Unpinned warm prefix pages stay resident until another model needs capacity,

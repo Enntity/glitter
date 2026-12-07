@@ -1,13 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #include "glitter/sparkle.hpp"
 
 #include <dlfcn.h>
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#else
-#include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <cctype>
@@ -234,37 +227,6 @@ std::string resolve_rel(const std::string& base_dir, const std::string& p) {
   return (fs::path(base_dir) / fp).lexically_normal().string();
 }
 
-fs::path resolve_self_exe_dir(const char* argv0) {
-  std::error_code ec;
-#if defined(__APPLE__)
-  std::uint32_t sz = 0;
-  (void)_NSGetExecutablePath(nullptr, &sz);
-  if (sz > 0) {
-    std::string buf(sz, '\0');
-    if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
-      fs::path p = fs::weakly_canonical(fs::path(buf.c_str()), ec);
-      if (!ec && p.has_parent_path()) return p.parent_path();
-    }
-  }
-#else
-  char buf[4096];
-  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-  if (n > 0) {
-    buf[n] = '\0';
-    fs::path p = fs::weakly_canonical(fs::path(buf), ec);
-    if (!ec && p.has_parent_path()) return p.parent_path();
-  }
-#endif
-  if (argv0 && argv0[0] != '\0') {
-    fs::path exe(argv0);
-    if (exe.has_parent_path()) {
-      fs::path dir = fs::weakly_canonical(exe.parent_path(), ec);
-      if (!ec) return dir;
-    }
-  }
-  return {};
-}
-
 }  // namespace
 
 namespace json {
@@ -433,11 +395,12 @@ bool SparklePack::load(const std::string& path, SparklePack& out, std::string* e
         json::get_string(gf.metadata_json(), "architecture", arch) ||
         json::get_string(gf.metadata_json(), "model_type", arch)) {
       out.arch = to_lower_ascii(arch);
-    } else if (gf.model_kind() == ModelKind::Llm) {
-      out.arch = "qwen";
+    } else if (gf.model_kind() == ModelKind::Tts) {
+      out.arch = "drama3";
+    } else if (gf.model_kind() == ModelKind::VideoDit) {
+      out.arch = "flashhead";
     } else {
-      if (err_out) *err_out = "Glit file missing \"arch\" metadata: " + out.weights_path;
-      return false;
+      out.arch = "qwen";
     }
     return true;
   } else {
@@ -531,16 +494,15 @@ void SparkleHost::add_default_search_dirs(const char* argv0) {
     }
   }
   std::error_code ec;
-  const fs::path exe_dir = resolve_self_exe_dir(argv0);
-  if (!exe_dir.empty()) {
-    add_search_dir((exe_dir / "sparkles").string());
-    const fs::path installed_lib = fs::weakly_canonical(exe_dir / ".." / "lib" / "glitter" / "sparkles", ec);
-    if (!ec) add_search_dir(installed_lib.string());
-    add_search_dir(exe_dir.string());
-  }
-  add_search_dir("/usr/local/lib/glitter/sparkles");
-  if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-    add_search_dir((fs::path(home) / ".local" / "lib" / "glitter" / "sparkles").string());
+  if (argv0 && argv0[0] != '\0') {
+    fs::path exe(argv0);
+    if (exe.has_parent_path()) {
+      const fs::path exe_dir = fs::weakly_canonical(exe.parent_path(), ec);
+      if (!ec) {
+        add_search_dir((exe_dir / "sparkles").string());
+        add_search_dir(exe_dir.string());
+      }
+    }
   }
   const fs::path cwd = fs::current_path(ec);
   if (!ec) {
@@ -555,7 +517,25 @@ std::string SparkleHost::canonical_arch_alias(std::string_view arch) {
       a == "qwen2_llm" || a == "qwen3_llm" || a == "qwen3_scorer") {
     return "qwen";
   }
+  if (a == "drama3_nvfp4" || a == "fish_drama3") return "drama3";
+  if (a == "flashhead_1.3b" || a == "flashhead_nvfp4" || a == "flashhead_bf16" || a == "wan_dit") {
+    return "flashhead";
+  }
+  if (a == "image_gen" || a == "portrait_gen" || a == "flux2_klein" || a == "qwen_image") {
+    return "flux2";
+  }
+  if (a == "video_gen" || a == "flf2v" || a == "motion_gen" || a == "wan22" || a == "ltx2") {
+    return "wan_motion";
+  }
+  if (a == "stt" || a == "parakeet_0.6b" || a == "parakeet-0.6b") return "parakeet";
   if (a == "d3_ultra" || a == "sparkscore_d3" || a == "sparkscore-d3") return "sparkscore";
+  if (a == "inkling2" || a == "inkling_2_mini" || a == "inkling-2-mini" || a == "sparkinkling") {
+    return "inkling";
+  }
+  if (a == "qwen4" || a == "qwen4_moe" || a == "qwen4_exp" || a == "qwen4-35b-a3b" ||
+      a == "qwen4_35b_a3b" || a == "sparkqwen-35b" || a == "sparkqwen_35b") {
+    return "sparkqwen";
+  }
   return a;
 }
 
@@ -566,18 +546,6 @@ std::string SparkleHost::resolve_library_for_arch(std::string_view arch) const {
   for (const auto& dir : search_dirs_) {
     const fs::path cand = fs::path(dir) / fname;
     if (fs::exists(cand, ec)) return cand.string();
-  }
-  // Fallback: match any discovered out-of-tree plugin whose declared arch or aliases match.
-  const std::string lower = to_lower_ascii(arch);
-  for (const auto& sp : discover()) {
-    if (sp.is_static || sp.library_path.empty()) continue;
-    if (sp.arch == canon || sp.arch == lower) return sp.library_path;
-    GlitterSparkleV1 tmp{};
-    tmp.arch = sp.arch.c_str();
-    tmp.aliases = sp.aliases.c_str();
-    if (arch_matches_desc(&tmp, lower) || arch_matches_desc(&tmp, canon)) {
-      return sp.library_path;
-    }
   }
   return {};
 }

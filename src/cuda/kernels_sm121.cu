@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #include "glitter/kernels.hpp"
 #include "glitter/cuda_ctx.hpp"
 #include "glitter/dtype.hpp"
@@ -338,6 +336,49 @@ __global__ void nvfp4_gemv_batch_bf16_kernel(__nv_bfloat16* __restrict__ out,
   for (int blk = lane; blk < num_blocks_k; blk += 32) {
     const uint2 packed = __ldg(&row_w[blk]);
     const float scale = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(row_s + blk));
+    float2 w0, w1, w2, w3, w4, w5, w6, w7;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    std::uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
+    asm volatile(
+        "{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(packed.x));
+    asm volatile(
+        "{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(h4), "=r"(h5), "=r"(h6), "=r"(h7)
+        : "r"(packed.y));
+    w0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    w1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    w2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+    w3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+    w4 = __half22float2(*reinterpret_cast<const __half2*>(&h4));
+    w5 = __half22float2(*reinterpret_cast<const __half2*>(&h5));
+    w6 = __half22float2(*reinterpret_cast<const __half2*>(&h6));
+    w7 = __half22float2(*reinterpret_cast<const __half2*>(&h7));
+#else
+    w0 = make_float2(kE2M1Lut[packed.x & 0xFu], kE2M1Lut[(packed.x >> 4) & 0xFu]);
+    w1 = make_float2(kE2M1Lut[(packed.x >> 8) & 0xFu], kE2M1Lut[(packed.x >> 12) & 0xFu]);
+    w2 = make_float2(kE2M1Lut[(packed.x >> 16) & 0xFu], kE2M1Lut[(packed.x >> 20) & 0xFu]);
+    w3 = make_float2(kE2M1Lut[(packed.x >> 24) & 0xFu], kE2M1Lut[(packed.x >> 28) & 0xFu]);
+    w4 = make_float2(kE2M1Lut[packed.y & 0xFu], kE2M1Lut[(packed.y >> 4) & 0xFu]);
+    w5 = make_float2(kE2M1Lut[(packed.y >> 8) & 0xFu], kE2M1Lut[(packed.y >> 12) & 0xFu]);
+    w6 = make_float2(kE2M1Lut[(packed.y >> 16) & 0xFu], kE2M1Lut[(packed.y >> 20) & 0xFu]);
+    w7 = make_float2(kE2M1Lut[(packed.y >> 24) & 0xFu], kE2M1Lut[(packed.y >> 28) & 0xFu]);
+#endif
 
 #pragma unroll
     for (int b = 0; b < B; ++b) {
@@ -346,12 +387,30 @@ __global__ void nvfp4_gemv_batch_bf16_kernel(__nv_bfloat16* __restrict__ out,
       const uint4 x1 = __ldg(&x_vec[blk * 2 + 1]);
       const auto* xb0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
       const auto* xb1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-      const float dot = dot8_e2m1_f32(packed.x, __bfloat1622float2(xb0[0]),
-                                      __bfloat1622float2(xb0[1]), __bfloat1622float2(xb0[2]),
-                                      __bfloat1622float2(xb0[3])) +
-                        dot8_e2m1_f32(packed.y, __bfloat1622float2(xb1[0]),
-                                      __bfloat1622float2(xb1[1]), __bfloat1622float2(xb1[2]),
-                                      __bfloat1622float2(xb1[3]));
+      const float2 a0 = __bfloat1622float2(xb0[0]);
+      const float2 a1 = __bfloat1622float2(xb0[1]);
+      const float2 a2 = __bfloat1622float2(xb0[2]);
+      const float2 a3 = __bfloat1622float2(xb0[3]);
+      const float2 a4 = __bfloat1622float2(xb1[0]);
+      const float2 a5 = __bfloat1622float2(xb1[1]);
+      const float2 a6 = __bfloat1622float2(xb1[2]);
+      const float2 a7 = __bfloat1622float2(xb1[3]);
+      float dot = fmaf(w0.x, a0.x, 0.0f);
+      dot = fmaf(w0.y, a0.y, dot);
+      dot = fmaf(w1.x, a1.x, dot);
+      dot = fmaf(w1.y, a1.y, dot);
+      dot = fmaf(w2.x, a2.x, dot);
+      dot = fmaf(w2.y, a2.y, dot);
+      dot = fmaf(w3.x, a3.x, dot);
+      dot = fmaf(w3.y, a3.y, dot);
+      dot = fmaf(w4.x, a4.x, dot);
+      dot = fmaf(w4.y, a4.y, dot);
+      dot = fmaf(w5.x, a5.x, dot);
+      dot = fmaf(w5.y, a5.y, dot);
+      dot = fmaf(w6.x, a6.x, dot);
+      dot = fmaf(w6.y, a6.y, dot);
+      dot = fmaf(w7.x, a7.x, dot);
+      dot = fmaf(w7.y, a7.y, dot);
       acc[b] = fmaf(dot, scale, acc[b]);
     }
   }
@@ -366,40 +425,144 @@ __global__ void nvfp4_gemv_batch_bf16_kernel(__nv_bfloat16* __restrict__ out,
   }
 }
 
-/// Vectorized BF16 GEMV (8 warps/block, 1 warp/row, grid.y = batch rows).
-__global__ void bf16_gemv_bf16_kernel(__nv_bfloat16* __restrict__ out,
-                                      const __nv_bfloat16* __restrict__ x,
-                                      const __nv_bfloat16* __restrict__ w,
-                                      const __nv_bfloat16* __restrict__ bias, int M, int K) {
+/// Vectorized multi-row BF16 GEMV (8 warps/block, 1 warp/row; reads W ONCE across B rows!).
+template <int B>
+__global__ void bf16_gemv_batch_bf16_kernel(__nv_bfloat16* __restrict__ out,
+                                            const __nv_bfloat16* __restrict__ x,
+                                            const __nv_bfloat16* __restrict__ w,
+                                            const __nv_bfloat16* __restrict__ bias, int M, int K) {
   constexpr int kWarpsPerBlock = 8;
   const int warp_in_block = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * kWarpsPerBlock + warp_in_block;
   if (row >= M) return;
-  const int b = blockIdx.y;
 
   const int vec_k = K >> 3;  // K / 8
   const auto* row_w = reinterpret_cast<const uint4*>(w + static_cast<std::size_t>(row) * K);
-  const auto* x_vec = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(b) * K);
 
-  float acc = 0.0f;
+  float acc[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
   for (int i = lane; i < vec_k; i += 32) {
     const uint4 wv = __ldg(&row_w[i]);
-    const uint4 xv = __ldg(&x_vec[i]);
-    const auto* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
-    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+    const auto* wb2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    const float2 wf0 = __bfloat1622float2(wb2[0]);
+    const float2 wf1 = __bfloat1622float2(wb2[1]);
+    const float2 wf2 = __bfloat1622float2(wb2[2]);
+    const float2 wf3 = __bfloat1622float2(wb2[3]);
+
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      acc = fmaf(__bfloat162float(wb[j]), __bfloat162float(xb[j]), acc);
+    for (int b = 0; b < B; ++b) {
+      const auto* x_vec = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(b) * K);
+      const uint4 xv = __ldg(&x_vec[i]);
+      const auto* xb2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+      const float2 xf0 = __bfloat1622float2(xb2[0]);
+      const float2 xf1 = __bfloat1622float2(xb2[1]);
+      const float2 xf2 = __bfloat1622float2(xb2[2]);
+      const float2 xf3 = __bfloat1622float2(xb2[3]);
+      float sum = acc[b];
+      sum = fmaf(wf0.x, xf0.x, sum);
+      sum = fmaf(wf0.y, xf0.y, sum);
+      sum = fmaf(wf1.x, xf1.x, sum);
+      sum = fmaf(wf1.y, xf1.y, sum);
+      sum = fmaf(wf2.x, xf2.x, sum);
+      sum = fmaf(wf2.y, xf2.y, sum);
+      sum = fmaf(wf3.x, xf3.x, sum);
+      sum = fmaf(wf3.y, xf3.y, sum);
+      acc[b] = sum;
     }
   }
 
-  acc = warp_sum(acc);
-  if (lane == 0) {
-    if (bias != nullptr) {
-      acc += __bfloat162float(bias[row]);
+  const float bval = (bias != nullptr) ? __bfloat162float(bias[row]) : 0.0f;
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    float v = warp_sum(acc[b]);
+    if (lane == 0) {
+      out[static_cast<std::size_t>(b) * M + row] = __float2bfloat16(v + bval);
     }
-    out[static_cast<std::size_t>(b) * M + row] = __float2bfloat16(acc);
+  }
+}
+
+/// Fused vectorized multi-row BF16 SwiGLU GEMV (reads x ONCE per gate+up pair and W ONCE across B rows!).
+template <int B>
+__global__ void bf16_gemv_swiglu_batch_bf16_kernel(__nv_bfloat16* __restrict__ out,
+                                                   const __nv_bfloat16* __restrict__ x,
+                                                   const __nv_bfloat16* __restrict__ gate_w,
+                                                   const __nv_bfloat16* __restrict__ up_w, int M,
+                                                   int K) {
+  constexpr int kWarpsPerBlock = 8;
+  const int warp_in_block = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * kWarpsPerBlock + warp_in_block;
+  if (row >= M) return;
+
+  const int vec_k = K >> 3;
+  const auto* gw = reinterpret_cast<const uint4*>(gate_w + static_cast<std::size_t>(row) * K);
+  const auto* uw = reinterpret_cast<const uint4*>(up_w + static_cast<std::size_t>(row) * K);
+
+  float ag[B], au[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    ag[b] = 0.0f;
+    au[b] = 0.0f;
+  }
+
+  for (int i = lane; i < vec_k; i += 32) {
+    const uint4 gv = __ldg(&gw[i]);
+    const uint4 uv = __ldg(&uw[i]);
+    const auto* gb2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    const auto* ub2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+    const float2 gf0 = __bfloat1622float2(gb2[0]);
+    const float2 gf1 = __bfloat1622float2(gb2[1]);
+    const float2 gf2 = __bfloat1622float2(gb2[2]);
+    const float2 gf3 = __bfloat1622float2(gb2[3]);
+    const float2 uf0 = __bfloat1622float2(ub2[0]);
+    const float2 uf1 = __bfloat1622float2(ub2[1]);
+    const float2 uf2 = __bfloat1622float2(ub2[2]);
+    const float2 uf3 = __bfloat1622float2(ub2[3]);
+
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const auto* x_vec = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(b) * K);
+      const uint4 xv = __ldg(&x_vec[i]);
+      const auto* xb2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+      const float2 xf0 = __bfloat1622float2(xb2[0]);
+      const float2 xf1 = __bfloat1622float2(xb2[1]);
+      const float2 xf2 = __bfloat1622float2(xb2[2]);
+      const float2 xf3 = __bfloat1622float2(xb2[3]);
+      float sg = ag[b];
+      sg = fmaf(gf0.x, xf0.x, sg);
+      sg = fmaf(gf0.y, xf0.y, sg);
+      sg = fmaf(gf1.x, xf1.x, sg);
+      sg = fmaf(gf1.y, xf1.y, sg);
+      sg = fmaf(gf2.x, xf2.x, sg);
+      sg = fmaf(gf2.y, xf2.y, sg);
+      sg = fmaf(gf3.x, xf3.x, sg);
+      sg = fmaf(gf3.y, xf3.y, sg);
+      ag[b] = sg;
+
+      float su = au[b];
+      su = fmaf(uf0.x, xf0.x, su);
+      su = fmaf(uf0.y, xf0.y, su);
+      su = fmaf(uf1.x, xf1.x, su);
+      su = fmaf(uf1.y, xf1.y, su);
+      su = fmaf(uf2.x, xf2.x, su);
+      su = fmaf(uf2.y, xf2.y, su);
+      su = fmaf(uf3.x, xf3.x, su);
+      su = fmaf(uf3.y, xf3.y, su);
+      au[b] = su;
+    }
+  }
+
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    const float g = warp_sum(ag[b]);
+    const float u = warp_sum(au[b]);
+    if (lane == 0) {
+      out[static_cast<std::size_t>(b) * M + row] =
+          __float2bfloat16((g / (1.0f + __expf(-g))) * u);
+    }
   }
 }
 
@@ -752,11 +915,57 @@ void launch_bf16_gemv_rows_bf16(void* out_bf16, const void* x_bf16, const void* 
                                 cudaStream_t stream) {
   if (rows <= 0 || M <= 0 || K <= 0 || (K & 7) != 0) return;
   constexpr int kWarpsPerBlock = 8;
-  const dim3 grid((M + kWarpsPerBlock - 1) / kWarpsPerBlock, rows, 1);
-  bf16_gemv_bf16_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-      static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
-      static_cast<const __nv_bfloat16*>(w_bf16), static_cast<const __nv_bfloat16*>(bias_bf16), M,
-      K);
+  const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  const auto* xb = static_cast<const __nv_bfloat16*>(x_bf16);
+  auto* ob = static_cast<__nv_bfloat16*>(out_bf16);
+  const auto* wb = static_cast<const __nv_bfloat16*>(w_bf16);
+  const auto* bb = static_cast<const __nv_bfloat16*>(bias_bf16);
+  int r = 0;
+  while (r + 4 <= rows) {
+    bf16_gemv_batch_bf16_kernel<4><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, wb, bb, M, K);
+    r += 4;
+  }
+  const int rem = rows - r;
+  if (rem == 3) {
+    bf16_gemv_batch_bf16_kernel<3><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, wb, bb, M, K);
+  } else if (rem == 2) {
+    bf16_gemv_batch_bf16_kernel<2><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, wb, bb, M, K);
+  } else if (rem == 1) {
+    bf16_gemv_batch_bf16_kernel<1><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, wb, bb, M, K);
+  }
+}
+
+void launch_bf16_gemv_swiglu_rows_bf16(void* out_bf16, const void* x_bf16, const void* gate_w_bf16,
+                                       const void* up_w_bf16, int rows, int M, int K,
+                                       cudaStream_t stream) {
+  if (rows <= 0 || M <= 0 || K <= 0 || (K & 7) != 0) return;
+  constexpr int kWarpsPerBlock = 8;
+  const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  const auto* xb = static_cast<const __nv_bfloat16*>(x_bf16);
+  auto* ob = static_cast<__nv_bfloat16*>(out_bf16);
+  const auto* gw = static_cast<const __nv_bfloat16*>(gate_w_bf16);
+  const auto* uw = static_cast<const __nv_bfloat16*>(up_w_bf16);
+  int r = 0;
+  while (r + 4 <= rows) {
+    bf16_gemv_swiglu_batch_bf16_kernel<4><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, gw, uw, M, K);
+    r += 4;
+  }
+  const int rem = rows - r;
+  if (rem == 3) {
+    bf16_gemv_swiglu_batch_bf16_kernel<3><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, gw, uw, M, K);
+  } else if (rem == 2) {
+    bf16_gemv_swiglu_batch_bf16_kernel<2><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, gw, uw, M, K);
+  } else if (rem == 1) {
+    bf16_gemv_swiglu_batch_bf16_kernel<1><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+        ob + static_cast<std::size_t>(r) * M, xb + static_cast<std::size_t>(r) * K, gw, uw, M, K);
+  }
 }
 
 void launch_rope_qk_inplace_bf16(void* q_bf16, void* k_bf16, int num_q_heads, int num_kv_heads,

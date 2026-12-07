@@ -1,0 +1,85 @@
+{
+  "project": "Glitter",
+  "date": "2026-11-30",
+  "hardware": "NVIDIA DGX Spark (GB10, SM 12.1, 48 SMs, 24 MiB L2, 121.69 GiB unified LPDDR5X)",
+  "cuda_toolkit": "13.0 (V13.0.88)",
+  "cuda_arch": "sm_121a",
+  "build_metrics": {
+    "mac_host_clean_build_and_test_sec": 1.32,
+    "gb10_cuda_clean_build_and_test_sec": 5.14,
+    "gb10_cuda_incremental_build_and_test_sec": 3.50,
+    "compiler_warnings": 0,
+    "external_ml_dependencies": "none (pure C++20 + CUDA runtime/kernels)"
+  },
+  "roofline_bench_warm_clocks": {
+    "note": "Measured on a shared GB10 node with a 111.5 GiB resident background container active.",
+    "mem_copy_256mib_gbps": 106.01,
+    "nvfp4_gemv_4096x4096_us": 18.7,
+    "nvfp4_gemv_4096x4096_eff_gbps": 506.59,
+    "nvfp4_gemv_14336x4096_us": 175.6,
+    "nvfp4_gemv_14336x4096_eff_gbps": 188.29,
+    "nvfp4_gemv_4096x14336_us": 226.0,
+    "nvfp4_gemv_4096x14336_eff_gbps": 146.32,
+    "nvfp4_gemv_8192x8192_us": 284.9,
+    "nvfp4_gemv_8192x8192_eff_gbps": 132.61
+  },
+  "dual_model_live_poc": {
+    "models": [
+      {
+        "slot": "qwen2.5-0.5b-llm",
+        "source": "Qwen/Qwen2.5-0.5B-Instruct",
+        "arch": "qwen2 (24L, H=896, Q=14x64, KV=2x64, QKV bias)",
+        "quant": "canonical .glit (NVFP4_E2M1 block-16 + FP8_E4M3 scales + BF16 embed/norm/bias)",
+        "weight_mib": 451.75,
+        "kv_tokens_per_64kib_page": 128,
+        "peak_kv_pages": 24,
+        "priority": "Background (L2-warm burst=4)"
+      },
+      {
+        "slot": "qwen3-0.6b-scorer",
+        "source": "Qwen/Qwen3-Embedding-0.6B",
+        "arch": "qwen3 (28L, H=1024, Q=16x128, KV=8x128, QK-RMSNorm)",
+        "quant": "canonical .glit (NVFP4_E2M1 block-16 + FP8_E4M3 scales + BF16 embed/norm)",
+        "weight_mib": 532.60,
+        "kv_tokens_per_64kib_page": 16,
+        "peak_kv_pages": 56,
+        "priority": "Interactive (400 ms SLA)"
+      }
+    ],
+    "shared_memory": {
+      "weight_arena_used_mib": 984.35,
+      "shared_scratchpad_high_water_kib": 325.0,
+      "shared_kv_pool_pages": 128,
+      "shared_kv_pool_page_kib": 64,
+      "shared_kv_pool_total_mib": 8.0,
+      "cross_model_lru_evictions": 36
+    },
+    "warm_run_metrics": {
+      "unified_load_ms": 3304.3,
+      "wall_runtime_ms": 710.4,
+      "total_quanta": 149,
+      "model_switches": 5,
+      "llm_quanta": 87,
+      "llm_gpu_ms": 277.2,
+      "llm_tok_per_sec": 313.8,
+      "llm_deadline_misses": 0,
+      "scorer_quanta": 62,
+      "scorer_gpu_ms": 194.7,
+      "scorer_tok_per_sec": 318.4,
+      "scorer_query_latencies_ms": [53.2, 41.3, 49.8, 50.4],
+      "scorer_deadline_misses": 0,
+      "tensor_bus_publishes": 4,
+      "tensor_bus_on_device": true
+    },
+    "quality_verification": {
+      "llm_output_coherent": true,
+      "llm_output_text": "Sharing a single GPU KV cache pool across multiple models on a unified-memory box enables efficient data sharing and improved performance, as it reduces latency and improves scalability, while running separate servers would introduce additional overhead and complexity.",
+      "semantic_cosine_similarities": {
+        "cuda_gpu_vs_gpu_mem_same_topic": 0.6866,
+        "cooking_vs_baking_same_topic": 0.7649,
+        "cuda_gpu_vs_cooking_unrelated": 0.3195,
+        "gpu_mem_vs_baking_unrelated": 0.2986
+      }
+    }
+  }
+}

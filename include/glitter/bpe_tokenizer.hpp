@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #pragma once
 
 #include <array>
@@ -14,7 +12,7 @@
 namespace glitter {
 
 /// Zero-dependency HuggingFace `tokenizer.json` byte-level BPE tokenizer.
-/// Supports both Qwen3.5 (`\p{N}` single-digit) and o200k (`\p{N}{1,3}`,
+/// Supports both Qwen3.5 (`\p{N}` single-digit) and o200k/Inkling (`\p{N}{1,3}`,
 /// case-split) pre-tokenizers, plus both string (`"a b"`) and pair (`["a","b"]`) merges.
 class BpeTokenizer {
  public:

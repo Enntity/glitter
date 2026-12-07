@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Enntity Labs
 """Offline NVFP4 block-16 quantizer & `.glit` v1 model packer for Glitter (SM121).
 
 Converts HuggingFace Qwen2 / Qwen2.5 / Qwen3 safetensors checkpoints into

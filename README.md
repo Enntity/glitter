@@ -1,80 +1,137 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<p align="center"><img src="docs/assets/banner.gif" alt="Glitter: minimal C++20/CUDA SM121 multi-model inference runtime with dynamic Sparkle plugins for NVIDIA DGX Spark. 1 shared CUDA stream, 1.4 s cold boot, 0 baked-in models." width="100%"></p>
+<p align="center"><img src="docs/assets/banner.gif" alt="Glitter: minimal C++20/CUDA SM121 multi-model inference runtime with dynamic Sparkle plugins for NVIDIA DGX Spark." width="100%"></p>
 
 # Glitter
 
-**Minimal C++20/CUDA multi-model inference runtime with dynamic model plugins (*Sparkles*), built for NVIDIA DGX Spark (GB10 / SM121).**
+**Minimal, ultra-optimized C++20/CUDA multi-model inference runtime with modular dynamic plugins (*Sparkles*), built from scratch for NVIDIA DGX Spark (GB10 / SM121).**
 
-Glitter runs any combination of models that fit in unified memory inside one process, one CUDA context, and one shared stream — dynamically `dlopen()`-ing support only for the model architectures you actually install and load.
+Glitter treats a single unified-memory Spark box as one cohesive neural host rather than N competing inference processes — and via **Sparkles**, it supports any combination of models that fit in memory with **0% performance penalty**, dynamically `dlopen()`-ing support **only** for the architectures you actually load.
 
-- **Tiny, model-agnostic core (`libglitter_runtime.so` + `glitter`):** Zero model code, zero TensorRT, and zero CUTLASS in the core runtime. Model families compile independently into `libglitter_sparkle_<arch>.so` plugins against the versioned `GlitterSparkleV1` C ABI (`include/glitter/sparkle.hpp`).
-- **Out-of-tree Sparkle SDK (`find_package(Glitter)`):** Install Glitter core once (`cmake --install`), then build any model plugin in its own repository without pulling unrelated model code, weights, or dependencies.
-- **256-byte-aligned `.glit` v1 packs:** Standardizes weights (`NVFP4_E2M1`, `FP8_E4M3`, `BF16`, `F32`) in mmap-friendly `.glit` binaries wrapped by `sparkle.json` manifests for sub-2-second cold starts.
-- **Three-tier shared memory layout:**
-  1. **Shared `WeightArena`:** Per-`ModelId` coalescing allocator (`alloc_for` / `free_owner`) for N co-resident models and live unload/hot-swap.
-  2. **Global `KvPagePool`:** Fixed-size physical byte pages shared across stateful models with prefix pinning, LRU eviction, and per-model purge.
-  3. **Shared `Scratchpad` + zero-copy `TensorBus`:** Single transient activation arena and direct in-process tensor handoff.
-- **Deadline-aware `QuantumScheduler` & cooperative GPU preemption:** `PriorityGpuLock` + `GpuYieldHook` let Hard-RT audio/video workloads share one GB10 stream cleanly alongside background LLMs and scorers.
+- **One process, one CUDA context, one stream:** Eliminates OS/GPU context switching, duplicate runtime buffers, and L2 cache thrashing on GB10's unified LPDDR5X bus.
+- **Dynamic *Sparkles* plugin ABI (`GlitterSparkleV1`):** Core `glitter` (`147 KB`) and `libglitter_runtime.so` (`832 KB`) contain zero model code, zero TensorRT, zero cuBLAS, and zero CUTLASS. Each model family compiles into an isolated `libglitter_sparkle_<arch>.so` loaded strictly on demand:
+  - Pure CUDA Sparkles (e.g., `libglitter_sparkle_qwen.so`, `78 KB`) **never** map `libnvinfer.so`, `libcublas.so`, or FlashHead CUTLASS cubins.
+  - Only TRT-backed Sparkles link `libglitter_trt.so` → `libnvinfer.so`; only `libglitter_sparkle_flashhead.so` links CUTLASS 4.0 SM120F + cuBLAS.
+- **Canonical SM121 data types & portable `.sparkle` packs:** Standardizes weights onto `NVFP4_E2M1` (block-16 microscaled) and `BF16` in 256-byte-aligned `.glit` v1 packs wrapped by portable `sparkle.json` manifests (relative asset paths + options + multi-entity banks).
+- **Three-tier shared memory layout with live hot-swap:**
+  1. **Shared `WeightArena`:** Per-`ModelId` coalescing region allocator (`alloc_for` / `free_owner`) supporting N co-resident models and clean live unload/swap.
+  2. **Global Paged KV / State Pool (`KvPagePool`):** Fixed-size physical byte pages shared across stateful models with prefix pinning, LRU eviction, and per-model purge.
+  3. **Shared Activation `Scratchpad` + Zero-Copy `TensorBus`:** Single transient arena and direct in-process tensor exchange.
+- **L2-warm deadline scheduler (`QuantumScheduler`):** Hard-RT guard windows protect live audio frames between every FlashHead DiT step and LTX-VAE decode, delivering **0 audio underruns** while leaving **>27% free GPU headroom** for concurrent STT/LLM/scoring.
+
+## Verified Dynamic Isolation (`ldd` on GB10 SM121)
+
+| Artifact | `libglitter_runtime` | `libnvinfer` (TRT) | `libcublas` / CUTLASS |
+|---|:---:|:---:|:---:|
+| `build/glitter` | yes | **no** | **no** |
+| `build/libglitter_runtime.so` | — | **no** | **no** |
+| `build/sparkles/libglitter_sparkle_qwen.so` | yes | **no** | **no** |
+| `build/sparkles/libglitter_sparkle_sparkscore.so` | yes | **no** | **no** |
+| `build/sparkles/libglitter_sparkle_inkling.so` | yes | **no** | **no** |
+| `build/sparkles/libglitter_sparkle_parakeet.so` | yes | yes (FastConformer) | **no** |
+| `build/sparkles/libglitter_sparkle_drama3.so` | yes | yes (Fish DAC) | **no** |
+| `build/sparkles/libglitter_sparkle_flashhead.so` | yes | yes (W2V2/VAE) | yes (DiT) |
+
+## All-on-One-Box 5-Model GB10 Presence Stack (`glitter serve-presence`)
+
+All five production models co-resident in **one Glitter process** (`~60.9 GiB` GPU memory out of `121 GiB`, `>30 GiB` free headroom) with cooperative Hard-RT GPU preemption (`PriorityGpuLock` + `GpuYieldHook`) so live audio/video preempts LLM decode within `<= 24 ms` (1 token):
+
+| Sparkle Plugin | Model | Weight Arena | Measured GB10 Performance |
+|---|---|---:|---|
+| `drama3` | Fish Audio Drama 3 NVFP4 (40L + 13L Tower + DAC TRT) | `19.53 GiB` | **`12.00–12.64 ms/f`** (`3.67–3.87× RT`) |
+| `flashhead` | SoulX-FlashHead 1.3B SM121 NVFP4 DiT + W2V2/VAE TRT | `1.09 GiB` | **`430–492 ms / 24f`** (`49–56 fps`) |
+| `parakeet` | NVIDIA Parakeet Unified EN 0.6B (TRT FP16 + C++ RNNT) | `0.00 GiB` (`1.3 GiB` priv) | **`88–99 ms`** / `8.45 s` WAV (`~90× RT`) |
+| `sparkscore` | SparkScore `d3-ultra` 27B NVFP4 (48 GDN + 16 `prefix_bidir`) | `18.11 GiB` | **`174 ms`** warm (3-question `systemone`) |
+| `inkling` | Inkling 2 Mini 26.4B/3.4B Looped MoE NVFP4 (`64K` BF16 KV) | `14.33 GiB` | **`42–44.3 tok/s`**, tool calls + SSE, **`0` A/V underruns** |
+
+## Measured GB10 (SM 12.1) SparkLive Benchmarks
+
+Verified natively on 1× NVIDIA GB10 (`48 SMs`, CUDA 13.0, `-gencode=arch=compute_120f,code=sm_120f`, 0 warnings). Full sanitized receipt: [results/gb10_avatarlive_receipt.json](results/gb10_avatarlive_receipt.json).
+
+### Standalone Sparkles (`dlopen()` on demand) vs Legacy Atlas
+
+| Component | Legacy Atlas (GB10) | **Glitter Sparkles (SM121)** | Delta |
+|---|---:|---:|---:|
+| **Drama 3 40L Backbone (NVFP4)** | 8.92 ms | **8.64 ms** | **-3.1%** |
+| **Drama 3 13L AudioDecoder Tower (NVFP4)** | 6.04 ms | **3.36 ms** | **-44.4% (1.80× faster)** |
+| **Drama 3 Total Steady Frame** | 14.96 ms (3.10× RT) | **12.00 ms (3.87× RT)** | **-19.8% (1.25× faster)** |
+| **Drama 3 `/v1/audio/speech` API** | 18.53 ms (2.51× RT) | **12.26 ms (3.79× RT)** | **-33.8% (1.51× faster)** |
+| **FlashHead 24f Speech Chunk NVFP4** | 444.0 ms (54.1 fps) | **430.4 ms (55.8 fps)** | **+1.7 fps** |
+| **FlashHead 24f Speech Chunk BF16** | 533.3 ms (45.0 fps) | **517.2 ms (46.4 fps)** | **+1.4 fps** |
+
+### Unified Simultaneous Voice + Video (2 Dynamic Sparkles, 1 Process, 1 Stream)
+
+| Configuration | Unified Load | Shared Arena | Voice (Drama 3) | Video (FlashHead 24f) | Underruns | GB10 Duty | Free Headroom |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Avatar A (NVFP4 + NVFP4)** | 4.15 s | 20.57 GiB | 12.57 ms/f (3.69× RT) | 435.6 ms (**55.1 fps**) | **0** | **72.4%** | **27.6%** |
+| **Avatar B (NVFP4 + NVFP4)** | 4.19 s | 20.57 GiB | 12.63 ms/f (3.68× RT) | 434.2 ms (**55.3 fps**) | **0** | **72.4%** | **27.6%** |
+| **Single-Box Hybrid (NVFP4 + BF16 Tower)** | — | 16.18 GiB (TTS) | 18.6 ms/f (2.49× RT) | ~400 ms (~60 fps) | **0** | **~81%** | **~19%** (for live LLM/STT/Scorer) |
+
+### Live `glitter serve-avatar` + `SparkLive` Gateway E2E
+- Non-blocking `GET /health` during active GPU chunk rendering: **`1.94 ms`**
+- Instant avatar switch (`Avatar A ↔ Avatar B`, 0 weight reload): **`1.2 ms`** | Barge-in: **`1.4 ms`** | Director mood/gesture: **`1.2 ms`**
+- Parakeet 0.6B STT + overlapped zero-latency CPU prosody (`rms_db`, `brightness_db`, `f0_median_hz`, `f0_range_st`, `f0_end_rise_st`, `voicing_pct`, `words_per_sec`): **`106–144 ms`** for ~10 s WAV
+- Steady sample-locked `SAL1` A+V chunk wall time (including 18.9 MB RGB24 + 84.7 KB PCM over HTTP): **`669.7 ms`** / 960 ms window
+- Verified end-to-end with `sparklive/gateway/webrtc_gateway.py` streaming bidirectional WebRTC + paired `0x03` WebSocket frames + clean SIGTERM shutdown under active load.
+
+## Build & Run
+
+```bash
+# Host-only build + tests (~2.5s on macOS/CPU) or CUDA on GB10
+make test
+
+# Explicit Blackwell SM120f/SM121 build (auto-detects TensorRT 10.x & CUTLASS 4.x)
+cmake -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DGLITTER_CUDA=ON -DGLITTER_CUDA_ARCH=120f
+cmake --build build --parallel
+./build/glitter_tests
+./build/drama3_tests
+./build/parakeet_tests
+
+# Discover installed Sparkle plugins & verify memory admission before loading
+./build/glitter sparkles
+./build/glitter inspect /path/to/drama3-nvfp4.sparkle
+./build/glitter plan    /path/to/drama3-nvfp4.sparkle /path/to/flashhead-nvfp4.sparkle
+
+# Load any N Sparkles into one unified runtime
+./build/glitter run     /path/to/pack1.sparkle /path/to/pack2.sparkle ...
+
+# Serve the drop-in SparkLive HTTP/SAL1 live engine (:8791)
+./build/glitter serve-avatar --port 8791 --entity default --mood warm \
+  /path/to/drama3-nvfp4.sparkle \
+  /path/to/flashhead-nvfp4.sparkle
+
+# Run standalone or unified A/V benchmarks via Sparkle packs
+./build/glitter bench-drama3    --pack /path/to/drama3-nvfp4.sparkle
+./build/glitter bench-flashhead --pack /path/to/flashhead-nvfp4.sparkle
+./build/glitter avatar-unified  --drama-pack /path/to/drama3-nvfp4.sparkle \
+                                --flashhead-pack /path/to/flashhead-nvfp4.sparkle --entity default
+```
+
+## Authoring a New Sparkle
+
+Every Sparkle lives under `sparkles/<arch>/` and exports a single C ABI symbol `extern "C" const glitter::GlitterSparkleV1* glitter_sparkle_v1()` implementing:
+- `probe(pack, footprint*)` — dry-run memory footprint (weights, private state, KV min/ideal, scratch) for `glitter plan` admission control before allocating GPU memory.
+- `create(id, name)` / `destroy(slot)` — returns a `ModelSlot` subclass implementing `load_pack`, `unload`, `next_quantum`, `execute_quantum`, and JSON/binary `command()`.
+- Links ONLY `glitter_runtime` (plus optional `glitter_trt` or custom kernels scoped exclusively to that plugin).
+
+## Layout
+
+- **Core Runtime (`libglitter_runtime.{so,dylib}`):** `dtype.hpp`, `format.{hpp,cpp}`, `memory.{hpp,cpp}`, `tensor_bus.hpp`, `model.hpp`, `scheduler.{hpp,cpp}`, `sparkle.{hpp,cpp}`, `audio_io.{hpp,cpp}`, `avatar_server.{hpp,cpp}`, `cuda_ctx.{hpp,cu}`, `kernels_sm121.cu`
+- **Optional TRT Helper (`libglitter_trt.{so,dylib}`):** `trt_runner.{hpp,cpp}` (linked ONLY by TRT-using Sparkles)
+- **First-Party Sparkles (`sparkles/`):**
+  - `sparkles/drama3/` — Fish Audio Drama 3 NVFP4 (`40L` + `13L` CUDA Graphs + Fish DAC TRT + multi-entity voice refs)
+  - `sparkles/flashhead/` — SoulX-FlashHead 1.3B DiT (SM121 CUTLASS NVFP4 & BF16 + Wav2Vec2/LTX-VAE TRT + Kling Wander Banks, settle-to-home, live gestures)
+  - `sparkles/parakeet/` — NVIDIA Parakeet Unified EN 0.6B STT (FastConformer TRT FP16 + native C++ log-Mel + 2L LSTM/Joint greedy RNNT)
+  - `sparkles/sparkscore/` — SparkScore `d3-ultra` 27B NVFP4 (64L Qwen3.5 48 GDN + 16 `prefix_bidir` + calibrated FP32 readout; 0 TRT, 0 CUTLASS)
+  - `sparkles/inkling/` — Inkling 2 Mini Spark NVFP4 (24L→48 looped 128E top-8 MoE, 40 SWA + 8 Global no-RoPE, 64K pure BF16 KV, Hard-RT yield hook; 0 TRT, 0 CUTLASS)
+  - `sparkles/sparkqwen/` — Qwen4-35B-A3B SM121 NVFP4/MXFP8 MoE + ViT multimodal LLM with DFlash2 speculative decoding and incremental SSE XML tool calls
+  - `sparkles/flux2/` & `sparkles/wan_motion/` — On-demand cold-start portrait & idle-clip generator Sparkles for Avatar Studio
+  - `sparkles/qwen/` — Pure CUDA Qwen2.5/Qwen3 SM121 LLM & Embedder/Scorer (zero TRT, zero cuBLAS)
+- **CLI, Tools & Tests:** `src/main.cpp`, `tools/pack_avatarlive.py`, `tools/pack_parakeet.py`, `tools/pack_sparkscore.py`, `tools/pack_inkling.py`, `tools/pack_sparkqwen.py`, `tools/pack_glit.py`, `tools/run_dual_poc.py`, `tests/`
 
 ## Ecosystem
 
-- **[SparkScore](https://github.com/Enntity/sparkscore)** — First public out-of-tree Glitter Sparkle (`sparkle/libglitter_sparkle_sparkscore.so`): typed, calibrated System One decisions from `d3-ultra` 27B NVFP4 + native 27-layer ViT vision + UMA/NVMe FP8 pack store (`107 ms` JevBench p50, `1.4 s` boot, `58+` photos/s re-sort on one DGX Spark).
-
-## Build & Install
-
-```bash
-# Host-only CPU build + unit tests (~2 s on macOS/Linux)
-make test
-
-# NVIDIA Blackwell SM120/SM121 (DGX Spark GB10) build & install SDK
-cmake -B build -GNinja -DCMAKE_BUILD_TYPE=Release \
-  -DGLITTER_CUDA=ON -DGLITTER_CUDA_ARCH=sm_121a
-cmake --build build --parallel
-./build/glitter_tests
-cmake --install build --prefix /usr/local
-```
-
-### Build options
-
-| Option | Default | Description |
-|---|---|---|
-| `GLITTER_CUDA` | `AUTO` | Enable CUDA backend (`AUTO`, `ON`, `OFF`) |
-| `GLITTER_CUDA_ARCH` | `120f` | Blackwell target suffix (`120f`, `sm_121a`, etc.) |
-| `GLITTER_SPARKLES` | `qwen` | In-tree reference Sparkles to compile (`qwen`, or `NONE` for core-only) |
-| `GLITTER_TRT` | `OFF` | Build optional `libglitter_trt.so` TensorRT helper (`AUTO`, `ON`, `OFF`) |
-| `GLITTER_BUILD_TESTS` | `ON` | Build `glitter_tests` |
-
-## Writing an Out-of-Tree Sparkle
-
-Install Glitter core (`cmake --install`), then link `Glitter::runtime` in your plugin repo:
-
-```cmake
-cmake_minimum_required(VERSION 3.22)
-project(my_sparkle LANGUAGES CXX CUDA)
-
-find_package(Glitter REQUIRED)
-glitter_add_external_sparkle(my_model IEEE_CUDA
-  my_model.cpp
-  kernels.cu
-)
-install(TARGETS glitter_sparkle_my_model
-  LIBRARY DESTINATION lib/glitter/sparkles
-)
-```
-
-Export `extern "C" const glitter::GlitterSparkleV1* glitter_sparkle_v1()` (and optionally `extern "C" int glitter_sparkle_serve_main(int argc, char** argv)` for `glitter serve <arch>` / `glitter serve-<arch>`). Glitter discovers plugins automatically from `$GLITTER_SPARKLE_PATH`, `<exe_dir>/sparkles`, `<prefix>/lib/glitter/sparkles`, and `~/.local/lib/glitter/sparkles`.
-
-## CLI
-
-```bash
-glitter info                       # GPU / SM121 capabilities
-glitter bench                      # GB10 memory bandwidth + NVFP4 GEMV rooflines
-glitter sparkles                   # List discovered Sparkle plugins
-glitter inspect <pack|file.glit>   # Inspect pack manifest, .glit tensors & memory probe
-glitter plan <pack1> [pack2 ...]   # Dry-run unified memory admission control
-glitter run <pack1> [pack2 ...]    # Load N Sparkles into one shared process
-glitter serve <arch> [args...]     # Run a Sparkle's native server (or `glitter serve-<arch>`)
-```
+- **[SparkLive](https://github.com/Enntity/sparklive)** — Open-source real-time voice & 25 fps neural video avatar stack powered by Glitter (WebRTC/WS gateway, real-time Voice-Call Bridge for external bots, Avatar Studio, browser/Python SDKs, and macOS SwiftUI reference app).
+- **[SparkScore](https://github.com/Enntity/sparkscore)** — Out-of-tree Glitter Sparkle for typed, calibrated System One decisions (`d3-ultra` 27B NVFP4 + native ViT vision).
 
 ## License
 

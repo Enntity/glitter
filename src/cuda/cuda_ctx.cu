@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #include "glitter/cuda_ctx.hpp"
 #include "glitter/memory.hpp"
 

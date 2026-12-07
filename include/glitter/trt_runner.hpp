@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Enntity Labs
 #pragma once
 
 #include <cstddef>
@@ -14,7 +12,7 @@
 namespace glitter {
 
 /// Minimal native TensorRT 10.x plan runner executing directly on Glitter's single CUDA stream.
-/// Useful for audio codecs, vision encoders, VAEs, and streaming conformer models.
+/// Used for Fish DAC 44.1 kHz, Wav2Vec2 FP16, Causal LTX-VAE, and Parakeet FastConformer.
 class TrtPlanRunner {
  public:
   TrtPlanRunner() = default;
