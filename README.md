@@ -126,7 +126,10 @@ Every Sparkle lives under `sparkles/<arch>/` and exports a single C ABI symbol `
   - `sparkles/sparkqwen/` — Qwen4-35B-A3B SM121 NVFP4/MXFP8 MoE + ViT multimodal LLM with DFlash2 speculative decoding and incremental SSE XML tool calls
   - `sparkles/flux2/` & `sparkles/wan_motion/` — On-demand cold-start portrait & idle-clip generator Sparkles for Avatar Studio
   - `sparkles/qwen/` — Pure CUDA Qwen2.5/Qwen3 SM121 LLM & Embedder/Scorer (zero TRT, zero cuBLAS)
-- **CLI, Tools & Tests:** `src/main.cpp`, `tools/pack_avatarlive.py`, `tools/pack_parakeet.py`, `tools/pack_sparkscore.py`, `tools/pack_inkling.py`, `tools/pack_sparkqwen.py`, `tools/pack_glit.py`, `tools/run_dual_poc.py`, `tests/`
+  - `sparkles/ltx23/` — the LTX-2.x live video engine beside FlashHead (scenes, gesture and idle-clip forging that returns to the portrait); builds the `ltx23` plugin for LTX-2.3 weights
+  - `sparkles/ltx25/` — the same engine built as the `ltx25` plugin for LTX-2.5 NVFP4 weights; `sparkles/ltx25_enc/` is its prompt encoder
+  - `sparkles/qwen_image/` — Qwen-Image-2.1-Turbo NVFP4 for scenes and portraits
+- **CLI, Tools & Tests:** `src/main.cpp`, `tools/pack_avatarlive.py`, `tools/pack_parakeet.py`, `tools/pack_sparkscore.py`, `tools/pack_inkling.py`, `tools/pack_sparkqwen.py`, `tools/pack_ltx25.py`, `tools/pack_qwen_image.py`, `tools/pack_glit.py`, `tools/run_dual_poc.py`, `tests/`
 
 ## Ecosystem
 

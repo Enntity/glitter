@@ -13,9 +13,11 @@ inline constexpr ModelId kInvalidModelId = UINT32_MAX;
 
 /// Backing memory mode for allocations.
 enum class MemKind : std::uint8_t {
-  HostAligned = 0,  // 256B-aligned host allocation (macOS / CPU / test mode)
-  Device = 1,       // Dedicated CUDA device allocation (cudaMalloc)
-  Unified = 2,      // CUDA unified / managed memory (GB10 LPDDR5X preferred GPU)
+  HostAligned = 0,          // 256B-aligned host allocation (macOS / CPU / test mode)
+  Device = 1,               // Dedicated CUDA device allocation (cudaMalloc)
+  Unified = 2,              // CUDA unified / managed memory (GB10 LPDDR5X preferred GPU)
+  DisplayCarveout = 3,      // GB10 2 GiB L2-cached DISPLAY_FRM scanout heap (fails if unavailable)
+  DevicePreferCarveout = 4, // Try DisplayCarveout first, transparently fall back to Device
 };
 
 /// Raw contiguous aligned memory slab owned by Glitter.
@@ -44,7 +46,9 @@ class MemorySlab {
   MemKind kind_{MemKind::HostAligned};
 };
 
-/// Resident weight arena holding N models in one contiguous slab with per-model live load/unload.
+/// Resident weight arena holding N models in one contiguous slab with per-model live load/unload,
+/// plus automatic GB10 DisplayCarveout spillover and ephemeral dynamic slabs for on-demand Sparkles
+/// (100% released back to CUDA/Linux UMA immediately on `free_owner()`).
 class WeightArena {
  public:
   [[nodiscard]] bool init(std::size_t capacity_bytes, MemKind kind);
@@ -54,13 +58,27 @@ class WeightArena {
   [[nodiscard]] std::byte* alloc_for(ModelId owner, std::size_t bytes,
                                      std::size_t alignment = kAlignBytes) noexcept;
 
-  /// Free all regions owned by `owner` and coalesce adjacent free space for live Sparkle hot-swap.
+  /// Allocate a dedicated detachable slab tagged with `owner` (never reserves primary slab space;
+  /// immediately freed back to CUDA/UMA on `free_owner(owner)`). Ideal for on-demand NVMe Sparkles.
+  [[nodiscard]] std::byte* alloc_ephemeral_for(ModelId owner, std::size_t bytes,
+                                               std::size_t alignment = kAlignBytes) noexcept;
+
+  /// Free all regions & ephemeral slabs owned by `owner` and coalesce adjacent free space.
   std::size_t free_owner(ModelId owner) noexcept;
 
   void set_current_owner(ModelId owner) noexcept { current_owner_ = owner; }
   [[nodiscard]] ModelId current_owner() const noexcept { return current_owner_; }
+  void set_current_ephemeral(bool ephemeral) noexcept { current_ephemeral_ = ephemeral; }
+  [[nodiscard]] bool current_ephemeral() const noexcept { return current_ephemeral_; }
+  void set_allow_dynamic_growth(bool allow) noexcept { allow_dynamic_growth_ = allow; }
+  void set_use_display_carveout(bool enable) noexcept { use_display_carveout_ = enable; }
 
   [[nodiscard]] std::size_t used_bytes() const noexcept { return used_bytes_; }
+  [[nodiscard]] std::size_t ephemeral_bytes() const noexcept { return ephemeral_bytes_; }
+  [[nodiscard]] std::size_t carveout_bytes() const noexcept { return carveout_bytes_; }
+  [[nodiscard]] std::size_t total_allocated_bytes() const noexcept {
+    return used_bytes_ + ephemeral_bytes_ + carveout_bytes_;
+  }
   [[nodiscard]] std::size_t capacity_bytes() const noexcept { return slab_.size_bytes(); }
   [[nodiscard]] std::size_t free_bytes() const noexcept { return slab_.size_bytes() - used_bytes_; }
   [[nodiscard]] std::size_t largest_free_block() const noexcept;
@@ -75,20 +93,40 @@ class WeightArena {
     bool free{true};
   };
 
+  struct EphemeralAlloc {
+    ModelId owner{kInvalidModelId};
+    MemorySlab slab;
+    std::size_t aligned_offset{0};
+    std::size_t size{0};
+    bool is_carveout{false};
+  };
+
   MemorySlab slab_;
   std::vector<Region> regions_;
+  std::vector<EphemeralAlloc> ephemeral_;
   std::size_t used_bytes_{0};
+  std::size_t ephemeral_bytes_{0};
+  std::size_t carveout_bytes_{0};
   ModelId current_owner_{kInvalidModelId};
+  bool current_ephemeral_{false};
+  bool allow_dynamic_growth_{true};
+  bool use_display_carveout_{true};
 };
 
 /// RAII helper that tags all `WeightArena::alloc` calls within a scope to `owner`.
 class WeightOwnerScope {
  public:
-  WeightOwnerScope(WeightArena& arena, ModelId owner) noexcept
-      : arena_(arena), prev_(arena.current_owner()) {
+  WeightOwnerScope(WeightArena& arena, ModelId owner, bool ephemeral = false) noexcept
+      : arena_(arena),
+        prev_(arena.current_owner()),
+        prev_ephemeral_(arena.current_ephemeral()) {
     arena_.set_current_owner(owner);
+    arena_.set_current_ephemeral(ephemeral);
   }
-  ~WeightOwnerScope() { arena_.set_current_owner(prev_); }
+  ~WeightOwnerScope() {
+    arena_.set_current_owner(prev_);
+    arena_.set_current_ephemeral(prev_ephemeral_);
+  }
 
   WeightOwnerScope(const WeightOwnerScope&) = delete;
   WeightOwnerScope& operator=(const WeightOwnerScope&) = delete;
@@ -96,6 +134,7 @@ class WeightOwnerScope {
  private:
   WeightArena& arena_;
   ModelId prev_;
+  bool prev_ephemeral_{false};
 };
 
 /// Shared transient activation workspace reset between serial micro-quanta.

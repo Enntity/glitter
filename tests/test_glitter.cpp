@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -12,8 +13,11 @@
 #include <vector>
 
 #include "glitter/audio_io.hpp"
+#include "glitter/clip_tone.hpp"
+#include "glitter/display_carveout.hpp"
 #include "glitter/dtype.hpp"
 #include "glitter/format.hpp"
+#include "glitter/idle_pacing.hpp"
 #include "glitter/memory.hpp"
 #include "glitter/model.hpp"
 #include "glitter/prefix_ckpt_plan.hpp"
@@ -33,6 +37,99 @@
   } while (0)
 
 namespace {
+
+void test_clip_tone_follows_the_portrait() {
+  // A portrait of flat patches at many levels, with one patch of texture.
+  constexpr int w = 128, h = 128;
+  std::vector<std::uint8_t> portrait(w * h * 3);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const int block = (y / 16) * 8 + x / 16;
+      const int texture = (block == 27) ? ((x * 7 + y * 13) % 40) : 0;
+      for (int c = 0; c < 3; ++c) portrait[(y * w + x) * 3 + c] = static_cast<std::uint8_t>(30 + block * 3 + c * 8 + texture);
+    }
+  }
+  const auto darker = [](std::uint8_t v) { return static_cast<std::uint8_t>(std::lround(v * 0.85 - 4.0)); };
+  const auto furthest = [&](const std::uint8_t* frame, int x0, int x1) {
+    int worst = 0;
+    for (int y = 0; y < h; ++y) {
+      for (int x = x0; x < x1; ++x) {
+        for (int c = 0; c < 3; ++c) {
+          worst = std::max(worst, std::abs(frame[(y * w + x) * 3 + c] - portrait[(y * w + x) * 3 + c]));
+        }
+      }
+    }
+    return worst;
+  };
+
+  // Frame 0: the portrait as a darker, flatter render. Frame 1: the same, with something bright
+  // across its right quarter. Frame 2: nothing of the portrait at all.
+  std::vector<std::uint8_t> clip(3 * portrait.size());
+  for (std::size_t i = 0; i < portrait.size(); ++i) clip[i] = clip[portrait.size() + i] = darker(portrait[i]);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 96; x < w; ++x) {
+      for (int c = 0; c < 3; ++c) clip[portrait.size() + (y * w + x) * 3 + c] = 230;
+    }
+  }
+  for (std::size_t i = 0; i < portrait.size(); ++i) clip[2 * portrait.size() + i] = static_cast<std::uint8_t>((i * 2654435761u) >> 24);
+  const std::vector<std::uint8_t> filmed = clip;
+
+  glitter::match_clip_tone(clip.data(), 3, w, h, portrait.data());
+  GLIT_CHECK(furthest(filmed.data(), 0, w) > 10);
+  GLIT_CHECK(furthest(clip.data(), 0, w) <= 2);                     // the render is back on the portrait's tones
+  GLIT_CHECK(furthest(clip.data() + portrait.size(), 0, 96) <= 2);  // and so is what stands still around a mover
+  // A frame with nothing standing still keeps the correction of the frame before it.
+  const std::uint8_t* lost = clip.data() + 2 * portrait.size();
+  const std::uint8_t* lost_filmed = filmed.data() + 2 * portrait.size();
+  for (std::size_t i = 0; i < portrait.size(); i += 97) {
+    const std::uint8_t v = lost_filmed[i];
+    if (v > 20 && v < 200) GLIT_CHECK(std::abs(lost[i] - (v + 4.0) / 0.85) <= 3);
+  }
+
+  // The portrait itself is left as it is.
+  std::vector<std::uint8_t> same = portrait;
+  glitter::match_clip_tone(same.data(), 1, w, h, portrait.data());
+  GLIT_CHECK(furthest(same.data(), 0, w) <= 1);
+}
+
+void test_accents_come_sooner_when_the_moment_is_lively() {
+  GLIT_CHECK(std::fabs(glitter::accent_pace(0.5) - 1.0) < 1e-9);
+  GLIT_CHECK(std::fabs(glitter::accent_pace(1.0) - 2.5) < 1e-9);
+  GLIT_CHECK(std::fabs(glitter::accent_pace(0.0) - 0.4) < 1e-9);
+  GLIT_CHECK(glitter::accent_pace(0.75) > glitter::accent_pace(0.5));
+  GLIT_CHECK(glitter::accent_pace(7.0) == glitter::accent_pace(1.0));
+  GLIT_CHECK(glitter::accent_pace(-1.0) == glitter::accent_pace(0.0));
+}
+
+void test_rest_clips_come_in_a_shuffled_order() {
+  const std::vector<std::string> pool{"a", "b", "c", "d"};
+  glitter::ClipBag bag;
+  std::uint64_t rng = 0;
+  std::vector<std::string> played;
+  for (int i = 0; i < 400; ++i) played.push_back(bag.next(pool, rng));
+  int orders_that_differ = 0;
+  for (std::size_t pass = 0; pass < played.size(); pass += pool.size()) {
+    // every clip once per pass
+    std::vector<std::string> one(played.begin() + pass, played.begin() + pass + pool.size());
+    auto sorted = one;
+    std::sort(sorted.begin(), sorted.end());
+    GLIT_CHECK(sorted == pool);
+    if (pass > 0 && !std::equal(one.begin(), one.end(), played.begin() + pass - pool.size())) {
+      ++orders_that_differ;
+    }
+  }
+  // never the order of the pass before, and no clip follows itself, also from one pass to the next
+  GLIT_CHECK(orders_that_differ == 99);
+  for (std::size_t i = 1; i < played.size(); ++i) GLIT_CHECK(played[i] != played[i - 1]);
+  // a lone clip is all there is to play; a changed pool is followed at once
+  GLIT_CHECK(bag.next({"x"}, rng) == "x");
+  GLIT_CHECK(bag.next({"x"}, rng) == "x");
+  for (int i = 0; i < 8; ++i) {
+    const std::string id = bag.next({"p", "q"}, rng);
+    GLIT_CHECK(id == "p" || id == "q");
+  }
+  GLIT_CHECK(bag.next({}, rng).empty());
+}
 
 void test_dtypes() {
   GLIT_CHECK(glitter::align_up(1, 256) == 256);
@@ -1151,11 +1248,325 @@ void test_tool_choice_state() {
   }
 }
 
+void test_display_carveout_and_ephemeral_nvme_swap() {
+  namespace fs = std::filesystem;
+  // 1. GB10 PCI check helper
+  const fs::path root = "/tmp/glitter_carveout_test";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  const fs::path proc_dir = root / "gpus";
+  const fs::path pci_dir = root / "pci";
+  const std::string bus = "000f:01:00.0";
+  fs::create_directories(proc_dir / bus);
+  fs::create_directories(pci_dir / bus);
+  {
+    std::ofstream(proc_dir / bus / "information") << "Model: NVIDIA GB10\nDevice Minor: 0\n";
+    std::ofstream(pci_dir / bus / "vendor") << "0x10de\n";
+    std::ofstream(pci_dir / bus / "device") << "0x2e12\n";
+  }
+  std::string err;
+  GLIT_CHECK(glitter::DisplayCarveout::check_gb10_device_minor0(proc_dir.string(), pci_dir.string(),
+                                                                &err));
+  {
+    std::ofstream(pci_dir / bus / "device") << "0x2b85\n";
+  }
+  GLIT_CHECK(!glitter::DisplayCarveout::check_gb10_device_minor0(proc_dir.string(),
+                                                                 pci_dir.string(), &err));
+  fs::remove_all(root, ec);
+
+  // 2. largest_fit_2mib scanout heap validation
+  constexpr std::uint64_t kMiB = 1ull << 20;
+  constexpr std::uint64_t kFrm = 2046ull * kMiB;
+  std::uint64_t got = 0;
+  auto mock_heap = [&](std::uint64_t free_b) {
+    return [free_b](std::uint64_t ask, bool& fit, std::string*) -> bool {
+      fit = (ask <= free_b);
+      return true;
+    };
+  };
+  GLIT_CHECK(glitter::DisplayCarveout::largest_fit_2mib(kFrm, mock_heap(2043ull * kMiB), got, &err));
+  GLIT_CHECK(got == 2042ull * kMiB);
+  // Plain system RAM (allocating > region succeeds) must be refused!
+  GLIT_CHECK(!glitter::DisplayCarveout::largest_fit_2mib(kFrm, mock_heap(UINT64_MAX), got, &err));
+  // < half region must be refused!
+  GLIT_CHECK(!glitter::DisplayCarveout::largest_fit_2mib(kFrm, mock_heap(512ull * kMiB), got, &err));
+
+  // 3. Ephemeral WeightArena allocations & immediate reclaim
+  glitter::WeightArena arena;
+  GLIT_CHECK(arena.init(1024, glitter::MemKind::HostAligned));
+  auto* res = arena.alloc_for(1, 512);
+  GLIT_CHECK(res != nullptr && arena.used_bytes() == 512 && arena.ephemeral_bytes() == 0);
+  {
+    glitter::WeightOwnerScope eph_scope(arena, 2, /*ephemeral=*/true);
+    auto* e1 = arena.alloc(4096);
+    GLIT_CHECK(e1 != nullptr && arena.used_bytes() == 512 && arena.ephemeral_bytes() == 4096);
+  }
+  GLIT_CHECK(arena.free_owner(2) == 4096);
+  GLIT_CHECK(arena.ephemeral_bytes() == 0 && arena.used_bytes() == 512);
+
+  // 4. GlitFile::load_range_into partial stage read
+  const std::string glit_p = "/tmp/glitter_range_test.glit";
+  std::vector<std::uint8_t> a(512, 0x11), b(512, 0x77);
+  glitter::GlitWriter w(glitter::ModelKind::Custom);
+  GLIT_CHECK(w.add_tensor("stage0", glitter::DType::FP8_E4M3, {512}, a.data(), a.size()));
+  GLIT_CHECK(w.add_tensor("stage1", glitter::DType::FP8_E4M3, {512}, b.data(), b.size()));
+  GLIT_CHECK(w.write(glit_p, &err));
+  glitter::GlitFile gf;
+  GLIT_CHECK(gf.open(glit_p, &err));
+  const auto* t1 = gf.find("stage1");
+  GLIT_CHECK(t1 != nullptr);
+  std::vector<std::byte> buf(t1->byte_size);
+  GLIT_CHECK(gf.load_range_into(t1->rel_offset, t1->byte_size, buf.data(), false, &err));
+  GLIT_CHECK(std::memcmp(buf.data(), b.data(), b.size()) == 0);
+  gf.close();
+  std::remove(glit_p.c_str());
+
+  // 5. Dormant on-demand Sparkle hot-swap (0 bytes resident -> swap in -> unload -> 0 bytes)
+  struct DummyEphemeralSlot final : public glitter::ModelSlot {
+    explicit DummyEphemeralSlot(glitter::ModelId id) : id_(id) {}
+    glitter::ModelId id() const noexcept override { return id_; }
+    std::string_view name() const noexcept override { return "dummy-eph"; }
+    glitter::ModelKind kind() const noexcept override { return glitter::ModelKind::Custom; }
+    glitter::QuantumWork peek_work(std::int64_t) const noexcept override { return {}; }
+    glitter::QuantumOutcome execute_quantum(glitter::ExecContext&,
+                                            const glitter::QuantumWork&) override {
+      return {};
+    }
+    std::size_t resident_weight_bytes() const noexcept override { return bytes_; }
+    bool load_pack(const glitter::SparklePack&, glitter::SparkleRuntime& rt,
+                   std::string*) override {
+      auto* p = rt.weights->alloc(8192);
+      if (!p) return false;
+      bytes_ = 8192;
+      return true;
+    }
+    void unload(glitter::SparkleRuntime&) noexcept override { bytes_ = 0; }
+    bool command(std::string_view cmd, std::string_view, std::string* out,
+                 std::vector<std::byte>*, std::string*) override {
+      if (cmd == "ping") {
+        if (out) *out = "{\"pong\":true}";
+        return true;
+      }
+      return false;
+    }
+    glitter::ModelId id_;
+    std::size_t bytes_{0};
+  };
+  static const glitter::GlitterSparkleV1 kDummyDesc{
+      glitter::kSparkleAbiVersion,
+      "dummy_ondemand_test",
+      "",
+      "0.1.0",
+      glitter::ModelKind::Custom,
+      glitter::kSparkleCapNone,
+      nullptr,
+      [](glitter::ModelId id, const char*) -> glitter::ModelSlot* {
+        return new DummyEphemeralSlot(id);
+      },
+      [](glitter::ModelSlot* s) { delete s; },
+  };
+  glitter::register_static_sparkle(&kDummyDesc);
+  glitter::SparkleHost host;
+  GLIT_CHECK(host.init_arenas(4096, 16, 4096, 4096, glitter::MemKind::HostAligned, &err));
+  glitter::SparklePack dp;
+  dp.arch = "dummy_ondemand_test";
+  dp.name = "dummy-ephemeral";
+  GLIT_CHECK(host.register_dormant(dp, /*keep_warm_after_use=*/false));
+  GLIT_CHECK(host.weights().ephemeral_bytes() == 0);
+  glitter::ModelId did = glitter::kInvalidModelId;
+  bool swapped = false;
+  GLIT_CHECK(host.acquire_on_demand("dummy_ondemand_test", &did, &swapped, &err));
+  GLIT_CHECK(swapped && did != glitter::kInvalidModelId);
+  GLIT_CHECK(host.weights().ephemeral_bytes() == 8192);
+  std::string pong;
+  GLIT_CHECK(host.command(did, "ping", "{}", &pong, nullptr, &err));
+  GLIT_CHECK(pong == "{\"pong\":true}");
+  GLIT_CHECK(host.release_on_demand(did));
+  GLIT_CHECK(host.weights().ephemeral_bytes() == 0);
+  GLIT_CHECK(host.dynamic_swap_stats().total_swap_ins == 1);
+  GLIT_CHECK(host.dynamic_swap_stats().total_swap_outs == 1);
+}
+
+void test_qwen_image_and_ltx23_discovery(const char* argv0) {
+  namespace fs = std::filesystem;
+  glitter::SparkleHost host;
+  host.add_default_search_dirs(argv0);
+  const auto avail = host.discover();
+  bool has_qi = false;
+  bool has_ltx = false;
+  bool has_fh = false;
+  std::string ltx_path;
+  std::string fh_path;
+  for (const auto& info : avail) {
+    if (info.arch == "qwen_image") has_qi = true;
+    if (info.arch == "ltx23") {
+      has_ltx = true;
+      ltx_path = info.library_path;
+    }
+    if (info.arch == "flashhead") {
+      has_fh = true;
+      fh_path = info.library_path;
+    }
+  }
+  GLIT_CHECK(has_qi);
+  GLIT_CHECK(has_ltx);
+  GLIT_CHECK(has_fh);
+  if (!ltx_path.empty()) {
+    int dl_flags = RTLD_LAZY | RTLD_LOCAL;
+#if GLITTER_HAS_CUDA
+    dl_flags |= RTLD_NODELETE;
+#endif
+    void* h = ::dlopen(ltx_path.c_str(), dl_flags);
+    GLIT_CHECK(h != nullptr);
+    using SelfTestFn = int (*)();
+    auto st_fn = reinterpret_cast<SelfTestFn>(::dlsym(h, "glitter_ltx23_selftest"));
+    GLIT_CHECK(st_fn != nullptr);
+    GLIT_CHECK(st_fn() == 0);
+    ::dlclose(h);
+  }
+  if (!fh_path.empty()) {
+    int dl_flags = RTLD_LAZY | RTLD_LOCAL;
+#if GLITTER_HAS_CUDA
+    dl_flags |= RTLD_NODELETE;
+#endif
+    void* h = ::dlopen(fh_path.c_str(), dl_flags);
+    GLIT_CHECK(h != nullptr);
+    using SelfTestFn = int (*)();
+    auto st_fn = reinterpret_cast<SelfTestFn>(::dlsym(h, "glitter_flashhead_selftest"));
+    GLIT_CHECK(st_fn != nullptr);
+    GLIT_CHECK(st_fn() == 0);
+    ::dlclose(h);
+  }
+
+  // Verify staged_nvme=true probes at 0 permanent WeightArena bytes!
+  const fs::path dir = "/tmp/glitter_test_qwen_image.sparkle";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const std::string dit_p = (dir / "dit.glit").string();
+  const std::string enc_p = (dir / "enc.glit").string();
+  {
+    glitter::GlitWriter w(glitter::ModelKind::Custom);
+    w.set_metadata_json(R"({"arch":"qwen_image"})");
+    std::vector<std::uint16_t> buf(64, 0x3F80);
+    w.add_tensor("img_in.weight", glitter::DType::BF16, {8, 8}, buf.data(), buf.size() * 2);
+    std::string err;
+    GLIT_CHECK(w.write(dit_p, &err));
+    GLIT_CHECK(w.write(enc_p, &err));
+  }
+  {
+    std::ofstream ofs(dir / "sparkle.json");
+    ofs << R"({"arch":"qwen_image","name":"qi-test","weights":"dit.glit","assets":{"encoder_glit":"enc.glit"},"options":{"staged_nvme":"true"}})";
+  }
+  glitter::SparklePack pack;
+  std::string err;
+  GLIT_CHECK(glitter::SparklePack::load(dir.string(), pack, &err));
+  glitter::SparkleAdmissionPlan ap;
+  GLIT_CHECK(host.plan({pack}, ap, 0, 0, &err));
+  GLIT_CHECK(ap.fits && ap.entries.size() == 1);
+  GLIT_CHECK(ap.entries[0].resolved_arch == "qwen_image");
+  GLIT_CHECK(ap.entries[0].footprint.weight_bytes == 0);
+  fs::remove_all(dir);
+}
+
+void test_bg_yield_preemption_for_rt() {
+  // Verify cooperative 33ms slice yielding lets Hard-RT acquire GPU immediately mid-BG job
+  // while BG retains non_rt_owner_active_ and resumes all slices cleanly afterward.
+  glitter::PriorityGpuLock lock;
+  std::atomic<bool> bg_entered{false};
+  std::atomic<int> bg_slices_done{0};
+  std::atomic<int> yield_count{0};
+  std::atomic<bool> rt_ran_before_bg_done{false};
+
+  auto yield_fn = [](void* u) noexcept {
+    auto* ctx = static_cast<std::pair<glitter::PriorityGpuLock*, std::atomic<int>*>*>(u);
+    if (ctx->first->yield_bg_if_rt_waiting([]() noexcept {})) {
+      ctx->second->fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  std::pair<glitter::PriorityGpuLock*, std::atomic<int>*> yctx{&lock, &yield_count};
+  glitter::GpuYieldHook hook{yield_fn, &yctx};
+
+  std::thread bg([&] {
+    glitter::BgGpuGuard g(lock);
+    bg_entered.store(true, std::memory_order_release);
+    for (int s = 0; s < 12; ++s) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      bg_slices_done.fetch_add(1, std::memory_order_release);
+      hook.fn(hook.user);
+    }
+  });
+
+  while (!bg_entered.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  {
+    glitter::RtGpuGuard rtg(lock);
+    const double wait_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    GLIT_CHECK(wait_ms < 120.0);
+    if (bg_slices_done.load(std::memory_order_acquire) < 12) {
+      rt_ran_before_bg_done.store(true, std::memory_order_release);
+    }
+  }
+  bg.join();
+  GLIT_CHECK(bg_slices_done.load() == 12);
+  GLIT_CHECK(yield_count.load() >= 1);
+  GLIT_CHECK(rt_ran_before_bg_done.load());
+}
+
+void test_bg_media_priority_over_bg_llm() {
+  glitter::PriorityGpuLock lock;
+  std::atomic<bool> holder_ready{false};
+  std::atomic<bool> media_waiting{false};
+  std::atomic<bool> media_got_lock{false};
+  std::atomic<bool> bg_stole_lock{false};
+
+  // Hold FG LLM briefly while BG media queues up; verify try_lock_bg_immediate() fails and a
+  // second lock_bg() does NOT jump ahead of the waiting BG media request.
+  std::thread fg([&]() {
+    glitter::FgLlmGpuGuard g(lock);
+    holder_ready.store(true, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  });
+  while (!holder_ready.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  std::thread media([&]() {
+    media_waiting.store(true, std::memory_order_release);
+    glitter::BgMediaGpuGuard mg(lock);
+    media_got_lock.store(true, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  });
+  while (!media_waiting.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  GLIT_CHECK(!lock.try_lock_bg_immediate());
+
+  std::thread bg_llm([&]() {
+    glitter::BgGpuGuard bg(lock);
+    if (!media_got_lock.load(std::memory_order_acquire)) {
+      bg_stole_lock.store(true, std::memory_order_release);
+    }
+  });
+
+  fg.join();
+  media.join();
+  bg_llm.join();
+  GLIT_CHECK(media_got_lock.load());
+  GLIT_CHECK(!bg_stole_lock.load());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   (void)argc;
   test_dtypes();
+  test_clip_tone_follows_the_portrait();
+  test_accents_come_sooner_when_the_moment_is_lively();
+  test_rest_clips_come_in_a_shuffled_order();
   test_arenas_and_kv_pool();
   test_glit_format_roundtrip();
   test_tensor_bus();
@@ -1168,6 +1579,10 @@ int main(int argc, char** argv) {
   test_priority_gpu_lock_exclusivity();
   test_sampling_and_opener_penalties();
   test_tool_choice_state();
+  test_display_carveout_and_ephemeral_nvme_swap();
+  test_qwen_image_and_ltx23_discovery(argv[0]);
+  test_bg_yield_preemption_for_rt();
+  test_bg_media_priority_over_bg_llm();
   std::printf("ALL GLITTER TESTS PASSED\n");
   return 0;
 }

@@ -140,7 +140,8 @@ class SparkQwenEngine {
                           const std::string& ple_bin_path, const std::string& ple_mode,
                           WeightArena& arena, std::uint32_t max_ctx, std::uint32_t prefill_chunk,
                           std::string default_reasoning_effort, std::string* err_out = nullptr,
-                          const std::string& dflash2_path = {});
+                          const std::string& dflash2_path = {},
+                          std::uint32_t bg_max_ctx = 16384u, std::uint32_t aux_max_ctx = 8192u);
 
   [[nodiscard]] bool generate_prompt(std::string_view prompt_text, const GenerateParams& params,
                                      GenerateResult& out, void* stream = nullptr,
@@ -158,6 +159,33 @@ class SparkQwenEngine {
                           std::string* err_out = nullptr);
 
   void reset_cache(void* stream = nullptr);
+
+  /// Destroy cached per-bank decode/verify CUDA graphs (required when PLE storage pointer changes).
+  void invalidate_decode_graphs(void* stream = nullptr) noexcept;
+
+  /// Demote GPU-resident PLE table (~19.07 GiB) to zero-GPU-RAM mmap (< 5 ms) to create UMA
+  /// headroom for dormant LTX-2.5 / Qwen-Image workloads while keeping SparkQwen 100% live.
+  [[nodiscard]] bool demote_ple_to_mmap(void* stream = nullptr,
+                                        std::size_t* freed_bytes_out = nullptr,
+                                        std::string* err_out = nullptr);
+
+  /// Phase 1 (read-only on `*this`, safe off-lock under `ScopedGpuIoSuspend`): stream external
+  /// `ple_ngram.bin` into a detached GPU-resident table with fast chunk-level cancellation.
+  [[nodiscard]] bool prepare_resident_ple(Qwen4PleTable& staged_out,
+                                          bool (*cancel_fn)(void*) noexcept = nullptr,
+                                          void* cancel_user = nullptr,
+                                          std::string* err_out = nullptr) const;
+
+  /// Phase 2 (< 1 ms, requires SparkQwen quiescent): atomically swap staged resident PLE in and
+  /// invalidate cached decode graphs so subsequent decode steps re-capture with GPU gather.
+  [[nodiscard]] bool adopt_resident_ple(Qwen4PleTable&& staged, void* stream = nullptr,
+                                        std::string* err_out = nullptr);
+
+  [[nodiscard]] bool can_toggle_ple() const noexcept {
+    return loaded_ && !ple_bin_path_.empty() &&
+           (ple_table_.mode() == Qwen4PleTable::Mode::Mmap || ple_table_.owns_resident());
+  }
+  [[nodiscard]] Qwen4PleTable::Mode ple_mode() const noexcept { return ple_table_.mode(); }
 
   [[nodiscard]] const SparkQwenConfig& config() const noexcept { return cfg_; }
   [[nodiscard]] const Qwen4Tokenizer& tokenizer() const noexcept { return tok_; }
@@ -372,6 +400,7 @@ class SparkQwenEngine {
   Qwen4Tokenizer tok_;
   Qwen4PleGeometry ple_geom_;
   Qwen4PleTable ple_table_;
+  std::string ple_bin_path_;
   Qwen4VisionEncoder vision_;
   Qwen4DFlash2Drafter dflash2_;
   DFlashConfPolicy conf_policy_{};

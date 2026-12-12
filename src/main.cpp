@@ -16,6 +16,7 @@
 #include "glitter/audio_io.hpp"
 #include "glitter/avatar_server.hpp"
 #include "glitter/cuda_ctx.hpp"
+#include "glitter/display_carveout.hpp"
 #include "glitter/dtype.hpp"
 #include "glitter/format.hpp"
 #include "glitter/kernels.hpp"
@@ -71,6 +72,8 @@ void print_usage() {
       "Usage:\n"
       "  glitter info                                 Show build & SM121 GPU capabilities\n"
       "  glitter bench                                Run GB10 bandwidth + NVFP4 GEMV rooflines\n"
+      "  glitter display-carveout [--lock=PATH] -- <cmd...>\n"
+      "                                               Lend GB10 2 GiB display carveout to <cmd>\n"
       "  glitter sparkles                             List installed Sparkle plugins\n"
       "  glitter inspect <pack|file.glit>             Inspect a Sparkle pack or .glit binary\n"
       "  glitter plan <pack1> [pack2 ...]             Verify unified memory admission plan\n"
@@ -109,6 +112,14 @@ int cmd_info() {
               d.unified_addressing ? "yes" : "no", d.managed_memory ? "yes" : "no");
   std::printf("  L2 cache:         %.2f MiB\n",
               static_cast<double>(d.l2_cache_bytes) / (1024.0 * 1024.0));
+  std::string carv_msg;
+  if (glitter::DisplayCarveout::instance().init(/*allow_in_process_acquire=*/false, {},
+                                                &carv_msg)) {
+    const auto st = glitter::DisplayCarveout::instance().stats();
+    std::printf("  Display carveout: %.2f MiB L2-cached at 0x%llx\n",
+                static_cast<double>(st.capacity_bytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(st.base_va));
+  }
 #else
   std::printf("  CUDA backend:     disabled (host-only build; rebuild with CUDA=ON on Spark)\n");
 #endif
@@ -732,8 +743,11 @@ int cmd_avatar_unified(int argc, char** argv) {
 }
 
 bool load_presence_bundle(const std::string& bundle_path, std::vector<glitter::SparklePack>& packs,
+                          std::vector<glitter::SparklePack>& on_demand_packs,
                           glitter::AvatarServerConfig& cfg, bool has_entity_flag,
-                          bool has_mood_flag, bool has_preset_flag, std::string* err_out) {
+                          bool has_mood_flag, bool has_preset_flag, bool has_profile_flag,
+                          bool has_scene_cache_flag, bool& enable_display_carveout,
+                          std::string* err_out) {
   namespace fs = std::filesystem;
   std::ifstream ifs(bundle_path);
   if (!ifs) {
@@ -745,7 +759,11 @@ bool load_presence_bundle(const std::string& bundle_path, std::vector<glitter::S
   const std::string raw = ss.str();
   const fs::path base = fs::path(bundle_path).parent_path();
 
-  std::string def_ent, def_mood, pdir;
+  std::string def_ent, def_mood, pdir, prof, scdir;
+  bool want_carveout = false;
+  if (glitter::json::get_bool(raw, "display_carveout", want_carveout) && want_carveout) {
+    enable_display_carveout = true;
+  }
   if (!has_entity_flag && glitter::json::get_string(raw, "default_entity", def_ent) &&
       !def_ent.empty()) {
     cfg.default_entity = def_ent;
@@ -758,31 +776,47 @@ bool load_presence_bundle(const std::string& bundle_path, std::vector<glitter::S
     fs::path pp(pdir);
     cfg.preset_dir = pp.is_absolute() ? pp.string() : (base / pp).lexically_normal().string();
   }
+  if (!has_profile_flag && glitter::json::get_string(raw, "profile", prof) && !prof.empty()) {
+    cfg.profile = prof;
+  }
+  if (!has_scene_cache_flag && glitter::json::get_string(raw, "scene_cache_dir", scdir) &&
+      !scdir.empty()) {
+    fs::path sp(scdir);
+    cfg.scene_cache_dir = sp.is_absolute() ? sp.string() : (base / sp).lexically_normal().string();
+  }
 
-  // Parse `"sparkles": [ "a", "b", ... ]`
-  const std::size_t kpos = raw.find("\"sparkles\"");
-  const std::size_t lb = (kpos != std::string::npos) ? raw.find('[', kpos) : std::string::npos;
-  const std::size_t rb = (lb != std::string::npos) ? raw.find(']', lb) : std::string::npos;
-  if (lb == std::string::npos || rb == std::string::npos) {
-    if (err_out) *err_out = "Bundle missing 'sparkles' array: " + bundle_path;
-    return false;
-  }
-  std::size_t pos = lb + 1;
-  while (pos < rb) {
-    const std::size_t q1 = raw.find('"', pos);
-    if (q1 == std::string::npos || q1 >= rb) break;
-    const std::size_t q2 = raw.find('"', q1 + 1);
-    if (q2 == std::string::npos || q2 >= rb) break;
-    const std::string rel = raw.substr(q1 + 1, q2 - q1 - 1);
-    pos = q2 + 1;
-    if (rel.empty()) continue;
-    fs::path sp(rel);
-    const std::string resolved =
-        sp.is_absolute() ? sp.string() : (base / sp).lexically_normal().string();
-    glitter::SparklePack p;
-    if (!glitter::SparklePack::load(resolved, p, err_out)) return false;
-    packs.push_back(std::move(p));
-  }
+  auto parse_pack_array = [&](const std::string& key, std::vector<glitter::SparklePack>& out,
+                              bool required) -> bool {
+    const std::string pat = "\"" + key + "\"";
+    const std::size_t kpos = raw.find(pat);
+    const std::size_t lb = (kpos != std::string::npos) ? raw.find('[', kpos) : std::string::npos;
+    const std::size_t rb = (lb != std::string::npos) ? raw.find(']', lb) : std::string::npos;
+    if (lb == std::string::npos || rb == std::string::npos) {
+      if (required && err_out) *err_out = "Bundle missing '" + key + "' array: " + bundle_path;
+      return !required;
+    }
+    std::size_t pos = lb + 1;
+    while (pos < rb) {
+      const std::size_t q1 = raw.find('"', pos);
+      if (q1 == std::string::npos || q1 >= rb) break;
+      const std::size_t q2 = raw.find('"', q1 + 1);
+      if (q2 == std::string::npos || q2 >= rb) break;
+      const std::string rel = raw.substr(q1 + 1, q2 - q1 - 1);
+      pos = q2 + 1;
+      if (rel.empty()) continue;
+      fs::path sp(rel);
+      const std::string resolved =
+          sp.is_absolute() ? sp.string() : (base / sp).lexically_normal().string();
+      glitter::SparklePack p;
+      if (!glitter::SparklePack::load(resolved, p, err_out)) return false;
+      out.push_back(std::move(p));
+    }
+    return true;
+  };
+  if (!parse_pack_array("sparkles", packs, /*required=*/true)) return false;
+  (void)parse_pack_array("on_demand_sparkles", on_demand_packs, /*required=*/false);
+  (void)parse_pack_array("on_demand_packs", on_demand_packs, /*required=*/false);
+  (void)parse_pack_array("dormant_sparkles", on_demand_packs, /*required=*/false);
   return !packs.empty();
 }
 
@@ -791,6 +825,8 @@ int cmd_serve_avatar(int argc, char** argv) {
   const std::string entity_arg = get_arg(argc, argv, "--entity");
   const std::string mood_arg = get_arg(argc, argv, "--mood");
   const std::string preset_arg = get_arg(argc, argv, "--preset-dir");
+  const std::string profile_arg = get_arg(argc, argv, "--profile");
+  const std::string scene_cache_arg = get_arg(argc, argv, "--scene-cache");
   const std::string headroom_arg = get_arg(argc, argv, "--headroom-gib");
   const double headroom_gib = headroom_arg.empty() ? 0.0 : std::atof(headroom_arg.c_str());
   const std::size_t headroom_bytes =
@@ -802,14 +838,23 @@ int cmd_serve_avatar(int argc, char** argv) {
   cfg.default_entity = entity_arg.empty() ? "default" : entity_arg;
   cfg.default_mood = mood_arg.empty() ? "warm" : mood_arg;
   cfg.preset_dir = preset_arg;
+  if (!profile_arg.empty()) cfg.profile = profile_arg;
+  cfg.scene_cache_dir = scene_cache_arg;
 
   std::vector<glitter::SparklePack> packs;
+  std::vector<glitter::SparklePack> on_demand_packs;
   std::string llm_pack_path;
+  bool enable_display_carveout = false;
   std::string err;
   for (int i = 2; i < argc; ++i) {
     const std::string_view a(argv[i]);
+    if (a == "--display-carveout") {
+      enable_display_carveout = true;
+      continue;
+    }
     if (a == "--host" || a == "--port" || a == "--entity" || a == "--mood" ||
-        a == "--preset-dir" || a == "--headroom-gib") {
+        a == "--preset-dir" || a == "--headroom-gib" || a == "--profile" ||
+        a == "--scene-cache") {
       ++i;
       continue;
     }
@@ -817,9 +862,19 @@ int cmd_serve_avatar(int argc, char** argv) {
       llm_pack_path = argv[++i];
       continue;
     }
+    if ((a == "--on-demand-pack" || a == "--dormant-pack") && i + 1 < argc) {
+      glitter::SparklePack p;
+      if (!glitter::SparklePack::load(argv[++i], p, &err)) {
+        std::fprintf(stderr, "Failed to load on-demand pack: %s\n", err.c_str());
+        return 1;
+      }
+      on_demand_packs.push_back(std::move(p));
+      continue;
+    }
     if (a == "--bundle" && i + 1 < argc) {
-      if (!load_presence_bundle(argv[++i], packs, cfg, !entity_arg.empty(), !mood_arg.empty(),
-                                !preset_arg.empty(), &err)) {
+      if (!load_presence_bundle(argv[++i], packs, on_demand_packs, cfg, !entity_arg.empty(),
+                                !mood_arg.empty(), !preset_arg.empty(), !profile_arg.empty(),
+                                !scene_cache_arg.empty(), enable_display_carveout, &err)) {
         std::fprintf(stderr, "Failed to load bundle: %s\n", err.c_str());
         return 1;
       }
@@ -869,16 +924,23 @@ int cmd_serve_avatar(int argc, char** argv) {
     std::fprintf(
         stderr,
         "Usage: glitter serve-presence [--bundle <presence_bundle.json>] [--llm-pack <llm.sparkle>] "
-        "[--port 8791] [packs...]\n");
+        "[--on-demand-pack <pack.sparkle>] [--display-carveout] [--port 8791] [packs...]\n");
     return 1;
   }
 
   glitter::SparkleHost host(glitter::SchedulerConfig{35'000, 4});
   host.add_default_search_dirs(argv[0]);
+  if (!host.init_device(0, &err, enable_display_carveout)) {
+    std::fprintf(stderr, "CUDA init failed: %s\n", err.c_str());
+    return 1;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   if (!host.init_and_load(packs, 0, headroom_bytes, &err)) {
     std::fprintf(stderr, "SparkleHost init failed: %s\n", err.c_str());
     return 1;
+  }
+  for (auto& dp : on_demand_packs) {
+    (void)host.register_dormant(std::move(dp), /*keep_warm_after_use=*/false);
   }
   cfg.load_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return glitter::run_avatar_server(host, cfg);
@@ -1026,6 +1088,41 @@ int cmd_call(const char* argv0, const std::string& pack_path, const std::string&
   return 0;
 }
 
+int cmd_display_carveout(int argc, char** argv) {
+  std::string lock_path;
+  std::vector<std::string> child_argv;
+  bool seen_sep = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a(argv[i]);
+    if (!seen_sep) {
+      if (a == "--") {
+        seen_sep = true;
+        continue;
+      }
+      if (a == "--lock" && i + 1 < argc) {
+        lock_path = argv[++i];
+        continue;
+      }
+      if (a.rfind("--lock=", 0) == 0) {
+        lock_path = std::string(a.substr(7));
+        continue;
+      }
+      std::fprintf(stderr, "Unknown option before '--': %s\n", argv[i]);
+      return 2;
+    }
+    child_argv.emplace_back(argv[i]);
+  }
+  if (child_argv.empty()) {
+    std::fprintf(stderr,
+                 "Usage: glitter display-carveout [--lock=PATH] -- <command> [args...]\n");
+    return 2;
+  }
+  std::string err;
+  const int rc = glitter::DisplayCarveout::export_and_exec(lock_path, child_argv, &err);
+  if (!err.empty()) std::fprintf(stderr, "display-carveout error: %s\n", err.c_str());
+  return rc;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1036,6 +1133,7 @@ int main(int argc, char** argv) {
   const std::string_view cmd(argv[1]);
   if (cmd == "info") return cmd_info();
   if (cmd == "bench") return cmd_bench();
+  if (cmd == "display-carveout") return cmd_display_carveout(argc, argv);
   if (cmd == "sparkles") return cmd_sparkles(argv[0]);
   if (cmd == "inspect" && argc >= 3) return cmd_inspect(argv[0], argv[2]);
   if (cmd == "plan") return cmd_plan_or_run(argc, argv, false);

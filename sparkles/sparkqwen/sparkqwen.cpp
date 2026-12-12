@@ -245,6 +245,7 @@ void SparkQwenEngine::free_all() {
   d_gdn_verify_stage_gb_.clear();
 #endif
   ple_table_.close();
+  ple_bin_path_.clear();
   loaded_ = false;
   use_mxfp8_w8a8_ = false;
   cuda_graphs_enabled_ = false;
@@ -528,7 +529,8 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
                            const std::string& ple_bin_path, const std::string& ple_mode,
                            WeightArena& arena, std::uint32_t max_ctx, std::uint32_t prefill_chunk,
                            std::string default_reasoning_effort, std::string* err_out,
-                           const std::string& dflash2_path) {
+                           const std::string& dflash2_path, std::uint32_t bg_max_ctx,
+                           std::uint32_t aux_max_ctx) {
   free_all();
   cfg_ = SparkQwenConfig{};
   if (max_ctx > 0) cfg_.max_ctx = max_ctx;
@@ -738,9 +740,11 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
     eff_ple_mode = env_ple;
   }
   if (void* d_ple_tbl = opt("ple.ngram_table"); d_ple_tbl != nullptr) {
+    ple_bin_path_.clear();
     ple_table_.bind_resident(d_ple_tbl, ple_geom_.padded_rows(), ple_geom_.head_dim(),
                              ple_.weight_scale);
   } else if (!ple_bin_path.empty()) {
+    ple_bin_path_ = ple_bin_path;
     bool want_resident = (eff_ple_mode == "resident" || eff_ple_mode == "auto");
 #if GLITTER_HAS_CUDA
     if (eff_ple_mode == "auto" && want_resident) {
@@ -1049,14 +1053,14 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
   cuda_graphs_enabled_ = !prof_on && !(graph_env && std::strcmp(graph_env, "0") == 0);
 #endif
 
-  // 5. Allocate 3 isolated KV/state banks.
+  // 5. Allocate 3 isolated KV/state banks (Bank 0 full live ctx; Banks 1/2 right-sized to save UMA RAM).
   kv_bytes_ = 0;
   if (!alloc_bank(banks_[0], cfg_.max_ctx, 6, err_out)) return false;
   if (cfg_.max_ctx >= 4096u) {
-    const std::uint32_t bg_ctx = std::min<std::uint32_t>(cfg_.max_ctx, 32768u);
-    if (!alloc_bank(banks_[1], bg_ctx, 4, err_out)) return false;
-    const std::uint32_t aux_ctx = std::min<std::uint32_t>(cfg_.max_ctx, 16384u);
-    if (!alloc_bank(banks_[2], aux_ctx, 2, err_out)) return false;
+    const std::uint32_t eff_bg_ctx = std::min<std::uint32_t>(cfg_.max_ctx, bg_max_ctx);
+    if (eff_bg_ctx > 0 && !alloc_bank(banks_[1], eff_bg_ctx, 3, err_out)) return false;
+    const std::uint32_t eff_aux_ctx = std::min<std::uint32_t>(cfg_.max_ctx, aux_max_ctx);
+    if (eff_aux_ctx > 0 && !alloc_bank(banks_[2], eff_aux_ctx, 2, err_out)) return false;
   }
 
   // 6. Allocate reusable GPU scratch arena + zero-copy mapped PLE staging + GDN commit descriptors.
@@ -1105,6 +1109,85 @@ void SparkQwenEngine::reset_cache(void* stream) {
     (void)stream;
 #endif
   }
+}
+
+void SparkQwenEngine::invalidate_decode_graphs(void* stream) noexcept {
+#if GLITTER_HAS_CUDA
+  if (stream) {
+    (void)cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+  } else {
+    (void)cudaDeviceSynchronize();
+  }
+  for (int b = 0; b < kMaxKvBanks; ++b) {
+    auto& bank = banks_[b];
+    for (int reg = 0; reg < 2; ++reg) {
+      for (std::uint32_t k = 0; k <= Qwen4DFlash2Drafter::kBlockSize; ++k) {
+        if (bank.graph_exec[reg][k]) {
+          cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(bank.graph_exec[reg][k]));
+          bank.graph_exec[reg][k] = nullptr;
+        }
+        bank.graph_failed[reg][k] = false;
+      }
+    }
+  }
+#else
+  (void)stream;
+#endif
+}
+
+bool SparkQwenEngine::demote_ple_to_mmap(void* stream, std::size_t* freed_bytes_out,
+                                         std::string* err_out) {
+  if (freed_bytes_out) *freed_bytes_out = 0;
+  if (ple_table_.mode() == Qwen4PleTable::Mode::Mmap) return true;
+  if (!can_toggle_ple()) {
+    if (err_out) *err_out = "SparkQwen PLE cannot be toggled (embedded table or missing ple_table path)";
+    return false;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::size_t prev_bytes = ple_resident_bytes();
+  invalidate_decode_graphs(stream);
+  if (!ple_table_.open_mmap(ple_bin_path_, ple_geom_.padded_rows(), ple_geom_.head_dim(),
+                            ple_.weight_scale, err_out)) {
+    return false;
+  }
+  const std::size_t need_gather = static_cast<std::size_t>(cfg_.prefill_chunk) * cfg_.hidden_size;
+  if (h_ple_gather_.size() < need_gather) h_ple_gather_.resize(need_gather);
+  if (freed_bytes_out) *freed_bytes_out = prev_bytes;
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::fprintf(stderr,
+               "[glitter-sparkqwen] Demoted PLE resident -> mmap (freed %.2f GiB in %.1f ms)\n",
+               static_cast<double>(prev_bytes) / (1024.0 * 1024.0 * 1024.0), ms);
+  return true;
+}
+
+bool SparkQwenEngine::prepare_resident_ple(Qwen4PleTable& staged_out,
+                                           bool (*cancel_fn)(void*) noexcept, void* cancel_user,
+                                           std::string* err_out) const {
+  if (!loaded_ || ple_bin_path_.empty()) {
+    if (err_out) *err_out = "SparkQwen missing external ple_table path for resident promotion";
+    return false;
+  }
+  return staged_out.load_resident_file(ple_bin_path_, ple_geom_.padded_rows(),
+                                       ple_geom_.head_dim(), ple_.weight_scale, err_out, cancel_fn,
+                                       cancel_user);
+}
+
+bool SparkQwenEngine::adopt_resident_ple(Qwen4PleTable&& staged, void* stream,
+                                         std::string* err_out) {
+  if (staged.mode() != Qwen4PleTable::Mode::Resident || !staged.ready()) {
+    if (err_out) *err_out = "adopt_resident_ple requires a ready Resident Qwen4PleTable";
+    return false;
+  }
+  invalidate_decode_graphs(stream);
+  ple_table_.swap(staged);
+  staged.close();
+  h_ple_gather_.clear();
+  h_ple_gather_.shrink_to_fit();
+  std::fprintf(stderr,
+               "[glitter-sparkqwen] Promoted PLE mmap -> resident (%.2f GiB GPU-resident)\n",
+               static_cast<double>(ple_resident_bytes()) / (1024.0 * 1024.0 * 1024.0));
+  return true;
 }
 
 void SparkQwenEngine::run_linear(const LinearWeight& lw, const void* a_bf16, void* c_bf16,

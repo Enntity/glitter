@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 
@@ -358,8 +359,9 @@ std::vector<std::string_view> pretokenize_qwen(std::string_view s) {
   return pieces;
 }
 
+// `registers_out`: the file's per-mood takes (`"registers": {"curious": {...}, ...}`), when wanted.
 bool parse_single_voice_ref(JsonCursor& cur, VoiceRefSpec& spec,
-                            std::unordered_map<std::string, VoiceRefSpec>* registers_out = nullptr) {
+                            std::vector<std::pair<std::string, VoiceRefSpec>>* registers_out = nullptr) {
   if (!cur.consume('{')) return false;
   spec = VoiceRefSpec{};
   if (!cur.consume('}')) {
@@ -402,16 +404,16 @@ bool parse_single_voice_ref(JsonCursor& cur, VoiceRefSpec& spec,
             }
           }
         }
-      } else if (key == "registers" && registers_out != nullptr) {
-        if (!cur.consume('{')) return false;
-        if (!cur.consume('}')) {
+      } else if (key == "registers" && registers_out) {
+        if (!cur.consume('{')) {
+          cur.skip_value();  // not an object: as if it were absent
+        } else if (!cur.consume('}')) {
           while (cur.p < cur.end) {
-            std::string rname;
-            if (!cur.parse_string(rname)) return false;
-            if (!cur.consume(':')) return false;
-            VoiceRefSpec rspec{};
-            if (!parse_single_voice_ref(cur, rspec, nullptr)) return false;
-            if (!rname.empty()) (*registers_out)[to_lower_ascii(rname)] = std::move(rspec);
+            std::string name;
+            VoiceRefSpec take{};
+            if (!cur.parse_string(name) || !cur.consume(':')) return false;
+            if (!parse_single_voice_ref(cur, take)) return false;
+            registers_out->emplace_back(std::move(name), std::move(take));
             if (!cur.consume(',')) {
               if (!cur.consume('}')) return false;
               break;
@@ -625,16 +627,19 @@ bool Drama3PromptBuilder::load_entity_ref_file(const std::string& entity,
   }
   JsonCursor cur{raw.data(), raw.data() + raw.size()};
   VoiceRefSpec spec{};
-  std::unordered_map<std::string, VoiceRefSpec> regs;
-  if (!parse_single_voice_ref(cur, spec, &regs)) {
+  std::vector<std::pair<std::string, VoiceRefSpec>> takes;
+  if (!parse_single_voice_ref(cur, spec, &takes)) {
     if (err_out) *err_out = "failed to parse entity voice ref: " + json_path;
     return false;
   }
-  const std::string base_key = to_lower_ascii(entity);
-  refs_[base_key] = std::move(spec);
-  for (auto& [rname, rspec] : regs) {
-    refs_[base_key + ":" + rname] = std::move(rspec);
+  const std::string key = to_lower_ascii(entity);
+  // Takes from an earlier registration that this file no longer has are not kept.
+  const std::string takes_of = key + ":";
+  for (auto it = refs_.begin(); it != refs_.end();) {
+    it = it->first.rfind(takes_of, 0) == 0 ? refs_.erase(it) : std::next(it);
   }
+  refs_[key] = std::move(spec);
+  for (auto& [name, take] : takes) refs_[key + ":" + to_lower_ascii(name)] = std::move(take);
   return true;
 }
 

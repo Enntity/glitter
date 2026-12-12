@@ -4,12 +4,20 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+#include "glitter/display_carveout.hpp"
 
 namespace fs = std::filesystem;
 
@@ -225,6 +233,23 @@ std::string resolve_rel(const std::string& base_dir, const std::string& p) {
   fs::path fp(p);
   if (fp.is_absolute() || base_dir.empty()) return fp.lexically_normal().string();
   return (fs::path(base_dir) / fp).lexically_normal().string();
+}
+
+double proc_mem_available_gib() noexcept {
+#if defined(__linux__)
+  if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+    char line[128];
+    unsigned long long avail_kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+      if (std::sscanf(line, "MemAvailable: %llu kB", &avail_kb) == 1) {
+        std::fclose(f);
+        return static_cast<double>(avail_kb) / (1024.0 * 1024.0);
+      }
+    }
+    std::fclose(f);
+  }
+#endif
+  return -1.0;
 }
 
 }  // namespace
@@ -521,10 +546,25 @@ std::string SparkleHost::canonical_arch_alias(std::string_view arch) {
   if (a == "flashhead_1.3b" || a == "flashhead_nvfp4" || a == "flashhead_bf16" || a == "wan_dit") {
     return "flashhead";
   }
-  if (a == "image_gen" || a == "portrait_gen" || a == "flux2_klein" || a == "qwen_image") {
+  if (a == "qwen_image" || a == "qwen_image_21" || a == "qwen_image_2.1" ||
+      a == "qwen_image_turbo" || a == "qwen-image-2.1-turbo" || a == "qwen-image") {
+    return "qwen_image";
+  }
+  if (a == "image_gen" || a == "portrait_gen" || a == "flux2_klein") {
     return "flux2";
   }
-  if (a == "video_gen" || a == "flf2v" || a == "motion_gen" || a == "wan22" || a == "ltx2") {
+  if (a == "ltx25_enc" || a == "ltx25_text_enc" || a == "gemma4_ltx_enc") {
+    return "ltx25_enc";
+  }
+  if (a == "ltx25" || a == "ltx2.5" || a == "ltx25_nvfp4" || a == "ltx25_bf16" ||
+      a == "ltx25_22b") {
+    return "ltx25";
+  }
+  if (a == "ltx23" || a == "ltx2.3" || a == "ltx23_nvfp4" || a == "ltx23_bf16" ||
+      a == "ltx23_22b" || a == "ltx2") {
+    return "ltx23";
+  }
+  if (a == "video_gen" || a == "flf2v" || a == "motion_gen" || a == "wan22") {
     return "wan_motion";
   }
   if (a == "stt" || a == "parakeet_0.6b" || a == "parakeet-0.6b") return "parakeet";
@@ -581,7 +621,15 @@ std::vector<DiscoveredSparkle> SparkleHost::discover() const {
       if (fn.compare(0, kDsoPrefix.size(), kDsoPrefix) != 0) continue;
       if (fn.compare(fn.size() - kDsoExt.size(), kDsoExt.size(), kDsoExt) != 0) continue;
 
-      void* h = ::dlopen(ent.path().c_str(), RTLD_LAZY | RTLD_LOCAL);
+      int dl_flags = RTLD_LAZY | RTLD_LOCAL;
+#if GLITTER_HAS_CUDA
+      // Never allow dlclose() to unmap a CUDA Sparkle .so and run __cudaUnregisterFatBinary:
+      // under CUDA 13.x a subsequent dlopen() of the same .so leaves its kernel registry broken
+      // (cudaErrorSymbolNotFound / 500). RTLD_NODELETE keeps the tiny .text segment registered
+      // while 100% of GPU weights/workspaces remain owned & freed by SparkleHost/WeightArena.
+      dl_flags |= RTLD_NODELETE;
+#endif
+      void* h = ::dlopen(ent.path().c_str(), dl_flags);
       if (!h) continue;
       auto fn_ptr = reinterpret_cast<GlitterSparkleEntryFn>(::dlsym(h, "glitter_sparkle_v1"));
       if (fn_ptr) {
@@ -642,7 +690,13 @@ SparkleHost::PluginHandle* SparkleHost::acquire_plugin(std::string_view arch,
     return nullptr;
   }
 
-  void* handle = ::dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  int dl_flags = RTLD_NOW | RTLD_LOCAL;
+#if GLITTER_HAS_CUDA
+  // Pin CUDA Sparkle fatbinaries in the process so unload/swap-out (which frees 100% of GPU
+  // weights and workspaces) never calls __cudaUnregisterFatBinary and breaks future re-loads.
+  dl_flags |= RTLD_NODELETE;
+#endif
+  void* handle = ::dlopen(lib_path.c_str(), dl_flags);
   if (!handle) {
     if (err_out) {
       const char* de = ::dlerror();
@@ -682,6 +736,10 @@ void SparkleHost::release_plugin(const std::string& plugin_key) {
   if (it == plugins_.end()) return;
   --it->second.ref_count;
   if (it->second.ref_count <= 0) {
+    if (it->second.pin_open) {
+      it->second.ref_count = 0;
+      return;
+    }
     if (it->second.dl_handle) {
       if (cuda_.ready()) (void)cuda_.sync();
       ::dlclose(it->second.dl_handle);
@@ -690,17 +748,30 @@ void SparkleHost::release_plugin(const std::string& plugin_key) {
   }
 }
 
-bool SparkleHost::init_device(int device_ordinal, std::string* err_out) {
+bool SparkleHost::init_device(int device_ordinal, std::string* err_out, bool try_display_carveout) {
 #if GLITTER_HAS_CUDA
   if (!cuda_.ready()) {
-    return cuda_.init(device_ordinal, err_out);
+    if (!cuda_.init(device_ordinal, err_out)) return false;
   }
+  // Automatically import DisplayCarveout if inherited from `glitter display-carveout`,
+  // GLITTER_DISPLAY_CARVEOUT=1 is set, or caller requested in-process acquire.
+  (void)DisplayCarveout::instance().init(try_display_carveout);
   return true;
 #else
   (void)device_ordinal;
   (void)err_out;
+  (void)try_display_carveout;
   return true;
 #endif
+}
+
+bool SparkleHost::init_display_carveout(bool allow_in_process_acquire,
+                                        const std::string& lock_path, std::string* msg_out) {
+  return DisplayCarveout::instance().init(allow_in_process_acquire, lock_path, msg_out);
+}
+
+std::size_t SparkleHost::display_carveout_bytes() const noexcept {
+  return DisplayCarveout::instance().capacity_bytes();
 }
 
 bool SparkleHost::plan(const std::vector<SparklePack>& packs, SparkleAdmissionPlan& plan_out,
@@ -755,7 +826,7 @@ bool SparkleHost::plan(const std::vector<SparklePack>& packs, SparkleAdmissionPl
   std::size_t budget = mem_budget_bytes;
   if (budget == 0) {
     if (cuda_.ready()) {
-      const std::size_t free_b = cuda_.free_mem_bytes();
+      const std::size_t free_b = cuda_.free_mem_bytes() + DisplayCarveout::instance().free_bytes();
       constexpr std::size_t kReserve = 2ull * 1024ull * 1024ull * 1024ull;
       budget = (free_b > kReserve) ? (free_b - kReserve) : free_b;
     } else {
@@ -796,17 +867,27 @@ bool SparkleHost::init_arenas(std::size_t weight_bytes, std::size_t kv_pages,
                               std::size_t kv_page_bytes, std::size_t scratch_bytes,
                               MemKind mem_kind, std::string* err_out) {
   const MemKind kind = cuda_.ready() ? mem_kind : MemKind::HostAligned;
-  if (!weights_.init(std::max<std::size_t>(weight_bytes, 4096), kind)) {
-    if (err_out) *err_out = "Failed to allocate shared WeightArena";
-    return false;
-  }
-  if (!scratch_.init(std::max<std::size_t>(scratch_bytes, 4096), kind)) {
+  const MemKind aux_kind =
+      (cuda_.ready() && DisplayCarveout::instance().active() && kind == MemKind::Device)
+          ? MemKind::DevicePreferCarveout
+          : kind;
+  // Place Scratchpad and KvPagePool in the reclaimed GB10 DisplayCarveout first so they consume
+  // ZERO Linux system RAM when display carveout is active!
+  if (!scratch_.init(std::max<std::size_t>(scratch_bytes, 4096), aux_kind)) {
     if (err_out) *err_out = "Failed to allocate shared Scratchpad";
     return false;
   }
   if (!kv_pool_.init(static_cast<std::uint32_t>(std::max<std::size_t>(kv_pages, 16)),
-                     kv_page_bytes ? kv_page_bytes : (256ull * 1024ull), kind)) {
+                     kv_page_bytes ? kv_page_bytes : (256ull * 1024ull), aux_kind)) {
     if (err_out) *err_out = "Failed to allocate shared KvPagePool";
+    return false;
+  }
+  // Only subtract DisplayCarveout capacity from the primary WeightArena slab when we are NOT
+  // shrinking below the largest single-pack allocation (otherwise a single huge model would miss
+  // the primary slab and trigger dynamic spillover while leaving the primary slab unused!).
+  std::size_t primary_w = std::max<std::size_t>(weight_bytes, 4096);
+  if (!weights_.init(primary_w, kind)) {
+    if (err_out) *err_out = "Failed to allocate shared WeightArena";
     return false;
   }
   arenas_ready_ = true;
@@ -827,7 +908,25 @@ bool SparkleHost::init_and_load(const std::vector<SparklePack>& packs,
 
   constexpr std::size_t kPageBytes = 256ull * 1024ull;
   const std::size_t kv_pages = std::max<std::size_t>(64, ap.kv_pool_bytes / kPageBytes);
-  if (!init_arenas(ap.weight_arena_bytes, kv_pages, kPageBytes, ap.scratch_bytes, MemKind::Device,
+  std::size_t primary_w = ap.weight_arena_bytes;
+  if (cuda_.ready() && DisplayCarveout::instance().active()) {
+    // Scratchpad + KvPagePool go into DisplayCarveout first; compute remaining carveout space
+    // and only subtract what smaller per-tensor/smaller-pack allocations can actually absorb!
+    const std::size_t carv_cap = DisplayCarveout::instance().free_bytes();
+    const std::size_t aux_est =
+        align_up(std::max<std::size_t>(ap.scratch_bytes, 4096), kAlignBytes) +
+        align_up(kv_pages * kPageBytes, kAlignBytes);
+    const std::size_t carv_rem = (carv_cap > aux_est) ? (carv_cap - aux_est) : 0;
+    std::size_t max_single_pack = 0;
+    for (const auto& e : ap.entries) {
+      max_single_pack = std::max(max_single_pack, align_up(e.footprint.weight_bytes, kAlignBytes));
+    }
+    if (carv_rem > 128ull * 1024ull * 1024ull && ap.entries.size() > 1 &&
+        primary_w > max_single_pack + carv_rem) {
+      primary_w -= (carv_rem - 128ull * 1024ull * 1024ull);
+    }
+  }
+  if (!init_arenas(primary_w, kv_pages, kPageBytes, ap.scratch_bytes, MemKind::Device,
                    err_out)) {
     return false;
   }
@@ -838,7 +937,8 @@ bool SparkleHost::init_and_load(const std::vector<SparklePack>& packs,
   return true;
 }
 
-bool SparkleHost::load_sparkle(const SparklePack& pack, ModelId* id_out, std::string* err_out) {
+bool SparkleHost::load_sparkle(const SparklePack& pack, ModelId* id_out, std::string* err_out,
+                               bool ephemeral) {
   if (!arenas_ready_) {
     if (err_out) *err_out = "SparkleHost arenas not initialized";
     return false;
@@ -846,6 +946,10 @@ bool SparkleHost::load_sparkle(const SparklePack& pack, ModelId* id_out, std::st
   const std::string key = canonical_arch_alias(pack.arch);
   PluginHandle* ph = acquire_plugin(pack.arch, err_out);
   if (!ph) return false;
+
+  if (cuda_.ready() && ph->dl_handle) {
+    ph->pin_open = true;
+  }
 
   const ModelId id = next_id_++;
   const std::string slot_name = pack.name.empty() ? (ph->canonical_arch + "-" + std::to_string(id))
@@ -859,7 +963,7 @@ bool SparkleHost::load_sparkle(const SparklePack& pack, ModelId* id_out, std::st
 
   SparkleRuntime rt = runtime();
   {
-    WeightOwnerScope owner_guard(weights_, id);
+    WeightOwnerScope owner_guard(weights_, id, ephemeral);
     if (!slot_ptr->load_pack(pack, rt, err_out)) {
       slot_ptr->unload(rt);
       ph->desc->destroy(slot_ptr);
@@ -870,8 +974,13 @@ bool SparkleHost::load_sparkle(const SparklePack& pack, ModelId* id_out, std::st
     }
   }
 
+  if (ephemeral) {
+    swap_stats_.peak_ephemeral_bytes =
+        std::max(swap_stats_.peak_ephemeral_bytes, weights_.ephemeral_bytes());
+  }
+
   scheduler_.register_model(slot_ptr);
-  loaded_.push_back(LoadedSlot{id, slot_name, ph->canonical_arch, key, slot_ptr});
+  loaded_.push_back(LoadedSlot{id, slot_name, ph->canonical_arch, key, slot_ptr, ephemeral});
   if (id_out) *id_out = id;
   return true;
 }
@@ -881,6 +990,10 @@ bool SparkleHost::unload_sparkle(ModelId id) {
                          [id](const LoadedSlot& s) { return s.id == id; });
   if (it == loaded_.end()) return false;
 
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool was_ephemeral = it->ephemeral;
+  const std::string slot_name = it->name;
+  const std::string slot_arch = it->arch;
   scheduler_.unregister_model(id);
   SparkleRuntime rt = runtime();
   it->slot->unload(rt);
@@ -889,13 +1002,160 @@ bool SparkleHost::unload_sparkle(ModelId id) {
   if (pit != plugins_.end() && pit->second.desc && pit->second.desc->destroy) {
     pit->second.desc->destroy(it->slot);
   }
-  (void)weights_.free_owner(id);
+  const std::size_t reclaimed = weights_.free_owner(id);
   (void)kv_pool_.purge_model(id);
+  if (was_ephemeral) {
+    ++swap_stats_.total_swap_outs;
+    swap_stats_.last_reclaimed_bytes = reclaimed;
+    if (cuda_.ready()) (void)cuda_.sync();
+#if defined(__GLIBC__)
+    (void)::malloc_trim(0);
+#endif
+  }
+  for (auto& d : dormant_) {
+    if (d.active_id == id) d.active_id = kInvalidModelId;
+  }
 
   const std::string key = it->plugin_key;
   loaded_.erase(it);
   release_plugin(key);
+  if (was_ephemeral) {
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double avail = proc_mem_available_gib();
+    std::fprintf(stderr,
+                 "[glitter-swap] Unloaded ephemeral '%s' (%s) in %.0f ms | reclaimed=%.2f GiB | "
+                 "MemAvail=%.2f GiB\n",
+                 slot_name.c_str(), slot_arch.c_str(), ms,
+                 static_cast<double>(reclaimed) / (1024.0 * 1024.0 * 1024.0), avail);
+  }
   return true;
+}
+
+bool SparkleHost::register_dormant(SparklePack pack, bool keep_warm_after_use) {
+  if (pack.arch.empty()) return false;
+  const std::string canon = canonical_arch_alias(pack.arch);
+  for (auto& d : dormant_) {
+    if (d.canonical_arch == canon && d.pack.name == pack.name) {
+      d.pack = std::move(pack);
+      d.keep_warm_after_use = keep_warm_after_use;
+      return true;
+    }
+  }
+  dormant_.push_back(
+      DormantEntry{std::move(pack), canon, keep_warm_after_use, kInvalidModelId, 0, 0.0});
+  return true;
+}
+
+bool SparkleHost::prefetch_dormant(std::string_view arch_or_name) const noexcept {
+  const std::string canon = canonical_arch_alias(arch_or_name);
+  for (const auto& d : dormant_) {
+    if (d.canonical_arch == canon || d.pack.name == arch_or_name) {
+      bool any = false;
+      if (!d.pack.weights_path.empty()) {
+        any |= GlitFile::warm_nvme_cache(d.pack.weights_path);
+      }
+      for (const auto& [k, p] : d.pack.assets) {
+        if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".glit") == 0) {
+          any |= GlitFile::warm_nvme_cache(p);
+        }
+      }
+      return any;
+    }
+  }
+  return false;
+}
+
+bool SparkleHost::acquire_on_demand(std::string_view arch_or_name, ModelId* id_out,
+                                    bool* was_swapped_in, std::string* err_out) {
+  if (was_swapped_in) *was_swapped_in = false;
+  const std::string canon = canonical_arch_alias(arch_or_name);
+
+  // 1. Check already-loaded Sparkles first (zero latency).
+  for (const auto& s : loaded_) {
+    if (s.arch == canon || s.name == arch_or_name) {
+      if (id_out) *id_out = s.id;
+      return true;
+    }
+  }
+
+  // 2. Look up dormant catalog entry and stream from NVMe into an ephemeral slab!
+  for (auto& d : dormant_) {
+    if (d.canonical_arch == canon || d.pack.name == arch_or_name) {
+      const auto t0 = std::chrono::steady_clock::now();
+      ModelId loaded_id = kInvalidModelId;
+      if (!load_sparkle(d.pack, &loaded_id, err_out, /*ephemeral=*/true)) {
+        return false;
+      }
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+      d.active_id = loaded_id;
+      ++d.swap_in_count;
+      d.last_swap_in_ms = ms;
+      ++swap_stats_.total_swap_ins;
+      swap_stats_.last_swap_in_ms = ms;
+      swap_stats_.total_swap_in_ms += ms;
+      if (was_swapped_in) *was_swapped_in = true;
+      if (id_out) *id_out = loaded_id;
+      const double avail = proc_mem_available_gib();
+      std::fprintf(stderr,
+                   "[glitter-swap] Swapped in '%s' (%s) in %.0f ms | ephemeral=%.2f GiB | "
+                   "MemAvail=%.2f GiB\n",
+                   d.pack.name.c_str(), d.canonical_arch.c_str(), ms,
+                   static_cast<double>(weights_.ephemeral_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                   avail);
+      return true;
+    }
+  }
+
+  if (err_out) {
+    *err_out = "Sparkle '" + std::string(arch_or_name) + "' is neither loaded nor registered dormant";
+  }
+  return false;
+}
+
+bool SparkleHost::release_on_demand(ModelId id) {
+  if (id == kInvalidModelId) return false;
+  bool keep_warm = false;
+  for (const auto& d : dormant_) {
+    if (d.active_id == id) {
+      keep_warm = d.keep_warm_after_use;
+      break;
+    }
+  }
+  if (keep_warm) return true;
+  auto it = std::find_if(loaded_.begin(), loaded_.end(),
+                         [id](const LoadedSlot& s) { return s.id == id; });
+  if (it == loaded_.end() || !it->ephemeral) return false;
+  return unload_sparkle(id);
+}
+
+std::vector<DormantSparkleInfo> SparkleHost::dormant_slots() const {
+  std::vector<DormantSparkleInfo> out;
+  out.reserve(dormant_.size());
+  for (const auto& d : dormant_) {
+    out.push_back(DormantSparkleInfo{
+        d.pack.name,
+        d.canonical_arch,
+        d.pack.pack_path,
+        d.keep_warm_after_use,
+        d.active_id,
+        d.swap_in_count,
+        d.last_swap_in_ms,
+    });
+  }
+  return out;
+}
+
+const SparklePack* SparkleHost::find_dormant_pack(std::string_view arch_or_name) const noexcept {
+  const std::string canon = canonical_arch_alias(arch_or_name);
+  for (const auto& d : dormant_) {
+    if (d.canonical_arch == canon || d.pack.name == arch_or_name) {
+      return &d.pack;
+    }
+  }
+  return nullptr;
 }
 
 void SparkleHost::unload_all() {
@@ -955,6 +1215,7 @@ std::vector<LoadedSparkleInfo> SparkleHost::loaded_slots() const {
         s.slot ? s.slot->kind() : ModelKind::Custom,
         s.slot ? s.slot->resident_weight_bytes() : 0,
         s.slot,
+        s.ephemeral,
     });
   }
   return out;
@@ -962,7 +1223,9 @@ std::vector<LoadedSparkleInfo> SparkleHost::loaded_slots() const {
 
 std::vector<std::string> SparkleHost::loaded_plugin_paths() const {
   std::vector<std::string> out;
-  for (const auto& [k, ph] : plugins_) out.push_back(ph.path);
+  for (const auto& [k, ph] : plugins_) {
+    if (ph.ref_count > 0) out.push_back(ph.path);
+  }
   std::sort(out.begin(), out.end());
   return out;
 }

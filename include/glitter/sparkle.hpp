@@ -74,11 +74,32 @@ struct SparkleFootprint {
   std::size_t kv_bytes_ideal{0};
 };
 
-/// Optional cooperative preemption hook so background Sparkles (LLM/scorer) yield the single
-/// shared GPU stream between micro-quanta whenever a Hard-RT audio/video chunk is waiting.
+/// Optional cooperative preemption hook so background Sparkles (LLM/scorer/media) yield the single
+/// shared GPU stream between micro-quanta whenever a Hard-RT audio/video chunk or foreground LLM
+/// turn is waiting, and release GPU ownership across multi-second NVMe weight streaming / TRT load.
 struct GpuYieldHook {
   void (*fn)(void* user) noexcept{nullptr};
   void* user{nullptr};
+  void (*begin_io)(void* user) noexcept{nullptr};
+  void (*end_io)(void* user) noexcept{nullptr};
+};
+
+struct ScopedGpuIoSuspend {
+  const GpuYieldHook* hook{nullptr};
+  bool active{false};
+  explicit ScopedGpuIoSuspend(const GpuYieldHook* h) noexcept : hook(h) {
+    if (hook && hook->begin_io && hook->end_io) {
+      hook->begin_io(hook->user);
+      active = true;
+    }
+  }
+  ~ScopedGpuIoSuspend() noexcept {
+    if (active && hook && hook->end_io) {
+      hook->end_io(hook->user);
+    }
+  }
+  ScopedGpuIoSuspend(const ScopedGpuIoSuspend&) = delete;
+  ScopedGpuIoSuspend& operator=(const ScopedGpuIoSuspend&) = delete;
 };
 
 /// Optional per-thread streaming callback so HTTP SSE handlers receive live JSON/SSE chunks from
@@ -192,6 +213,26 @@ struct LoadedSparkleInfo {
   ModelKind kind{ModelKind::Custom};
   std::size_t weight_bytes{0};
   ModelSlot* slot{nullptr};
+  bool ephemeral{false};
+};
+
+struct DormantSparkleInfo {
+  std::string name;
+  std::string arch;
+  std::string pack_path;
+  bool keep_warm_after_use{false};
+  ModelId active_id{kInvalidModelId};
+  std::uint64_t swap_in_count{0};
+  double last_swap_in_ms{0.0};
+};
+
+struct DynamicSwapStats {
+  std::uint64_t total_swap_ins{0};
+  std::uint64_t total_swap_outs{0};
+  double last_swap_in_ms{0.0};
+  double total_swap_in_ms{0.0};
+  std::size_t last_reclaimed_bytes{0};
+  std::size_t peak_ephemeral_bytes{0};
 };
 
 /// Dynamic Sparkle host: discovers, dlopens ONLY required model plugins, plans unified memory,
@@ -213,7 +254,17 @@ class SparkleHost {
   [[nodiscard]] std::vector<DiscoveredSparkle> discover() const;
 
   /// Initialize single CUDA context (if CUDA enabled; gracefully stays host-only if unavailable).
-  [[nodiscard]] bool init_device(int device_ordinal = 0, std::string* err_out = nullptr);
+  /// Also attaches GB10 2 GiB DisplayCarveout automatically when inherited via env or enabled.
+  [[nodiscard]] bool init_device(int device_ordinal = 0, std::string* err_out = nullptr,
+                                 bool try_display_carveout = false);
+
+  /// Explicitly try to acquire/map the GB10 2 GiB display carveout (safe no-op if unavailable).
+  bool init_display_carveout(bool allow_in_process_acquire = true,
+                             const std::string& lock_path = {},
+                             std::string* msg_out = nullptr);
+
+  /// Reclaimed GB10 display carveout capacity in bytes (0 if inactive).
+  [[nodiscard]] std::size_t display_carveout_bytes() const noexcept;
 
   /// Plan exact memory allocation for an arbitrary set of Sparkle packs BEFORE allocating arenas.
   /// `mem_budget_bytes == 0` auto-detects free GPU/UMA memory minus a 2 GiB safety margin.
@@ -236,12 +287,36 @@ class SparkleHost {
                                    std::string* err_out = nullptr);
 
   /// Live-load one Sparkle into the active arenas & scheduler.
+  /// When `ephemeral == true`, its weights allocate dedicated detachable GPU/UMA slabs so
+  /// `unload_sparkle()` immediately returns 100% of those bytes to CUDA/Linux page cache.
   [[nodiscard]] bool load_sparkle(const SparklePack& pack, ModelId* id_out = nullptr,
-                                  std::string* err_out = nullptr);
+                                  std::string* err_out = nullptr, bool ephemeral = false);
 
   /// Live-unload a Sparkle: unregisters from scheduler, releases KV pages & WeightArena slice,
   /// destroys slot, and `dlclose()`s the plugin `.so` when no slots of that arch remain.
   bool unload_sparkle(ModelId id);
+
+  /// Register an occasional Sparkle pack as dormant (0 bytes of GPU RAM until invoked).
+  /// When requested via `acquire_on_demand()`, Glitter streams it from read-only NVMe into an
+  /// ephemeral slab and frees 100% of its GPU RAM on `release_on_demand()` (unless `keep_warm`).
+  bool register_dormant(SparklePack pack, bool keep_warm_after_use = false);
+
+  /// Non-blocking OS page-cache prefetch (`POSIX_FADV_WILLNEED`) for a dormant Sparkle's files.
+  bool prefetch_dormant(std::string_view arch_or_name) const noexcept;
+
+  /// Ensure a dormant (or already-loaded) Sparkle is resident in GPU memory.
+  /// Sets `was_swapped_in` to true when this call loaded it from NVMe on demand.
+  [[nodiscard]] bool acquire_on_demand(std::string_view arch_or_name, ModelId* id_out,
+                                       bool* was_swapped_in = nullptr,
+                                       std::string* err_out = nullptr);
+
+  /// Release an on-demand Sparkle: if ephemeral and not marked `keep_warm_after_use`, unloads it
+  /// immediately so 100% of its GPU memory returns to UMA/Linux page cache.
+  bool release_on_demand(ModelId id);
+
+  [[nodiscard]] std::vector<DormantSparkleInfo> dormant_slots() const;
+  [[nodiscard]] const SparklePack* find_dormant_pack(std::string_view arch_or_name) const noexcept;
+  [[nodiscard]] DynamicSwapStats dynamic_swap_stats() const noexcept { return swap_stats_; }
 
   /// Unload all active Sparkles cleanly.
   void unload_all();
@@ -266,9 +341,13 @@ class SparkleHost {
   [[nodiscard]] Scratchpad& scratch() noexcept { return scratch_; }
   [[nodiscard]] TensorBus& bus() noexcept { return bus_; }
   [[nodiscard]] QuantumScheduler& scheduler() noexcept { return scheduler_; }
-  void set_gpu_yield_hook(void (*fn)(void* user) noexcept, void* user) noexcept {
+  void set_gpu_yield_hook(void (*fn)(void* user) noexcept, void* user,
+                          void (*begin_io)(void* user) noexcept = nullptr,
+                          void (*end_io)(void* user) noexcept = nullptr) noexcept {
     gpu_yield_.fn = fn;
     gpu_yield_.user = user;
+    gpu_yield_.begin_io = begin_io;
+    gpu_yield_.end_io = end_io;
   }
 
   [[nodiscard]] SparkleRuntime runtime() noexcept {
@@ -284,6 +363,7 @@ class SparkleHost {
     void* dl_handle{nullptr};  // nullptr if statically registered
     const GlitterSparkleV1* desc{nullptr};
     int ref_count{0};
+    bool pin_open{false};  // Never dlclose() a CUDA plugin after kernels/cuBLASLt have executed
   };
 
   struct LoadedSlot {
@@ -292,6 +372,16 @@ class SparkleHost {
     std::string arch;
     std::string plugin_key;
     ModelSlot* slot{nullptr};
+    bool ephemeral{false};
+  };
+
+  struct DormantEntry {
+    SparklePack pack;
+    std::string canonical_arch;
+    bool keep_warm_after_use{false};
+    ModelId active_id{kInvalidModelId};
+    std::uint64_t swap_in_count{0};
+    double last_swap_in_ms{0.0};
   };
 
   PluginHandle* acquire_plugin(std::string_view arch, std::string* err_out);
@@ -301,6 +391,8 @@ class SparkleHost {
   std::vector<std::string> search_dirs_;
   std::unordered_map<std::string, PluginHandle> plugins_;
   std::vector<LoadedSlot> loaded_;
+  std::vector<DormantEntry> dormant_;
+  DynamicSwapStats swap_stats_{};
   ModelId next_id_{1};
 
   CudaContext cuda_;

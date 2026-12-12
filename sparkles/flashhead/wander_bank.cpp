@@ -254,6 +254,7 @@ void WanderBank::close() noexcept {
   idle_mood_families_.clear();
   anchors_.clear();
   color_labs_.clear();
+  color_rgbs_.clear();
   clips_.clear();
 }
 
@@ -421,7 +422,11 @@ bool WanderBank::load(const std::string& safetensors_path, const std::string& ma
           clips_[tname.substr(5)] = LatentClip{
               static_cast<int>(shape[1]), reinterpret_cast<const std::uint16_t*>(ptr)};
         } else if (tname.rfind("color.", 0) == 0 && dtype == "U8" && off1 > off0) {
-          color_labs_[tname.substr(6)] = compute_rgb_lab_stats(ptr, (off1 - off0) / 3);
+          const std::string mkey = tname.substr(6);
+          color_labs_[mkey] = compute_rgb_lab_stats(ptr, (off1 - off0) / 3);
+          if ((off1 - off0) == static_cast<std::size_t>(kVideoW) * kVideoH * 3) {
+            color_rgbs_[mkey] = ptr;
+          }
         }
       }
       if (!cur.ch(',')) { cur.ch('}'); break; }
@@ -583,6 +588,18 @@ bool WanderBank::color_lab(const std::string& mood, float out_lab[6]) const {
   if (it == color_labs_.end()) return false;
   for (int i = 0; i < 6; ++i) out_lab[i] = it->second[i];
   return true;
+}
+
+const std::uint8_t* WanderBank::color_rgb(const std::string& mood) const noexcept {
+  if (!loaded() || color_rgbs_.empty()) return nullptr;
+  if (!mood.empty()) {
+    const std::string canon = canonicalize_mood(mood);
+    if (auto it = color_rgbs_.find(canon); it != color_rgbs_.end()) return it->second;
+    if (auto it = color_rgbs_.find(mood); it != color_rgbs_.end()) return it->second;
+  }
+  if (auto it = color_rgbs_.find("neutral"); it != color_rgbs_.end()) return it->second;
+  if (auto it = color_rgbs_.find("warm"); it != color_rgbs_.end()) return it->second;
+  return color_rgbs_.begin()->second;
 }
 
 const LatentClip* WanderBank::clip(const std::string& id) const {

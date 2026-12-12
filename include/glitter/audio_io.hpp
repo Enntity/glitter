@@ -30,4 +30,8 @@ namespace glitter {
 [[nodiscard]] std::vector<float> resample_linear(const float* in, std::size_t n,
                                                  std::uint32_t src_sr, std::uint32_t dst_sr);
 
+/// Anti-aliased Kaiser-windowed sinc resampler (matches librosa.resample without high-freq aliasing).
+[[nodiscard]] std::vector<float> resample_sinc(const float* in, std::size_t n,
+                                               std::uint32_t src_sr, std::uint32_t dst_sr);
+
 }  // namespace glitter

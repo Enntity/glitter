@@ -91,6 +91,39 @@ class PriorityGpuLock {
     lock_rt();
   }
 
+  /// Release an already-held Hard-RT lock briefly between long LTX-2.5 DiT slices so an active
+  /// or waiting foreground Bank-0 LLM turn can decode a burst at full speed instead of starving
+  /// behind multi-second video chunks. Wakes early if FG LLM finishes, `epoch` advances
+  /// (barge-in/new speak), or another Hard-RT op arrives, then cleanly re-acquires `lock_rt()`.
+  void yield_rt_to_fg_llm(int max_ms, const std::atomic<std::uint64_t>& epoch,
+                          std::uint64_t expected_epoch) {
+    if (max_ms <= 0 || !has_fg_llm_active_or_waiting()) return;
+    unlock_rt();
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+      (void)cv_.wait_until(lk, deadline, [&] {
+        return (!gpu_busy_ && !has_fg_llm_active_or_waiting() && rt_waiters_ == 0) ||
+               rt_waiters_ > 0 ||
+               epoch.load(std::memory_order_acquire) != expected_epoch;
+      });
+    }
+    lock_rt();
+  }
+
+  /// Briefly yield an already-held Hard-RT lock so a waiting `/v1/live/speak` or barge-in
+  /// (`rt_waiters_ > 0`) can enter immediately without waiting for the rest of an idle chunk.
+  void yield_rt_briefly() {
+    unlock_rt();
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+      (void)cv_.wait_until(lk, deadline, [&] { return !gpu_busy_ && rt_waiters_ == 0; });
+    }
+    lock_rt();
+  }
+
   void wake_waiters() { cv_.notify_all(); }
 
   /// Acquire exclusive GPU + non-RT ownership for foreground interactive LLM / warm / embed.
@@ -123,18 +156,20 @@ class PriorityGpuLock {
   }
 
   /// Acquire exclusive GPU + non-RT ownership for structural operations (sparkle load/unload).
-  /// Never increments `rt_waiters_` so a yielded non-RT owner can always resume and unwind cleanly.
+  /// Interrupts cancellable background LLM cleanly and waits for both LLM and BG media owners
+  /// to finish without deadlocking yielded background media.
   void lock_exclusive() {
-    fg_llm_waiters_atomic_.fetch_add(1, std::memory_order_acq_rel);
+    interrupt_bg_llm();
     std::unique_lock<std::mutex> lk(mu_);
-    ++fg_llm_waiters_;
-    cv_.notify_all();
-    cv_.wait(lk, [&] { return !gpu_busy_ && !non_rt_owner_active_ && rt_waiters_ == 0; });
-    --fg_llm_waiters_;
-    fg_llm_waiters_atomic_.fetch_sub(1, std::memory_order_acq_rel);
+    cv_.wait(lk, [&] {
+      return !gpu_busy_ && !non_rt_owner_active_ && !bg_media_active_ && rt_waiters_ == 0 &&
+             fg_llm_waiters_ == 0;
+    });
     gpu_busy_ = true;
     non_rt_owner_active_ = true;
+    bg_media_active_ = true;
     t_holding_non_rt_ = false;
+    t_holding_bg_media_ = false;
   }
 
   void unlock_exclusive() {
@@ -142,6 +177,7 @@ class PriorityGpuLock {
       std::lock_guard<std::mutex> lk(mu_);
       gpu_busy_ = false;
       non_rt_owner_active_ = false;
+      bg_media_active_ = false;
     }
     cv_.notify_all();
   }
@@ -149,11 +185,66 @@ class PriorityGpuLock {
   void lock_bg() {
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait(lk, [&] {
-      return !gpu_busy_ && !non_rt_owner_active_ && rt_waiters_ == 0 && fg_llm_waiters_ == 0;
+      return !gpu_busy_ && !non_rt_owner_active_ && !bg_media_active_ && bg_media_waiters_ == 0 &&
+             rt_waiters_ == 0 && fg_llm_waiters_ == 0;
     });
     gpu_busy_ = true;
     non_rt_owner_active_ = true;
     t_holding_non_rt_ = true;
+  }
+
+  /// Acquire serialized ownership for background media (Qwen-Image, LTX-2.5, Gemma-4 prompt
+  /// encoder) WITHOUT setting `non_rt_owner_active_`, so foreground Bank-0 LLM AND Hard-RT
+  /// Drama 3 / FlashHead can BOTH preempt media workloads between layers (~15-35 ms) AND run
+  /// concurrently during multi-second NVMe weight reads!
+  void lock_bg_media() {
+    std::unique_lock<std::mutex> lk(mu_);
+    ++bg_media_waiters_;
+    cv_.notify_all();
+    cv_.wait(lk, [&] {
+      return !gpu_busy_ && !non_rt_owner_active_ && !bg_media_active_ && rt_waiters_ == 0 &&
+             fg_llm_waiters_ == 0 && fg_llm_active_atomic_.load(std::memory_order_acquire) == 0;
+    });
+    --bg_media_waiters_;
+    gpu_busy_ = true;
+    bg_media_active_ = true;
+    t_holding_bg_media_ = true;
+  }
+
+  void unlock_bg_media() {
+    t_holding_bg_media_ = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      gpu_busy_ = false;
+      bg_media_active_ = false;
+    }
+    cv_.notify_all();
+  }
+
+  /// Temporarily release physical GPU access (`gpu_busy_`) during pure NVMe weight streaming or
+  /// TRT deserialization while retaining `bg_media_active_` exclusivity against other media jobs.
+  template <typename SyncFn>
+  bool suspend_bg_media_for_io(SyncFn&& sync_gpu) noexcept {
+    if (!t_holding_bg_media_ || t_io_suspended_) return false;
+    sync_gpu();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      gpu_busy_ = false;
+    }
+    t_io_suspended_ = true;
+    cv_.notify_all();
+    return true;
+  }
+
+  void resume_bg_media_after_io() noexcept {
+    if (!t_holding_bg_media_ || !t_io_suspended_) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] {
+      return !gpu_busy_ && !non_rt_owner_active_ && rt_waiters_ == 0 && fg_llm_waiters_ == 0 &&
+             fg_llm_active_atomic_.load(std::memory_order_acquire) == 0;
+    });
+    gpu_busy_ = true;
+    t_io_suspended_ = false;
   }
 
   /// Non-blocking acquire for opportunistic SparkScore judgements (e.g., background vision
@@ -161,7 +252,8 @@ class PriorityGpuLock {
   /// RT/FG/BG work, returning false in <1 us otherwise so critical paths never see any stall.
   bool try_lock_bg_immediate() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (gpu_busy_ || non_rt_owner_active_ || rt_waiters_ > 0 || fg_llm_waiters_ > 0) {
+    if (gpu_busy_ || non_rt_owner_active_ || bg_media_active_ || bg_media_waiters_ > 0 ||
+        rt_waiters_ > 0 || fg_llm_waiters_ > 0) {
       return false;
     }
     gpu_busy_ = true;
@@ -175,7 +267,8 @@ class PriorityGpuLock {
   template <typename IsDisconnectedFn>
   bool try_lock_bg_cancellable(std::uint64_t my_epoch, IsDisconnectedFn&& is_disconnected) {
     std::unique_lock<std::mutex> lk(mu_);
-    while (gpu_busy_ || non_rt_owner_active_ || rt_waiters_ > 0 || fg_llm_waiters_ > 0) {
+    while (gpu_busy_ || non_rt_owner_active_ || bg_media_active_ || bg_media_waiters_ > 0 ||
+           rt_waiters_ > 0 || fg_llm_waiters_ > 0) {
       if (is_bg_preempted(my_epoch) || is_disconnected()) return false;
       cv_.wait_for(lk, std::chrono::milliseconds(15));
     }
@@ -220,11 +313,32 @@ class PriorityGpuLock {
     cv_.notify_all();
   }
 
-  /// Cooperatively yield ONLY physical GPU access (`gpu_busy_`) to Hard-RT waiters while
-  /// retaining `non_rt_owner_active_ = true` so NO other LLM/embedding/BG thread can enter
-  /// mid-stream!
+  /// Cooperatively yield physical GPU access (`gpu_busy_`):
+  /// - For `non_rt` owners (Inkling/embed/scorer): yields ONLY to Hard-RT while keeping
+  ///   `non_rt_owner_active_ = true` so no other Inkling thread corrupts KV state.
+  /// - For `bg_media` owners (Qwen-Image/LTX-2.5/Gemma-4): yields to BOTH Hard-RT AND Foreground
+  ///   Bank-0 LLM so live voice + LLM never stall during image/video/prompt synthesis!
   template <typename SyncFn>
   bool yield_bg_if_rt_waiting(SyncFn&& sync_gpu) noexcept {
+    if (t_holding_bg_media_ && !t_io_suspended_) {
+      if (rt_waiters_atomic_.load(std::memory_order_acquire) == 0 &&
+          fg_llm_waiters_atomic_.load(std::memory_order_acquire) == 0 &&
+          fg_llm_active_atomic_.load(std::memory_order_acquire) == 0) {
+        return false;
+      }
+      sync_gpu();
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        gpu_busy_ = false;
+        cv_.notify_all();
+        cv_.wait(lk, [&] {
+          return !gpu_busy_ && !non_rt_owner_active_ && rt_waiters_ == 0 && fg_llm_waiters_ == 0 &&
+                 fg_llm_active_atomic_.load(std::memory_order_acquire) == 0;
+        });
+        gpu_busy_ = true;
+      }
+      return true;
+    }
     if (!t_holding_non_rt_) return false;
     if (rt_waiters_atomic_.load(std::memory_order_acquire) == 0) return false;
     sync_gpu();
@@ -240,12 +354,16 @@ class PriorityGpuLock {
 
  private:
   static inline thread_local bool t_holding_non_rt_{false};
+  static inline thread_local bool t_holding_bg_media_{false};
+  static inline thread_local bool t_io_suspended_{false};
   std::mutex mu_;
   std::condition_variable cv_;
   bool gpu_busy_{false};
   bool non_rt_owner_active_{false};
+  bool bg_media_active_{false};
   int rt_waiters_{0};
   int fg_llm_waiters_{0};
+  int bg_media_waiters_{0};
   std::atomic<int> rt_waiters_atomic_{0};
   std::atomic<int> fg_llm_waiters_atomic_{0};
   std::atomic<int> fg_llm_active_atomic_{0};
@@ -256,6 +374,11 @@ struct RtGpuGuard {
   PriorityGpuLock& lock;
   explicit RtGpuGuard(PriorityGpuLock& l) : lock(l) { lock.lock_rt(); }
   ~RtGpuGuard() { lock.unlock_rt(); }
+  void yield_to_fg_llm(int max_ms, const std::atomic<std::uint64_t>& epoch,
+                       std::uint64_t expected_epoch) {
+    lock.yield_rt_to_fg_llm(max_ms, epoch, expected_epoch);
+  }
+  void yield_briefly() { lock.yield_rt_briefly(); }
   RtGpuGuard(const RtGpuGuard&) = delete;
   RtGpuGuard& operator=(const RtGpuGuard&) = delete;
 };
@@ -301,6 +424,11 @@ struct LiveChunkGpuGuard {
     }
   }
   ~LiveChunkGpuGuard() { lock.unlock_rt(); }
+  void yield_to_fg_llm(int max_ms, const std::atomic<std::uint64_t>& epoch,
+                       std::uint64_t expected_epoch) {
+    lock.yield_rt_to_fg_llm(max_ms, epoch, expected_epoch);
+  }
+  void yield_briefly() { lock.yield_rt_briefly(); }
   LiveChunkGpuGuard(const LiveChunkGpuGuard&) = delete;
   LiveChunkGpuGuard& operator=(const LiveChunkGpuGuard&) = delete;
 };
@@ -311,6 +439,14 @@ struct BgGpuGuard {
   ~BgGpuGuard() { lock.unlock_bg(); }
   BgGpuGuard(const BgGpuGuard&) = delete;
   BgGpuGuard& operator=(const BgGpuGuard&) = delete;
+};
+
+struct BgMediaGpuGuard {
+  PriorityGpuLock& lock;
+  explicit BgMediaGpuGuard(PriorityGpuLock& l) : lock(l) { lock.lock_bg_media(); }
+  ~BgMediaGpuGuard() { lock.unlock_bg_media(); }
+  BgMediaGpuGuard(const BgMediaGpuGuard&) = delete;
+  BgMediaGpuGuard& operator=(const BgMediaGpuGuard&) = delete;
 };
 
 }  // namespace glitter

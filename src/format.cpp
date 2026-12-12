@@ -187,13 +187,54 @@ const TensorView* GlitFile::find(std::string_view name) const noexcept {
   return nullptr;
 }
 
+bool GlitFile::warm_nvme_cache(const std::string& path, std::size_t offset,
+                               std::size_t bytes) noexcept {
+#ifdef POSIX_FADV_WILLNEED
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  const int rc = ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes),
+                                 POSIX_FADV_WILLNEED);
+  ::close(fd);
+  return rc == 0;
+#else
+  (void)path;
+  (void)offset;
+  (void)bytes;
+  return false;
+#endif
+}
+
+bool GlitFile::drop_page_cache(const std::string& path) noexcept {
+#ifdef POSIX_FADV_DONTNEED
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  const int rc = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+  return rc == 0;
+#else
+  (void)path;
+  return false;
+#endif
+}
+
 bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string* err_out) const {
+  return load_range_into(0, payload_bytes(), dst, dst_is_device, err_out);
+}
+
+bool GlitFile::load_range_into(std::size_t rel_offset, std::size_t bytes, std::byte* dst,
+                               bool dst_is_device, std::string* err_out) const {
   if (!mapped_ || !dst) {
     if (err_out) *err_out = "GlitFile not open or null dst";
     return false;
   }
-  const std::size_t total = payload_bytes();
+  const std::size_t pbytes = payload_bytes();
+  if (rel_offset > pbytes || bytes > pbytes - rel_offset) {
+    if (err_out) *err_out = "GlitFile load_range_into out of bounds";
+    return false;
+  }
+  const std::size_t total = bytes;
   if (total == 0) return true;
+  const std::size_t file_base = payload_offset() + rel_offset;
 
   const int fd = ::open(path_.c_str(), O_RDONLY);
   if (fd < 0) {
@@ -201,15 +242,20 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
     return false;
   }
 #ifdef POSIX_FADV_SEQUENTIAL
-  (void)::posix_fadvise(fd, static_cast<off_t>(payload_offset()), static_cast<off_t>(total),
+  (void)::posix_fadvise(fd, static_cast<off_t>(file_base), static_cast<off_t>(total),
                         POSIX_FADV_SEQUENTIAL);
 #endif
+  // Do NOT call POSIX_FADV_WILLNEED for the entire multi-GiB payload on UMA hosts (GB10):
+  // pre-faulting 11-20 GiB into Linux page cache while cudaMalloc allocates the same bytes
+  // doubles UMA RAM pressure and triggers kernel direct reclaim / OOM kills. Instead, drop
+  // each streamed chunk via POSIX_FADV_DONTNEED immediately after pread completes.
 
 #if GLITTER_HAS_CUDA
   if (dst_is_device) {
-    // Parallel pread across worker threads into pinned host staging buffers + async H2D DMA.
-    // On GB10 NVMe/UMA this cuts an 18 GiB load from ~58 s (serial mmap faults) to ~1.5-2.5 s.
-    constexpr std::size_t kChunk = 16ull * 1024ull * 1024ull;  // 16 MiB per worker slot
+    // True double-buffered parallel pread into 2x16 MiB pinned host staging slots per worker
+    // overlapped with per-worker async H2D CUDA streams. On GB10 NVMe/UMA this saturates both
+    // cold NVMe (~6-7 GB/s) and warm Linux page-cache (~20+ GB/s) for instant dynamic Sparkle swaps.
+    constexpr std::size_t kChunk = 16ull * 1024ull * 1024ull;
     const std::size_t num_chunks = (total + kChunk - 1) / kChunk;
     const unsigned hw = std::thread::hardware_concurrency();
     const std::size_t n_threads = std::min<std::size_t>(
@@ -228,7 +274,7 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
       std::size_t got = 0;
       while (got < total) {
         const ssize_t n =
-            ::pread(fd, stage + got, total - got, static_cast<off_t>(payload_offset() + got));
+            ::pread(fd, stage + got, total - got, static_cast<off_t>(file_base + got));
         if (n <= 0) {
           if (pinned) cudaFreeHost(pinned);
           ::close(fd);
@@ -237,6 +283,10 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
         }
         got += static_cast<std::size_t>(n);
       }
+#ifdef POSIX_FADV_DONTNEED
+      (void)::posix_fadvise(fd, static_cast<off_t>(file_base), static_cast<off_t>(total),
+                            POSIX_FADV_DONTNEED);
+#endif
       const cudaError_t ce = cudaMemcpy(dst, stage, total, cudaMemcpyHostToDevice);
       if (pinned) cudaFreeHost(pinned);
       ::close(fd);
@@ -247,17 +297,22 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
       return true;
     }
 
-    // Allocate one pinned staging buffer per worker (double-buffered with per-worker CUDA stream)
-    std::vector<void*> pinned_bufs(n_threads, nullptr);
-    std::vector<std::vector<std::byte>> fallback_bufs(n_threads);
-    std::vector<std::byte*> stage_ptrs(n_threads, nullptr);
+    // Double-buffered pinned staging (2 slots per worker thread) + per-slot completion events.
+    std::vector<void*> pinned_bufs(n_threads * 2, nullptr);
+    std::vector<std::vector<std::byte>> fallback_bufs(n_threads * 2);
+    std::vector<std::byte*> stage_ptrs(n_threads * 2, nullptr);
     std::vector<cudaStream_t> streams(n_threads, nullptr);
+    std::vector<cudaEvent_t> events(n_threads * 2, nullptr);
     for (std::size_t t = 0; t < n_threads; ++t) {
-      if (cudaMallocHost(&pinned_bufs[t], kChunk) == cudaSuccess && pinned_bufs[t] != nullptr) {
-        stage_ptrs[t] = static_cast<std::byte*>(pinned_bufs[t]);
-      } else {
-        fallback_bufs[t].resize(kChunk);
-        stage_ptrs[t] = fallback_bufs[t].data();
+      for (std::size_t b = 0; b < 2; ++b) {
+        const std::size_t idx = t * 2 + b;
+        if (cudaMallocHost(&pinned_bufs[idx], kChunk) == cudaSuccess && pinned_bufs[idx] != nullptr) {
+          stage_ptrs[idx] = static_cast<std::byte*>(pinned_bufs[idx]);
+        } else {
+          fallback_bufs[idx].resize(kChunk);
+          stage_ptrs[idx] = fallback_bufs[idx].data();
+        }
+        (void)cudaEventCreateWithFlags(&events[idx], cudaEventDisableTiming);
       }
       (void)cudaStreamCreateWithFlags(&streams[t], cudaStreamNonBlocking);
     }
@@ -269,24 +324,27 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
 
     for (std::size_t t = 0; t < n_threads; ++t) {
       workers.emplace_back([&, t]() {
-        std::byte* stage = stage_ptrs[t];
         cudaStream_t st = streams[t];
+        bool slot_in_flight[2] = {false, false};
+        std::size_t slot = 0;
         while (!failed.load(std::memory_order_relaxed)) {
           const std::size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
           if (ci >= num_chunks) break;
           const std::size_t off = ci * kChunk;
           const std::size_t want = std::min(kChunk, total - off);
-          // Wait for previous async H2D from this thread's stage buffer before overwriting it
-          if (st) {
-            if (cudaStreamSynchronize(st) != cudaSuccess) {
+          const std::size_t idx = t * 2 + slot;
+          if (slot_in_flight[slot] && events[idx]) {
+            if (cudaEventSynchronize(events[idx]) != cudaSuccess) {
               failed.store(true, std::memory_order_relaxed);
               break;
             }
+            slot_in_flight[slot] = false;
           }
+          std::byte* stage = stage_ptrs[idx];
           std::size_t got = 0;
           while (got < want) {
-            const ssize_t n = ::pread(fd, stage + got, want - got,
-                                      static_cast<off_t>(payload_offset() + off + got));
+            const ssize_t n =
+                ::pread(fd, stage + got, want - got, static_cast<off_t>(file_base + off + got));
             if (n <= 0) {
               failed.store(true, std::memory_order_relaxed);
               break;
@@ -294,6 +352,10 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
             got += static_cast<std::size_t>(n);
           }
           if (failed.load(std::memory_order_relaxed)) break;
+#ifdef POSIX_FADV_DONTNEED
+          (void)::posix_fadvise(fd, static_cast<off_t>(file_base + off), static_cast<off_t>(want),
+                                POSIX_FADV_DONTNEED);
+#endif
           const cudaError_t ce =
               st ? cudaMemcpyAsync(dst + off, stage, want, cudaMemcpyHostToDevice, st)
                  : cudaMemcpy(dst + off, stage, want, cudaMemcpyHostToDevice);
@@ -301,6 +363,11 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
             failed.store(true, std::memory_order_relaxed);
             break;
           }
+          if (st && events[idx]) {
+            (void)cudaEventRecord(events[idx], st);
+            slot_in_flight[slot] = true;
+          }
+          slot ^= 1u;
         }
         if (st && cudaStreamSynchronize(st) != cudaSuccess) {
           failed.store(true, std::memory_order_relaxed);
@@ -309,9 +376,17 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
     }
 
     for (auto& w : workers) w.join();
+#ifdef POSIX_FADV_DONTNEED
+    (void)::posix_fadvise(fd, static_cast<off_t>(file_base), static_cast<off_t>(total),
+                          POSIX_FADV_DONTNEED);
+#endif
     for (std::size_t t = 0; t < n_threads; ++t) {
       if (streams[t]) cudaStreamDestroy(streams[t]);
-      if (pinned_bufs[t]) cudaFreeHost(pinned_bufs[t]);
+      for (std::size_t b = 0; b < 2; ++b) {
+        const std::size_t idx = t * 2 + b;
+        if (events[idx]) cudaEventDestroy(events[idx]);
+        if (pinned_bufs[idx]) cudaFreeHost(pinned_bufs[idx]);
+      }
     }
     ::close(fd);
     if (failed.load(std::memory_order_relaxed)) {
@@ -325,8 +400,7 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
 #endif
   std::size_t pos = 0;
   while (pos < total) {
-    const ssize_t n =
-        ::pread(fd, dst + pos, total - pos, static_cast<off_t>(payload_offset() + pos));
+    const ssize_t n = ::pread(fd, dst + pos, total - pos, static_cast<off_t>(file_base + pos));
     if (n <= 0) {
       ::close(fd);
       if (err_out) *err_out = "pread failed on .glit payload";
@@ -334,6 +408,10 @@ bool GlitFile::load_payload_into(std::byte* dst, bool dst_is_device, std::string
     }
     pos += static_cast<std::size_t>(n);
   }
+#ifdef POSIX_FADV_DONTNEED
+  (void)::posix_fadvise(fd, static_cast<off_t>(file_base), static_cast<off_t>(total),
+                        POSIX_FADV_DONTNEED);
+#endif
   ::close(fd);
   return true;
 }

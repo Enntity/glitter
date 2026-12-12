@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 #include "kernels_flashhead.hpp"
 
@@ -67,6 +69,142 @@ std::vector<std::uint16_t> extract_trailing_2_latents(const std::vector<std::uin
                 static_cast<std::size_t>(2 * kLtxSpatial) * 2);
   }
   return out;
+}
+
+std::vector<std::uint16_t> expand_anchor_from_enc9(const std::vector<std::uint16_t>& lat2) {
+  std::vector<std::uint16_t> out(kLatentElems);
+  for (int c = 0; c < kLtxLatentC; ++c) {
+    const auto* src0 = lat2.data() + (static_cast<std::size_t>(c) * 2 + 0) * kLtxSpatial;
+    const auto* src1 = lat2.data() + (static_cast<std::size_t>(c) * 2 + 1) * kLtxSpatial;
+    auto* dst = out.data() + static_cast<std::size_t>(c) * kLatentF * kLtxSpatial;
+    std::memcpy(dst + 0 * kLtxSpatial, src0, static_cast<std::size_t>(kLtxSpatial) * 2);
+    for (int t = 1; t < kLatentF; ++t) {
+      std::memcpy(dst + static_cast<std::size_t>(t) * kLtxSpatial, src1,
+                  static_cast<std::size_t>(kLtxSpatial) * 2);
+    }
+  }
+  return out;
+}
+
+/// Saves the live `[1f, 8f]` motion prefix and puts it back on scope exit, so borrowing the 9-frame
+/// encoder for offscreen work never disturbs what is on screen.
+struct MotionRestoreGuard {
+  std::vector<std::uint16_t>& live_motion;
+  bool& live_deferred;
+  std::vector<std::uint16_t> saved;
+  ~MotionRestoreGuard() {
+    live_motion = std::move(saved);
+    live_deferred = false;
+  }
+};
+
+/// A still frame repeated 9x, so the causal TRT encoder yields exact `[t0(1f), t1(8f)]` latents.
+[[maybe_unused]] std::vector<std::uint8_t> repeat_frame_9x(const std::uint8_t* rgb_512) {
+  constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+  std::vector<std::uint8_t> rep9(9 * kFb);
+  for (int i = 0; i < 9; ++i) {
+    std::memcpy(rep9.data() + static_cast<std::size_t>(i) * kFb, rgb_512, kFb);
+  }
+  return rep9;
+}
+
+float fh_srgb_to_lin(float c) {
+  return (c > 0.04045f) ? std::pow((c + 0.055f) / 1.055f, 2.4f) : (c / 12.92f);
+}
+
+float fh_lab_f(float t) {
+  t = std::clamp(t, 1e-8f, 1.0f);
+  return (t > 0.008856f) ? std::cbrt(t) : ((903.3f * t + 16.0f) / 116.0f);
+}
+
+void compute_rgb512_lab(const std::uint8_t* rgb, float out[6]) {
+  constexpr std::size_t kPix = static_cast<std::size_t>(kVideoW) * kVideoH;
+  double sL = 0, sa = 0, sb = 0, qL = 0, qa = 0, qb = 0;
+  for (std::size_t i = 0; i < kPix; ++i) {
+    const float r = static_cast<float>(rgb[i * 3 + 0]) / 255.0f;
+    const float g = static_cast<float>(rgb[i * 3 + 1]) / 255.0f;
+    const float b = static_cast<float>(rgb[i * 3 + 2]) / 255.0f;
+    const float lr = fh_srgb_to_lin(r), lg = fh_srgb_to_lin(g), lb = fh_srgb_to_lin(b);
+    const float x = (0.4124564f * lr + 0.3575761f * lg + 0.1804375f * lb) / 0.95047f;
+    const float y = (0.2126729f * lr + 0.7151522f * lg + 0.0721750f * lb);
+    const float z = (0.0193339f * lr + 0.1191920f * lg + 0.9503041f * lb) / 1.08883f;
+    const float fx = fh_lab_f(x), fy = fh_lab_f(y), fz = fh_lab_f(z);
+    const double L = 116.0 * fy - 16.0;
+    const double a = 500.0 * (fx - fy);
+    const double bv = 200.0 * (fy - fz);
+    sL += L; sa += a; sb += bv;
+    qL += L * L; qa += a * a; qb += bv * bv;
+  }
+  const double n = static_cast<double>(kPix);
+  const double mL = sL / n, ma = sa / n, mb = sb / n;
+  out[0] = static_cast<float>(mL);
+  out[1] = static_cast<float>(ma);
+  out[2] = static_cast<float>(mb);
+  out[3] = static_cast<float>(std::sqrt(std::max(qL / n - mL * mL, 1e-6)));
+  out[4] = static_cast<float>(std::sqrt(std::max(qa / n - ma * ma, 1e-6)));
+  out[5] = static_cast<float>(std::sqrt(std::max(qb / n - mb * mb, 1e-6)));
+}
+
+std::string canon_dynamic_id(std::string_view raw) {
+  std::string g;
+  g.reserve(raw.size());
+  for (unsigned char c : raw) {
+    if (std::isspace(c) || c == '_' || c == '-') {
+      if (!g.empty() && g.back() != '-') g.push_back('-');
+    } else {
+      g.push_back(static_cast<char>(std::tolower(c)));
+    }
+  }
+  while (!g.empty() && g.back() == '-') g.pop_back();
+  return g;
+}
+
+std::string resolve_dynamic_alias(const std::unordered_map<std::string, DynamicClip>& clips,
+                                  std::string_view raw) {
+  const std::string c = canon_dynamic_id(raw);
+  if (c.empty()) return {};
+  if (clips.count(c) > 0) return c;
+  static const std::pair<const char*, const char*> kAliases[] = {
+      {"hi", "wave"},
+      {"hello", "wave"},
+      {"greet", "wave"},
+      {"waves", "wave"},
+      {"yes", "nod"},
+      {"agree", "nod"},
+      {"confirm", "nod"},
+      {"nods", "nod"},
+      {"nod-a", "nod"},
+      {"no", "head-shake"},
+      {"nope", "head-shake"},
+      {"disagree", "head-shake"},
+      {"headshake", "head-shake"},
+      {"thumbsup", "thumbs-up"},
+      {"approve", "thumbs-up"},
+      {"peace-sign", "peace"},
+      {"v-sign", "peace"},
+      {"shrugs", "shrug"},
+      {"dunno", "shrug"},
+      {"playful-wink", "wink"},
+      {"winks", "wink"},
+      {"oh-you", "eye-roll"},
+      {"eyeroll", "eye-roll"},
+      {"chuckle", "laugh"},
+      {"giggle", "laugh"},
+      {"laughs", "laugh"},
+      {"happy", "smile"},
+      {"idle-breathe", "idle-warm"},
+      {"warm-presence-a", "idle-warm"},
+      {"warm-presence-b", "idle-warm"},
+      {"curious-a", "idle-curious"},
+      {"think-a", "idle-think"},
+      {"ponder", "idle-think"},
+      {"smug-a", "idle-smug"},
+      {"fidget-shift", "idle-fidget"},
+  };
+  for (const auto& [alias, target] : kAliases) {
+    if (c == alias && clips.count(target) > 0) return target;
+  }
+  return {};
 }
 
 }  // namespace
@@ -596,56 +734,530 @@ bool FlashHeadModelSlot::sync_motion_prefix_from_rgb9(const std::uint8_t* rgb_9f
 #endif
 }
 
-bool FlashHeadModelSlot::encode_still_anchor_rgb512(const std::uint8_t* rgb_512,
-                                                    const CudaContext& cuda,
-                                                    std::vector<std::uint16_t>& anchor_bf16_out,
-                                                    double* ms_out,
-                                                    std::string* err_out) {
+bool FlashHeadModelSlot::flush_deferred_enc9(const CudaContext& cuda, std::string* err_out) {
 #if !GLITTER_HAS_CUDA
-  (void)rgb_512; (void)cuda; (void)anchor_bf16_out; (void)ms_out;
-  if (err_out) *err_out = "FlashHead encode_still_anchor requires CUDA";
-  return false;
+  (void)cuda; (void)err_out;
+  return true;
 #else
-  if (!rgb_512 || !vae_enc9_trt_.valid()) {
-    if (err_out) *err_out = "FlashHead ltx_vae_enc9 TRT engine not loaded";
-    return false;
-  }
-  const auto t0 = std::chrono::steady_clock::now();
-  constexpr std::size_t kHw = static_cast<std::size_t>(kVideoH) * kVideoW;
-  constexpr std::size_t kFrameBytes = kHw * 3;
-  std::vector<std::uint8_t> rgb_9f(9 * kFrameBytes);
-  for (int i = 0; i < 9; ++i) {
-    std::memcpy(rgb_9f.data() + static_cast<std::size_t>(i) * kFrameBytes, rgb_512, kFrameBytes);
-  }
+  if (!deferred_enc9_pending_ || !vae_enc9_trt_.valid()) return true;
   cudaStream_t stream = cuda.stream();
-  cudaMemcpyAsync(rgb_u8_dev_, rgb_9f.data(), rgb_9f.size(), cudaMemcpyHostToDevice, stream);
-  kernels::flashhead::launch_rgb_u8_thwc_to_fp16_cthw(rgb_u8_dev_, vae_enc_in_fp16_, 9,
-                                                      static_cast<int>(kHw), stream);
   if (!vae_enc9_trt_.enqueue(stream, err_out)) return false;
   kernels::flashhead::launch_fp16_to_bf16(vae_enc_out_fp16_, motion_prefix_bf16_, kMotionElems,
                                           stream);
-  std::vector<std::uint16_t> lat2(kMotionElems);
-  cudaMemcpyAsync(lat2.data(), motion_prefix_bf16_, kMotionElems * 2, cudaMemcpyDeviceToHost,
-                  stream);
+  cur_motion_prefix_.resize(kMotionElems);
+  cudaMemcpyAsync(cur_motion_prefix_.data(), motion_prefix_bf16_, kMotionElems * 2,
+                  cudaMemcpyDeviceToHost, stream);
   cudaStreamSynchronize(stream);
+  deferred_enc9_pending_ = false;
+  return true;
+#endif
+}
 
-  // Expand causal `[16, 2, 64, 64]` (t0=frame0, t1=frames1..8) -> `[16, 5, 64, 64]` (`[t0, t1, t1, t1, t1]`).
-  anchor_bf16_out.resize(kLatentElems);
-  for (int c = 0; c < kLtxLatentC; ++c) {
-    const std::uint16_t* src0 = lat2.data() + (static_cast<std::size_t>(c) * 2 + 0) * kLtxSpatial;
-    const std::uint16_t* src1 = lat2.data() + (static_cast<std::size_t>(c) * 2 + 1) * kLtxSpatial;
-    std::uint16_t* dst = anchor_bf16_out.data() + static_cast<std::size_t>(c) * 5 * kLtxSpatial;
-    std::memcpy(dst + 0 * kLtxSpatial, src0, kLtxSpatial * 2);
-    for (int t = 1; t < 5; ++t) {
-      std::memcpy(dst + static_cast<std::size_t>(t) * kLtxSpatial, src1, kLtxSpatial * 2);
-    }
+bool FlashHeadModelSlot::encode_anchor_rgb(const std::uint8_t* rgb_512, const CudaContext& cuda,
+                                           std::vector<std::uint16_t>& anchor_out,
+                                           std::string* err_out) {
+#if !GLITTER_HAS_CUDA
+  (void)rgb_512; (void)cuda; (void)anchor_out;
+  if (err_out) *err_out = "FlashHead requires CUDA";
+  return false;
+#else
+  if (!rgb_512 || !vae_enc9_trt_.valid()) {
+    if (err_out) *err_out = "FlashHead encode_anchor_rgb requires valid RGB512 and vae_enc9_trt";
+    return false;
   }
-  if (ms_out) {
-    *ms_out =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (!flush_deferred_enc9(cuda, err_out)) return false;
+  MotionRestoreGuard restore_guard{cur_motion_prefix_, deferred_enc9_pending_, cur_motion_prefix_};
+  if (!sync_motion_prefix_from_rgb9(repeat_frame_9x(rgb_512).data(), cuda, err_out)) return false;
+  anchor_out = expand_anchor_from_enc9(cur_motion_prefix_);
+  return true;
+#endif
+}
+
+#if GLITTER_HAS_CUDA
+namespace {
+constexpr int kClipWindowFrames = 9 + kChunkFrames;  // a chunk's 24 frames and the 9 before them
+// Where things sit in the clip encoder's workspace: the window's RGB bytes first, then these.
+struct ClipEncoderLayout {
+  std::size_t rgb_bytes = static_cast<std::size_t>(kClipWindowFrames) * kVideoH * kVideoW * 3;
+  std::size_t in_fp16 = align256(rgb_bytes);                       // the window as FP16
+  std::size_t out_fp16 = in_fp16 + align256(rgb_bytes * 2);        // a chunk's latents, FP16
+  std::size_t out_bf16 = out_fp16 + align256(kLatentElems * 2);    // and as BF16
+  std::size_t total = out_bf16 + align256(kLatentElems * 2);
+};
+}  // namespace
+#endif
+
+bool FlashHeadModelSlot::load_clip_encoder(const std::string& vae_enc33_plan, const CudaContext& cuda,
+                                           std::string* err_out) {
+#if !GLITTER_HAS_CUDA
+  (void)vae_enc33_plan; (void)cuda;
+  if (err_out) *err_out = "FlashHead requires CUDA";
+  return false;
+#else
+  if (!cuda.ready()) {
+    if (err_out) *err_out = "FlashHead clip encoder requires CUDA";
+    return false;
+  }
+  const ClipEncoderLayout at;
+  if (!clip_enc_slab_.allocate(at.total, MemKind::Device)) {
+    if (err_out) *err_out = "failed to allocate FlashHead clip encoder workspace";
+    return false;
+  }
+  auto* base = reinterpret_cast<std::uint8_t*>(clip_enc_slab_.data());
+  void* in_fp16 = base + at.in_fp16;
+  void* out_fp16 = base + at.out_fp16;
+  if (!vae_enc33_trt_.load(vae_enc33_plan, err_out) ||
+      !vae_enc33_trt_.set_tensor("rgb_33f", in_fp16, err_out) ||
+      !vae_enc33_trt_.set_tensor("chunk_latents", out_fp16, err_out)) {
+    vae_enc33_trt_.release();
+    clip_enc_slab_ = MemorySlab{};
+    return false;
   }
   return true;
 #endif
+}
+
+bool FlashHeadModelSlot::encode_clip_rgb(const std::uint8_t* rgb, int num_frames,
+                                         const CudaContext& cuda,
+                                         std::vector<std::uint16_t>& latents_out,
+                                         std::string* err_out) {
+#if !GLITTER_HAS_CUDA
+  (void)rgb; (void)num_frames; (void)cuda; (void)latents_out;
+  if (err_out) *err_out = "FlashHead requires CUDA";
+  return false;
+#else
+  if (!rgb || num_frames < 1 || !vae_enc33_trt_.valid()) {
+    if (err_out) *err_out = "FlashHead encode_clip_rgb requires RGB frames and ltx_vae_enc33_fp16.plan";
+    return false;
+  }
+  constexpr int kHw = kVideoH * kVideoW;
+  constexpr std::size_t kFb = static_cast<std::size_t>(kHw) * 3;
+  constexpr std::size_t kChunkElems = kLatentElems / kLtxLatentC;  // one channel of one chunk
+  const ClipEncoderLayout at;
+  const std::size_t kRgbBytes = at.rgb_bytes;
+  auto* base = reinterpret_cast<std::uint8_t*>(clip_enc_slab_.data());
+  std::uint8_t* rgb_u8 = base;
+  void* in_fp16 = base + at.in_fp16;
+  void* out_fp16 = base + at.out_fp16;
+  void* out_bf16 = base + at.out_bf16;
+
+  const int chunks = (num_frames + kChunkFrames - 1) / kChunkFrames;
+  std::vector<std::uint8_t> window(kRgbBytes);
+  std::vector<std::uint16_t> chunk(kLatentElems);
+  latents_out.assign(static_cast<std::size_t>(chunks) * kLatentElems, 0);
+  cudaStream_t stream = cuda.stream();
+  for (int k = 0; k < chunks; ++k) {
+    for (int i = 0; i < kClipWindowFrames; ++i) {
+      const int src = std::clamp(k * kChunkFrames + i - 9, 0, num_frames - 1);
+      std::memcpy(window.data() + static_cast<std::size_t>(i) * kFb,
+                  rgb + static_cast<std::size_t>(src) * kFb, kFb);
+    }
+    cudaMemcpyAsync(rgb_u8, window.data(), kRgbBytes, cudaMemcpyHostToDevice, stream);
+    kernels::flashhead::launch_rgb_u8_thwc_to_fp16_cthw(rgb_u8, in_fp16, kClipWindowFrames, kHw,
+                                                        stream);
+    if (!vae_enc33_trt_.enqueue(stream, err_out)) return false;
+    kernels::flashhead::launch_fp16_to_bf16(out_fp16, out_bf16, kLatentElems, stream);
+    cudaMemcpyAsync(chunk.data(), out_bf16, kLatentElems * 2, cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    // [128, 5, 16, 16] per chunk -> [128, 5 * chunks, 16, 16]: each channel's chunks side by side.
+    for (int c = 0; c < kLtxLatentC; ++c) {
+      std::memcpy(latents_out.data() +
+                      (static_cast<std::size_t>(c) * chunks + static_cast<std::size_t>(k)) * kChunkElems,
+                  chunk.data() + static_cast<std::size_t>(c) * kChunkElems,
+                  kChunkElems * sizeof(std::uint16_t));
+    }
+  }
+  return true;
+#endif
+}
+
+bool FlashHeadModelSlot::set_live_anchor_rgb(const std::uint8_t* rgb_512,
+                                             const std::uint8_t* tail9_opt, std::string scene_id,
+                                             const CudaContext& cuda, std::string* err_out) {
+#if !GLITTER_HAS_CUDA
+  (void)rgb_512; (void)tail9_opt; (void)scene_id; (void)cuda;
+  if (err_out) *err_out = "FlashHead requires CUDA";
+  return false;
+#else
+  if (!rgb_512 || !vae_enc9_trt_.valid()) {
+    if (err_out) *err_out = "FlashHead set_live_anchor_rgb requires valid RGB512 and vae_enc9_trt";
+    return false;
+  }
+  constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+  if (!sync_motion_prefix_from_rgb9(repeat_frame_9x(rgb_512).data(), cuda, err_out)) return false;
+  cur_ref_anchor_ = expand_anchor_from_enc9(cur_motion_prefix_);
+  compute_rgb512_lab(rgb_512, cur_color_lab_);
+  has_color_lab_ = true;
+
+  if (tail9_opt != nullptr) {
+    if (!sync_motion_prefix_from_rgb9(tail9_opt, cuda, err_out)) return false;
+    speech_blend_frame_.assign(tail9_opt + 8 * kFb, tail9_opt + 9 * kFb);
+    cur_chunk_blend_from_prev_ = true;
+    speech_blend_frames_ = 6;
+    handoff_blend_frame_ = speech_blend_frame_;
+    handoff_blend_frames_ = 4;
+  } else {
+    // Capture the last displayed frame so entering a compiled scene crossfades smoothly over
+    // 8 frames (320 ms) instead of hard-snapping!
+    std::vector<std::uint8_t> prev_frame;
+    if (speech_active_ && last_speech_frame_.size() == kFb) {
+      prev_frame = last_speech_frame_;
+    } else if (last_idle_frame_.size() == kFb) {
+      prev_frame = last_idle_frame_;
+    } else if (last_speech_frame_.size() == kFb) {
+      prev_frame = last_speech_frame_;
+    }
+    if (!prev_frame.empty()) {
+      speech_blend_frame_ = prev_frame;
+      cur_chunk_blend_from_prev_ = true;
+      speech_blend_frames_ = 8;
+      handoff_blend_frame_ = std::move(prev_frame);
+      handoff_blend_frames_ = 8;
+    } else {
+      speech_blend_frame_.clear();
+      cur_chunk_blend_from_prev_ = false;
+      speech_blend_frames_ = 6;
+      handoff_blend_frame_.clear();
+      handoff_blend_frames_ = 4;
+    }
+  }
+
+  live_scene_mode_ = true;
+  live_scene_id_ = scene_id.empty() ? "live" : std::move(scene_id);
+  live_anchor_rgb_.assign(rgb_512, rgb_512 + kFb);
+  live_scene_idle_rgb_.clear();
+  live_scene_idle_prefix_[0].clear();
+  live_scene_idle_prefix_[1].clear();
+  live_scene_idle_chunks_ = 0;
+  live_scene_idle_cursor_ = 0;
+  live_scene_idle_active_ = false;
+  pending_gestures_.clear();
+
+  pending_speech_audio_.clear();
+  pending_speech_valid_frames_.clear();
+  cur_speech_valid_frames_ = kChunkFrames;
+  rendered_chunks_.clear();
+  chunk_timings_.clear();
+  pending_idle_chunks_ = 0;
+  pending_settle_chunks_ = 0;
+  active_idle_clip_id_.clear();
+  active_idle_is_oneshot_ = false;
+  idle_chunk_idx_ = 0;
+  stage_ = Stage::Idle;
+  dit_step_idx_ = 0;
+  speech_active_ = false;
+  deferred_enc9_pending_ = false;
+  return true;
+#endif
+}
+
+void FlashHeadModelSlot::restore_bank_anchor(const std::string& mood_opt) {
+  constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+  std::vector<std::uint8_t> prev_frame;
+  if (speech_active_ && last_speech_frame_.size() == kFb) {
+    prev_frame = last_speech_frame_;
+  } else if (last_idle_frame_.size() == kFb) {
+    prev_frame = last_idle_frame_;
+  } else if (last_speech_frame_.size() == kFb) {
+    prev_frame = last_speech_frame_;
+  }
+  live_scene_mode_ = false;
+  live_scene_id_.clear();
+  live_anchor_rgb_.clear();
+  live_scene_idle_rgb_.clear();
+  live_scene_idle_prefix_[0].clear();
+  live_scene_idle_prefix_[1].clear();
+  live_scene_idle_chunks_ = 0;
+  live_scene_idle_cursor_ = 0;
+  live_scene_idle_active_ = false;
+  pending_gestures_.clear();
+  pending_speech_audio_.clear();
+  pending_speech_valid_frames_.clear();
+  cur_speech_valid_frames_ = kChunkFrames;
+  rendered_chunks_.clear();
+  chunk_timings_.clear();
+  pending_idle_chunks_ = 0;
+  pending_settle_chunks_ = 0;
+  stage_ = Stage::Idle;
+  dit_step_idx_ = 0;
+  if (!mood_opt.empty()) {
+    mood_ = (bank_ && bank_->loaded()) ? bank_->canonicalize_mood(mood_opt) : mood_opt;
+  }
+  if (bank_ && bank_->loaded()) {
+    attach_wander_bank(bank_, mood_);
+  }
+  if (!prev_frame.empty()) {
+    speech_blend_frame_ = prev_frame;
+    cur_chunk_blend_from_prev_ = true;
+    speech_blend_frames_ = 8;
+    handoff_blend_frame_ = std::move(prev_frame);
+    handoff_blend_frames_ = 8;
+  }
+}
+
+bool FlashHeadModelSlot::render_settle_from_rgb9(const std::uint8_t* tail9_rgb,
+                                                 const std::uint8_t* anchor_rgb_opt,
+                                                 const CudaContext& cuda,
+                                                 std::vector<std::uint8_t>& rgb_24f_out,
+                                                 double* ms_out, std::string* err_out) {
+  if (stage_ != Stage::Idle || !pending_speech_audio_.empty()) {
+    if (err_out) *err_out = "FlashHead busy with active live speech";
+    return false;
+  }
+#if !GLITTER_HAS_CUDA
+  (void)tail9_rgb; (void)anchor_rgb_opt; (void)cuda; (void)rgb_24f_out; (void)ms_out;
+  if (err_out) *err_out = "FlashHead requires CUDA";
+  return false;
+#else
+  if (!tail9_rgb || !vae_enc9_trt_.valid()) {
+    if (err_out) *err_out = "FlashHead render_settle_from_rgb9 requires tail9_rgb and vae_enc9_trt";
+    return false;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!flush_deferred_enc9(cuda, err_out)) return false;
+  MotionRestoreGuard restore_guard{cur_motion_prefix_, deferred_enc9_pending_, cur_motion_prefix_};
+
+  std::vector<std::uint16_t> target_anchor = cur_ref_anchor_;
+  float target_lab[6]{};
+  bool use_lab = has_color_lab_;
+  if (use_lab) std::memcpy(target_lab, cur_color_lab_, sizeof(target_lab));
+
+  constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+  if (anchor_rgb_opt != nullptr) {
+    std::vector<std::uint8_t> rep9(9 * kFb);
+    for (int i = 0; i < 9; ++i) {
+      std::memcpy(rep9.data() + static_cast<std::size_t>(i) * kFb, anchor_rgb_opt, kFb);
+    }
+    if (!sync_motion_prefix_from_rgb9(rep9.data(), cuda, err_out)) return false;
+    target_anchor = expand_anchor_from_enc9(cur_motion_prefix_);
+    compute_rgb512_lab(anchor_rgb_opt, target_lab);
+    use_lab = true;
+  }
+  if (target_anchor.size() != static_cast<std::size_t>(kLatentElems)) {
+    if (err_out) *err_out = "FlashHead has no target anchor for settle";
+    return false;
+  }
+
+  if (!sync_motion_prefix_from_rgb9(tail9_rgb, cuda, err_out)) return false;
+  const std::vector<std::uint16_t> start_motion = cur_motion_prefix_;
+  const std::vector<float> zero_aud(kWav2VecSamples, 0.0f);
+  std::vector<std::uint16_t> dummy_next;
+  VideoChunkTimings tm{};
+  const bool ok = render_speech_chunk(zero_aud.data(), target_anchor, start_motion,
+                                      use_lab ? target_lab : nullptr, cuda, rgb_24f_out, dummy_next,
+                                      &tm, err_out);
+  if (ok && ms_out) {
+    *ms_out =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return ok;
+#endif
+}
+
+bool FlashHeadModelSlot::render_offscreen_speech_chunk(
+    const float* audio_2s_16k, const std::uint8_t* tail9_rgb_opt,
+    const std::uint8_t* anchor_rgb_opt, const std::vector<std::uint16_t>* prev_motion_opt,
+    const CudaContext& cuda, std::vector<std::uint8_t>& rgb_24f_out,
+    std::vector<std::uint16_t>& next_motion_out, double* ms_out, std::string* err_out) {
+  if (stage_ != Stage::Idle || !pending_speech_audio_.empty()) {
+    if (err_out) *err_out = "FlashHead busy with active live speech";
+    return false;
+  }
+  if (!audio_2s_16k) {
+    if (err_out) *err_out = "FlashHead render_offscreen_speech_chunk requires audio_2s_16k";
+    return false;
+  }
+#if !GLITTER_HAS_CUDA
+  (void)tail9_rgb_opt; (void)anchor_rgb_opt; (void)prev_motion_opt; (void)cuda;
+  (void)rgb_24f_out; (void)next_motion_out; (void)ms_out;
+  if (err_out) *err_out = "FlashHead requires CUDA";
+  return false;
+#else
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!flush_deferred_enc9(cuda, err_out)) return false;
+  MotionRestoreGuard restore_guard{cur_motion_prefix_, deferred_enc9_pending_, cur_motion_prefix_};
+
+  std::vector<std::uint16_t> target_anchor = cur_ref_anchor_;
+  float target_lab[6]{};
+  bool use_lab = has_color_lab_;
+  if (use_lab) std::memcpy(target_lab, cur_color_lab_, sizeof(target_lab));
+
+  constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+  if (anchor_rgb_opt != nullptr) {
+    if (!vae_enc9_trt_.valid()) {
+      if (err_out) *err_out = "FlashHead custom anchor requires vae_enc9_trt";
+      return false;
+    }
+    std::vector<std::uint8_t> rep9(9 * kFb);
+    for (int i = 0; i < 9; ++i) {
+      std::memcpy(rep9.data() + static_cast<std::size_t>(i) * kFb, anchor_rgb_opt, kFb);
+    }
+    if (!sync_motion_prefix_from_rgb9(rep9.data(), cuda, err_out)) return false;
+    target_anchor = expand_anchor_from_enc9(cur_motion_prefix_);
+    compute_rgb512_lab(anchor_rgb_opt, target_lab);
+    use_lab = true;
+  } else if (target_anchor.size() != static_cast<std::size_t>(kLatentElems) && bank_ &&
+             bank_->loaded()) {
+    target_anchor = bank_->pure_anchor("neutral");
+    use_lab = bank_->color_lab("neutral", target_lab);
+  }
+  if (target_anchor.size() != static_cast<std::size_t>(kLatentElems)) {
+    if (err_out) *err_out = "FlashHead has no target anchor for offscreen speech chunk";
+    return false;
+  }
+
+  std::vector<std::uint16_t> start_motion;
+  if (prev_motion_opt && prev_motion_opt->size() == static_cast<std::size_t>(kMotionElems)) {
+    start_motion = *prev_motion_opt;
+  } else if (tail9_rgb_opt != nullptr && vae_enc9_trt_.valid()) {
+    if (!sync_motion_prefix_from_rgb9(tail9_rgb_opt, cuda, err_out)) return false;
+    start_motion = cur_motion_prefix_;
+  } else {
+    start_motion = extract_trailing_2_latents(target_anchor);
+  }
+
+  VideoChunkTimings tm{};
+  const bool ok = render_speech_chunk(audio_2s_16k, target_anchor, start_motion,
+                                      use_lab ? target_lab : nullptr, cuda, rgb_24f_out,
+                                      next_motion_out, &tm, err_out);
+  if (ok && ms_out) {
+    *ms_out =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return ok;
+#endif
+}
+
+void FlashHeadModelSlot::forget_dynamic_clip(const std::string& id) {
+  const auto it = dynamic_clips_.find(canon_dynamic_id(id));
+  if (it == dynamic_clips_.end()) return;
+  if (!it->second.disk_path.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(it->second.disk_path, ec);
+  }
+  dynamic_clips_.erase(it);
+}
+
+bool FlashHeadModelSlot::register_dynamic_clip(DynamicClip clip, const std::string& save_dir,
+                                               std::string* err_out) {
+  clip.id = canon_dynamic_id(clip.id);
+  if (clip.id.empty()) {
+    if (err_out) *err_out = "register_dynamic_clip requires non-empty id";
+    return false;
+  }
+  constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+  if (clip.num_frames < 9 || (clip.num_frames % 3) != 0 ||
+      clip.rgb.size() < static_cast<std::size_t>(clip.num_frames) * kFb) {
+    if (err_out) {
+      *err_out = "register_dynamic_clip requires num_frames >= 9 (multiple of 3) and matching RGB bytes";
+    }
+    return false;
+  }
+  clip.rgb.resize(static_cast<std::size_t>(clip.num_frames) * kFb);
+  if (clip.entity.empty()) clip.entity = entity_;
+  if (clip.scene.empty()) clip.scene = live_scene_mode_ ? live_scene_id_ : "home";
+  if (clip.category.empty()) clip.category = clip.one_shot ? "gesture" : "idle";
+  if (clip.mood.empty()) clip.mood = "warm";
+
+  const std::string dir = !save_dir.empty() ? save_dir : dynamic_pack_dir_;
+  if (!dir.empty()) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path gdir = fs::path(dir) / clip.entity / "gestures";
+    fs::create_directories(gdir, ec);
+    const fs::path fpath = gdir / (clip.id + ".glitclip");
+    std::ofstream ofs(fpath, std::ios::binary);
+    if (ofs) {
+      const char magic[4] = {'G', 'C', 'L', 'P'};
+      const std::uint32_t hdr[9] = {
+          2u,
+          static_cast<std::uint32_t>(kVideoW),
+          static_cast<std::uint32_t>(kVideoH),
+          static_cast<std::uint32_t>(clip.num_frames),
+          clip.one_shot ? 1u : 0u,
+          static_cast<std::uint32_t>(clip.prompt.size()),
+          static_cast<std::uint32_t>(clip.scene.size()),
+          static_cast<std::uint32_t>(clip.category.size()),
+          static_cast<std::uint32_t>(clip.mood.size()),
+      };
+      ofs.write(magic, 4);
+      ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+      if (!clip.prompt.empty()) ofs.write(clip.prompt.data(), static_cast<std::streamsize>(clip.prompt.size()));
+      if (!clip.scene.empty()) ofs.write(clip.scene.data(), static_cast<std::streamsize>(clip.scene.size()));
+      if (!clip.category.empty()) ofs.write(clip.category.data(), static_cast<std::streamsize>(clip.category.size()));
+      if (!clip.mood.empty()) ofs.write(clip.mood.data(), static_cast<std::streamsize>(clip.mood.size()));
+      ofs.write(reinterpret_cast<const char*>(clip.rgb.data()), static_cast<std::streamsize>(clip.rgb.size()));
+      ofs.close();
+      clip.disk_path = fpath.string();
+    }
+  }
+
+  const std::string key = clip.id;
+  dynamic_clips_[key] = std::move(clip);
+  return true;
+}
+
+int FlashHeadModelSlot::load_dynamic_pack(const std::string& dir, const std::string& entity_filter) {
+  namespace fs = std::filesystem;
+  if (dir.empty()) return 0;
+  dynamic_pack_dir_ = dir;
+  const std::string ent = entity_filter.empty() ? entity_ : entity_filter;
+  // The name becomes a folder name: one that could point anywhere else has no clips.
+  if (ent.empty() || ent.front() == '.' || ent.find_first_of("/\\") != std::string::npos) return 0;
+  const fs::path gdir = fs::path(dir) / ent / "gestures";
+  std::error_code ec;
+  if (!fs::exists(gdir, ec) || !fs::is_directory(gdir, ec)) return 0;
+  int loaded = 0;
+  constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+  for (const auto& entry : fs::directory_iterator(gdir, ec)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".glitclip") continue;
+    std::ifstream ifs(entry.path(), std::ios::binary);
+    if (!ifs) continue;
+    char magic[4]{};
+    std::uint32_t hdr[7]{};
+    ifs.read(magic, 4);
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!ifs || std::memcmp(magic, "GCLP", 4) != 0 || (hdr[0] != 1u && hdr[0] != 2u) ||
+        hdr[1] != kVideoW || hdr[2] != kVideoH || hdr[3] < 9u || (hdr[3] % 3u) != 0u) {
+      continue;
+    }
+    std::uint32_t cat_len = 0u;
+    std::uint32_t mood_len = 0u;
+    if (hdr[0] == 2u) {
+      std::uint32_t extra[2]{};
+      ifs.read(reinterpret_cast<char*>(extra), sizeof(extra));
+      if (!ifs) continue;
+      cat_len = extra[0];
+      mood_len = extra[1];
+    }
+    DynamicClip clip;
+    clip.id = canon_dynamic_id(entry.path().stem().string());
+    clip.entity = ent;
+    clip.num_frames = static_cast<int>(hdr[3]);
+    clip.one_shot = (hdr[4] != 0u);
+    clip.prompt.resize(hdr[5]);
+    clip.scene.resize(hdr[6]);
+    if (hdr[5] > 0) ifs.read(clip.prompt.data(), static_cast<std::streamsize>(hdr[5]));
+    if (hdr[6] > 0) ifs.read(clip.scene.data(), static_cast<std::streamsize>(hdr[6]));
+    if (hdr[0] == 2u) {
+      clip.category.resize(cat_len);
+      clip.mood.resize(mood_len);
+      if (cat_len > 0) ifs.read(clip.category.data(), static_cast<std::streamsize>(cat_len));
+      if (mood_len > 0) ifs.read(clip.mood.data(), static_cast<std::streamsize>(mood_len));
+    } else {
+      clip.category = clip.one_shot ? "gesture" : "idle";
+      clip.mood = "warm";
+    }
+    if (clip.category.empty()) clip.category = clip.one_shot ? "gesture" : "idle";
+    if (clip.mood.empty()) clip.mood = "warm";
+    clip.rgb.resize(static_cast<std::size_t>(clip.num_frames) * kFb);
+    ifs.read(reinterpret_cast<char*>(clip.rgb.data()), static_cast<std::streamsize>(clip.rgb.size()));
+    if (!ifs) continue;
+    clip.disk_path = entry.path().string();
+    dynamic_clips_[clip.id] = std::move(clip);
+    ++loaded;
+  }
+  return loaded;
 }
 
 std::string FlashHeadModelSlot::desired_next_idle_anchor() const {
@@ -657,8 +1269,19 @@ std::string FlashHeadModelSlot::desired_next_idle_anchor() const {
   return bank_->base_idle_anchor_for_mood(mood_);
 }
 
+namespace {
+// A base idle is calm presence, which the engine may leave early through a bridge chunk. A base
+// that is a performance (`playback_style` "performance") moves too far for that: it is played to
+// its end, where it comes home.
+bool may_leave_early(const WanderClipMeta* cm) {
+  return cm && cm->playback_style != "performance" &&
+         (cm->is_base_idle || cm->playback_style == "presence-tape" ||
+          cm->id.find("presence") != std::string::npos);
+}
+}  // namespace
+
 bool FlashHeadModelSlot::wants_base_idle_bridge() const noexcept {
-  if (!bank_ || !bank_->loaded()) return false;
+  if (live_scene_mode_ || !bank_ || !bank_->loaded()) return false;
   // Never interrupt an active one-shot action gesture mid-flight!
   if (!active_idle_clip_id_.empty() && active_idle_is_oneshot_) return false;
 
@@ -667,21 +1290,13 @@ bool FlashHeadModelSlot::wants_base_idle_bridge() const noexcept {
   // Always run ONE smooth FlashHead DiT transition chunk onto the new keyframe!
   if (target_anchor != current_surface_anchor_) {
     if (active_idle_clip_id_.empty()) return true;
-    const auto* cm = bank_->clip_meta(active_idle_clip_id_);
-    const bool is_base =
-        cm && (cm->is_base_idle || cm->playback_style == "presence-tape" ||
-               cm->id.find("presence") != std::string::npos);
-    return is_base;
+    return may_leave_early(bank_->clip_meta(active_idle_clip_id_));
   }
 
   // Same-anchor early bridge (e.g. calm warm_presence -> pending gesture on neutral home):
   if (pending_gestures_.empty() && !mood_preempt_requested_) return false;
   if (active_idle_clip_id_.empty()) return false;
-  const auto* cm = bank_->clip_meta(active_idle_clip_id_);
-  const bool is_base =
-      cm && (cm->is_base_idle || cm->playback_style == "presence-tape" ||
-             cm->id.find("presence") != std::string::npos);
-  if (!is_base) return false;
+  if (!may_leave_early(bank_->clip_meta(active_idle_clip_id_))) return false;
   const LatentClip* clip = bank_->clip(active_idle_clip_id_);
   const int nchunks = clip ? std::max(1, clip->chunk_count(bank_->chunked_bookends())) : 1;
   // If already on the final chunk (<=0.96s left), let it complete naturally onto exact home!
@@ -933,39 +1548,59 @@ void FlashHeadModelSlot::attach_wander_bank(const WanderBank* bank, std::string 
   }
 }
 
-void FlashHeadModelSlot::queue_speech_chunk(std::vector<float> audio_2s_16k) {
+void FlashHeadModelSlot::queue_speech_chunk(std::vector<float> audio_2s_16k, int valid_frames) {
   pending_speech_audio_.push_back(std::move(audio_2s_16k));
+  pending_speech_valid_frames_.push_back(std::clamp(valid_frames, 1, kChunkFrames));
 }
 
 void FlashHeadModelSlot::request_settle_chunk() { ++pending_settle_chunks_; }
 
-void FlashHeadModelSlot::request_idle_chunk() { ++pending_idle_chunks_; }
+void FlashHeadModelSlot::request_idle_chunk() {
+  if (live_scene_mode_ && active_idle_clip_id_.empty() && pending_gestures_.empty()) {
+    // Once we have cached the 48f (2-chunk) forward breathing loop for this live scene and
+    // settled cleanly from any preceding speech, replay it with 0 ms DiT / 0 ms VAE!
+    if (live_scene_idle_active_ && live_scene_idle_chunks_ >= 2 &&
+        live_scene_idle_rgb_.size() >=
+            static_cast<std::size_t>(2 * kChunkFrames) * kVideoW * kVideoH * 3) {
+      ++pending_idle_chunks_;
+      return;
+    }
+    // Otherwise run a FlashHead breathing/settle chunk inside the active scene (also warms the cache).
+    ++pending_settle_chunks_;
+    return;
+  }
+  ++pending_idle_chunks_;
+}
 
 void FlashHeadModelSlot::enqueue_gesture(std::string gesture) {
-  std::string g;
-  g.reserve(gesture.size());
-  for (unsigned char c : gesture) {
-    if (std::isspace(c) || c == '_') {
-      if (!g.empty() && g.back() != '-') g.push_back('-');
-    } else {
-      g.push_back(static_cast<char>(std::tolower(c)));
-    }
-  }
-  while (!g.empty() && g.back() == '-') g.pop_back();
+  std::string g = canon_dynamic_id(gesture);
   if (g.empty() || g == "none") return;
 
-  const std::string cid = (bank_ && bank_->loaded()) ? bank_->resolve_gesture_clip(g) : g;
+  const std::string dyn_cid = resolve_dynamic_alias(dynamic_clips_, g);
+  bool is_dynamic = !dyn_cid.empty();
+  if (live_scene_mode_) {
+    // NEVER queue a studio-background wander-bank or home-scene clip while inside a live scene!
+    if (!is_dynamic) return;
+    auto dit = dynamic_clips_.find(dyn_cid);
+    if (dit == dynamic_clips_.end() || dit->second.scene != live_scene_id_) return;
+  }
+  const std::string cid =
+      is_dynamic ? dyn_cid
+                 : ((bank_ && bank_->loaded()) ? bank_->resolve_gesture_clip(g) : std::string{});
   if (cid.empty()) return;
-  // Never double-queue a gesture that is already playing, already pending, or played within 8s!
+  // Never double-queue a gesture that is already playing, already pending, or played within cooldown!
   if (!active_idle_clip_id_.empty() && active_idle_clip_id_ == cid) return;
   for (const auto& pg : pending_gestures_) {
-    const std::string pcid = (bank_ && bank_->loaded()) ? bank_->resolve_gesture_clip(pg) : pg;
+    const std::string p_dyn = resolve_dynamic_alias(dynamic_clips_, pg);
+    const std::string pcid =
+        !p_dyn.empty() ? p_dyn
+                       : ((bank_ && bank_->loaded()) ? bank_->resolve_gesture_clip(pg) : pg);
     if (pg == g || (!pcid.empty() && pcid == cid)) return;
   }
   const auto now = std::chrono::steady_clock::now();
   if (!last_gesture_clip_id_.empty() && last_gesture_clip_id_ == cid) {
     const double secs = std::chrono::duration<double>(now - last_gesture_at_).count();
-    if (secs < 8.0) return;
+    if (secs < (is_dynamic ? 1.5 : 8.0)) return;
   }
   last_gesture_clip_id_ = cid;
   last_gesture_at_ = now;
@@ -985,30 +1620,79 @@ void FlashHeadModelSlot::refill_base_run(const std::vector<const WanderClipMeta*
       found = true;
     }
   }
-  std::uint64_t x = pace_rng_ ? pace_rng_ : 0x9E3779B97F4A7C15ULL;
-  x ^= x >> 12;
-  x ^= x << 25;
-  x ^= x >> 27;
-  pace_rng_ = x;
-  const double target_secs = 45.0 + static_cast<double>(x % 31);
-  base_cycles_remaining_ = std::max(3, static_cast<int>(std::ceil(target_secs / std::max(1.0, rep))));
+  const double target_secs = 45.0 + static_cast<double>(next_random(pace_rng_) % 31);
+  base_cycles_remaining_ = std::max(3.0, std::ceil(target_secs / std::max(1.0, rep)));
 }
 
 std::string FlashHeadModelSlot::select_next_idle_clip_id(bool& is_oneshot_out) {
   is_oneshot_out = false;
-  if (!bank_ || !bank_->loaded()) return {};
 
-  // 1. Honor explicit pending gestures first
+  // 1. Honor explicit pending gestures first (check dynamically forged LTX clips BEFORE static bank!)
   while (!pending_gestures_.empty()) {
     const std::string req = pending_gestures_.front();
     pending_gestures_.pop_front();
-    const std::string cid = bank_->resolve_gesture_clip(req);
-    if (!cid.empty() && bank_->clip(cid)) {
-      const auto* cm = bank_->clip_meta(cid);
-      is_oneshot_out = cm ? cm->one_shot : true;
-      last_idle_was_accent_ = true;
-      return cid;
+    const std::string dyn_id = resolve_dynamic_alias(dynamic_clips_, req);
+    if (!dyn_id.empty()) {
+      auto dit = dynamic_clips_.find(dyn_id);
+      if (dit != dynamic_clips_.end() &&
+          (!live_scene_mode_ || dit->second.scene == live_scene_id_)) {
+        is_oneshot_out = dit->second.one_shot;
+        last_idle_was_accent_ = true;
+        return dit->first;
+      }
     }
+    if (!live_scene_mode_ && bank_ && bank_->loaded()) {
+      const std::string cid = bank_->resolve_gesture_clip(req);
+      if (!cid.empty() && bank_->clip(cid)) {
+        const auto* cm = bank_->clip_meta(cid);
+        is_oneshot_out = cm ? cm->one_shot : true;
+        last_idle_was_accent_ = true;
+        if (cm && !cm->one_shot && cm->mood == mood_) mood_reaction_played_ = true;
+        return cid;
+      }
+    }
+  }
+
+  auto pick_dynamic_idle = [&](const std::string& want_scene,
+                               const std::string& want_mood) -> std::string {
+    std::vector<std::string> exact_mood;
+    std::vector<std::string> warm_fallback;
+    for (const auto& [k, c] : dynamic_clips_) {
+      if (c.one_shot) continue;
+      if (!c.entity.empty() && c.entity != entity_) continue;
+      // "home" and "studio" both name the avatar's own portrait, outside any live scene.
+      const auto at_home = [](const std::string& sc) { return sc == "home" || sc == "studio"; };
+      if (!want_scene.empty() && !c.scene.empty() && c.scene != want_scene &&
+          !(at_home(want_scene) && at_home(c.scene))) {
+        continue;
+      }
+      if (c.mood == want_mood || (want_mood == "neutral" && c.mood == "warm")) {
+        exact_mood.push_back(k);
+      } else if (c.mood == "warm" || c.mood == "neutral") {
+        warm_fallback.push_back(k);
+      }
+    }
+    if (exact_mood.empty() && warm_fallback.empty()) return {};
+    std::sort(exact_mood.begin(), exact_mood.end());
+    std::sort(warm_fallback.begin(), warm_fallback.end());
+    // A mood's own performances take turns with the warm ones, so no clip follows itself. A new
+    // mood shows its own first.
+    if (want_mood != dynamic_idle_mood_) {
+      dynamic_idle_mood_ = want_mood;
+      idle_clip_cursor_ += idle_clip_cursor_ % 2;
+    }
+    const std::size_t turn = idle_clip_cursor_++;
+    if (exact_mood.empty()) return warm_fallback[turn % warm_fallback.size()];
+    if (warm_fallback.empty()) return exact_mood[turn % exact_mood.size()];
+    const auto& pool = (turn % 2 == 0) ? exact_mood : warm_fallback;
+    return pool[(turn / 2) % pool.size()];
+  };
+
+  if (live_scene_mode_) {
+    return pick_dynamic_idle(live_scene_id_, mood_);
+  }
+  if (!bank_ || !bank_->loaded()) {
+    return pick_dynamic_idle("home", mood_);
   }
 
   const auto allowed = bank_->allowed_idle_moods(mood_);
@@ -1017,11 +1701,14 @@ std::string FlashHeadModelSlot::select_next_idle_clip_id(bool& is_oneshot_out) {
     if (!fam_key.empty()) fam_key += ",";
     fam_key += m;
   }
-  if (fam_key != last_mood_family_) {
+  const bool new_family = fam_key != last_mood_family_;
+  if (new_family) {
     last_mood_family_ = fam_key;
     base_cycles_remaining_ = 0;
     last_idle_was_accent_ = false;
   }
+  const bool reacted = std::exchange(mood_reaction_played_, false);
+  if (reacted) last_accent_was_moods_ = true;
 
   auto in_allowed = [&](const std::string& m) {
     return std::find(allowed.begin(), allowed.end(), m) != allowed.end();
@@ -1050,49 +1737,57 @@ std::string FlashHeadModelSlot::select_next_idle_clip_id(bool& is_oneshot_out) {
       accents.push_back(&m);
     }
   }
-  if (!primary_bases.empty()) bases = std::move(primary_bases);
-  if (bases.empty()) bases = all_bases;
+  const bool rests_on_its_own = !primary_bases.empty();
+  if (rests_on_its_own) bases = std::move(primary_bases);
+  if (bases.empty()) {
+    // If static bank has no idle clip for the requested mood (e.g. minimal pack or missing mood),
+    // prefer a dynamically forged LTX-2.5 idle clip matching `mood_`!
+    const std::string dyn_idle = pick_dynamic_idle("home", mood_);
+    if (!dyn_idle.empty()) return dyn_idle;
+    bases = all_bases;
+  }
   if (bases.empty() && accents.empty()) {
+    const std::string dyn_idle = pick_dynamic_idle("home", mood_);
+    if (!dyn_idle.empty()) return dyn_idle;
     std::string fallback_id;
     if (bank_->pick_idle_clip(mood_, idle_clip_cursor_++, &fallback_id)) return fallback_id;
     return {};
   }
-  if (bases.empty()) bases = accents;
+  const bool only_accents = bases.empty();
+  if (only_accents) bases = accents;  // nothing to rest on but accents: they are the rest
+  // An accent is a move a viewer would know again. One follows each 45-75 s run of rest, never two
+  // back to back. A mood that rests on another mood's clips shows itself in an accent of its own:
+  // as it arrives, unless that has just played as its reaction, and after that on every other turn.
+  const bool run_over = base_cycles_remaining_ <= 0 && !new_family;
   if (base_cycles_remaining_ <= 0 && !bases.empty()) refill_base_run(bases);
-
-  // Play an accent ONLY after the 45-75s base-presence run completes (never back-to-back)
-  if (!accents.empty() && !last_idle_was_accent_ && base_cycles_remaining_ <= 0) {
-    const WanderClipMeta* pick = accents[0];
-    for (const auto* a : accents) {
-      if (a->id != last_accent_id_) {
-        pick = a;
-        break;
-      }
-    }
-    last_accent_id_ = pick->id;
+  std::vector<std::string> moods_own, others;
+  for (const auto* a : accents) (a->mood == primary ? moods_own : others).push_back(a->id);
+  const bool arriving = new_family && !rests_on_its_own && !reacted && !moods_own.empty();
+  if (!only_accents && (arriving || (run_over && !accents.empty() && !last_idle_was_accent_))) {
+    last_accent_was_moods_ =
+        arriving || others.empty() || (!moods_own.empty() && !last_accent_was_moods_);
     last_idle_was_accent_ = true;
-    refill_base_run(bases);
-    return pick->id;
+    return last_accent_was_moods_ ? mood_accent_bag_.next(moods_own, pace_rng_)
+                                  : accent_bag_.next(others, pace_rng_);
   }
 
-  // Calm base-presence selection (prefer primary mood -> presence-tape -> non-repeating)
-  const WanderClipMeta* best = nullptr;
+  // Rest: the bases that fit best (the mood's own, then quiet presence), in shuffled order.
   int best_score = -1;
+  std::vector<std::string> pool;
   for (const auto* b : bases) {
-    int sc = 0;
-    if (b->mood == primary) sc += 4;
-    if (b->playback_style == "presence-tape" || b->id.find("presence") != std::string::npos) sc += 2;
-    if (b->id != last_base_id_) sc += 1;
+    const int sc =
+        (b->mood == primary ? 4 : 0) +
+        (b->playback_style == "presence-tape" || b->id.find("presence") != std::string::npos ? 2 : 0);
     if (sc > best_score) {
       best_score = sc;
-      best = b;
+      pool.clear();
     }
+    if (sc == best_score) pool.push_back(b->id);
   }
-  if (!best) best = bases[0];
-  last_base_id_ = best->id;
   last_idle_was_accent_ = false;
-  if (base_cycles_remaining_ > 0) --base_cycles_remaining_;
-  return best->id;
+  // A lively moment uses the run up faster, a quiet one slower.
+  base_cycles_remaining_ -= accent_pace(energy_);
+  return base_bag_.next(pool, pace_rng_);
 }
 
 QuantumWork FlashHeadModelSlot::peek_work(std::int64_t now_us) const noexcept {
@@ -1134,9 +1829,7 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
   if (work.work_tag == 1 && (!pending_speech_audio_.empty() || pending_settle_chunks_ > 0)) {
     std::vector<float> audio;
     cur_chunk_is_settle_ = false;
-    cur_chunk_blend_from_prev_ = false;
-    speech_blend_frame_.clear();
-    cur_speech_clip_label_ = "speech_live";
+    cur_speech_clip_label_ = live_scene_mode_ ? ("speech_live_" + live_scene_id_) : "speech_live";
     std::vector<std::uint16_t> anchor = cur_ref_anchor_;
     float lab_override[6]{};
     bool use_lab_override = false;
@@ -1144,6 +1837,11 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
     if (!pending_speech_audio_.empty()) {
       audio = std::move(pending_speech_audio_.front());
       pending_speech_audio_.pop_front();
+      cur_speech_valid_frames_ = kChunkFrames;
+      if (!pending_speech_valid_frames_.empty()) {
+        cur_speech_valid_frames_ = pending_speech_valid_frames_.front();
+        pending_speech_valid_frames_.pop_front();
+      }
 
       // Always feed the canonical facial-expression mood keyframe (`anchor = cur_ref_anchor_`)
       // into FlashHead DiT while preserving the TRUE causal `[1f, 8f]` `cur_motion_prefix_`
@@ -1162,10 +1860,11 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
       //   `"smile"`, or `"neutral"`) so expressive moods hold cleanly with zero smile-flash!
       --pending_settle_chunks_;
       cur_chunk_is_settle_ = true;
-      settle_target_anchor_ = desired_next_idle_anchor();
+      cur_speech_valid_frames_ = kChunkFrames;
+      settle_target_anchor_ = live_scene_mode_ ? live_scene_id_ : desired_next_idle_anchor();
       cur_speech_clip_label_ = "live_settle_" + settle_target_anchor_;
       audio.assign(kWav2VecSamples, 0.0f);
-      if (bank_ && bank_->loaded()) {
+      if (!live_scene_mode_ && bank_ && bank_->loaded()) {
         anchor = bank_->pure_anchor(settle_target_anchor_);
         use_lab_override = bank_->color_lab(settle_target_anchor_, lab_override);
       }
@@ -1174,7 +1873,7 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
     if (use_lab_override) {
       std::memcpy(cur_color_lab_, lab_override, sizeof(cur_color_lab_));
       has_color_lab_ = true;
-    } else if (bank_ && bank_->loaded()) {
+    } else if (!live_scene_mode_ && bank_ && bank_->loaded()) {
       has_color_lab_ = bank_->color_lab(mood_, cur_color_lab_);
     }
 
@@ -1199,25 +1898,87 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
     ok = finish_speech_chunk_rgb(has_color_lab_ ? cur_color_lab_ : nullptr, *ctx.cuda, rgb, next_m,
                                  &cur_timings_.vae_decode_ms, &err, /*defer_enc9=*/true);
     if (ok) {
-      // Smooth 6-frame cosine blend into a newly switched facial expression on speech chunk 0
-      if (cur_chunk_blend_from_prev_ && !speech_blend_frame_.empty()) {
-        blend_home_seam(speech_blend_frame_.data(), rgb, 6);
-        speech_blend_frame_.clear();
-        cur_chunk_blend_from_prev_ = false;
+      constexpr std::size_t kFrameBytes = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+      // Capture clean unblended live-scene breathing chunks BEFORE applying any one-time scene
+      // crossfade so the cached 48f (1.92s) zero-DiT forward loop never contains prior-scene pixels!
+      if (cur_chunk_is_settle_ && live_scene_mode_ && live_scene_idle_chunks_ < 2 &&
+          rgb.size() == static_cast<std::size_t>(kChunkFrames) * kFrameBytes) {
+        const int slot = live_scene_idle_chunks_;
+        live_scene_idle_rgb_.insert(live_scene_idle_rgb_.end(), rgb.begin(), rgb.end());
+        if (!next_m.empty()) {
+          live_scene_idle_prefix_[slot] = next_m;
+        } else if (vae_enc9_trt_.valid()) {
+          (void)sync_motion_prefix_from_rgb9(
+              rgb.data() + static_cast<std::size_t>(kChunkFrames - 9) * kFrameBytes, *ctx.cuda,
+              nullptr);
+          live_scene_idle_prefix_[slot] = cur_motion_prefix_;
+        }
+        ++live_scene_idle_chunks_;
+        if (live_scene_idle_chunks_ == 2) {
+          // Smooth 6-frame forward loop closure: blend trailing frames 42..47 toward frame 0 so
+          // the 48f (1.92s) breathing loop wraps invisibly with 100% forward motion & natural blinks!
+          const std::uint8_t* f0 = live_scene_idle_rgb_.data();
+          constexpr int kWrap = 6;
+          for (int k = 0; k < kWrap; ++k) {
+            const int fi = (2 * kChunkFrames) - kWrap + k;
+            const double t = static_cast<double>(k + 1) / static_cast<double>(kWrap + 1);
+            const double alpha = 0.5 * (1.0 - std::cos(3.14159265358979323846 * t));
+            const double inv_a = 1.0 - alpha;
+            std::uint8_t* dst = live_scene_idle_rgb_.data() + static_cast<std::size_t>(fi) * kFrameBytes;
+            for (std::size_t p = 0; p < kFrameBytes; ++p) {
+              const double v = inv_a * static_cast<double>(dst[p]) + alpha * static_cast<double>(f0[p]);
+              dst[p] = static_cast<std::uint8_t>(std::clamp(std::llround(v), 0LL, 255LL));
+            }
+          }
+          if (vae_enc9_trt_.valid()) {
+            (void)sync_motion_prefix_from_rgb9(
+                live_scene_idle_rgb_.data() + static_cast<std::size_t>(2 * kChunkFrames - 9) * kFrameBytes,
+                *ctx.cuda, nullptr);
+            live_scene_idle_prefix_[1] = cur_motion_prefix_;
+          }
+          live_scene_idle_cursor_ = 0;
+          live_scene_idle_active_ = true;
+        }
       }
 
-      constexpr std::size_t kFrameBytes = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+      // Smooth cosine crossfade into a newly switched facial expression or compiled scene
+      if (cur_chunk_blend_from_prev_ && !speech_blend_frame_.empty()) {
+        blend_home_seam(speech_blend_frame_.data(), rgb, speech_blend_frames_);
+        speech_blend_frame_.clear();
+        speech_blend_frames_ = 6;
+        cur_chunk_blend_from_prev_ = false;
+        handoff_blend_frame_.clear();
+        handoff_blend_frames_ = 4;
+      }
+
+      int emitted_f = kChunkFrames;
+      if (!cur_chunk_is_settle_ && cur_speech_valid_frames_ > 0 &&
+          cur_speech_valid_frames_ < kChunkFrames &&
+          rgb.size() >= static_cast<std::size_t>(cur_speech_valid_frames_) * kFrameBytes) {
+        emitted_f = cur_speech_valid_frames_;
+        rgb.resize(static_cast<std::size_t>(emitted_f) * kFrameBytes);
+#if GLITTER_HAS_CUDA
+        deferred_enc9_pending_ = false;
+#endif
+        if (emitted_f >= 9 && vae_enc9_trt_.valid()) {
+          (void)sync_motion_prefix_from_rgb9(
+              rgb.data() + static_cast<std::size_t>(emitted_f - 9) * kFrameBytes, *ctx.cuda,
+              nullptr);
+        }
+      }
       if (rgb.size() >= kFrameBytes) {
         last_speech_frame_.assign(rgb.end() - static_cast<std::ptrdiff_t>(kFrameBytes), rgb.end());
       }
-      if (!next_m.empty()) cur_motion_prefix_ = std::move(next_m);
+      if (!next_m.empty() && emitted_f == kChunkFrames) cur_motion_prefix_ = std::move(next_m);
       cur_timings_.total_ms = cur_timings_.wav2vec_ms + cur_timings_.audio_proj_ms +
                               cur_timings_.dit_4step_ms + cur_timings_.vae_decode_ms;
       last_speech_timings_ = cur_timings_;
       if (!cur_chunk_is_settle_) {
         speech_active_ = true;
+        live_scene_idle_active_ = false;
         current_surface_anchor_ =
-            (bank_ && bank_->loaded()) ? bank_->base_idle_anchor_for_mood(mood_) : "neutral";
+            (!live_scene_mode_ && bank_ && bank_->loaded()) ? bank_->base_idle_anchor_for_mood(mood_)
+                                                            : (live_scene_mode_ ? live_scene_id_ : "neutral");
         sum_sp_w2v_ += cur_timings_.wav2vec_ms;
         sum_sp_proj_ += cur_timings_.audio_proj_ms;
         sum_sp_dit_ += cur_timings_.dit_4step_ms;
@@ -1231,11 +1992,16 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
         if (rgb.size() >= kFrameBytes) {
           handoff_blend_frame_.assign(rgb.end() - static_cast<std::ptrdiff_t>(kFrameBytes),
                                       rgb.end());
+          handoff_blend_frames_ = 4;
+        }
+        if (live_scene_mode_ && live_scene_idle_chunks_ >= 2) {
+          live_scene_idle_active_ = true;
+          live_scene_idle_cursor_ = 0;
         }
         active_idle_clip_id_.clear();
         active_idle_is_oneshot_ = false;
         idle_chunk_idx_ = 0;
-        if (bank_ && bank_->loaded()) {
+        if (!live_scene_mode_ && bank_ && bank_->loaded()) {
           cur_ref_anchor_ = bank_->pure_anchor(mood_);
           has_color_lab_ = bank_->color_lab(mood_, cur_color_lab_);
         }
@@ -1243,72 +2009,174 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
       active_clip_name_ = cur_speech_clip_label_;
       chunk_timings_.push_back(cur_timings_);
       rendered_chunks_.push_back(std::move(rgb));
-      buffered_video_frames_ += kChunkFrames;
-      out.units_produced = kChunkFrames;
+      buffered_video_frames_ += emitted_f;
+      out.units_produced = emitted_f;
       stage_ = Stage::Idle;
     }
-  } else if (work.work_tag == 4 && pending_idle_chunks_ > 0 && bank_ && bank_->loaded()) {
+  } else if (work.work_tag == 4 && pending_idle_chunks_ > 0) {
     --pending_idle_chunks_;
     mood_preempt_requested_ = false;
 
     // NEVER preempt an active clip mid-flight! Every bookended clip completes cleanly onto the
-    // common home frame (frame 119 == next clip frame 0). Base-idle early transitions are handled
-    // explicitly via a smooth FlashHead DiT bridge (`begin_base_idle_bridge`) — zero hard restarts!
+    // common home frame (frame 119 == next clip frame 0).
     if (active_idle_clip_id_.empty()) {
       active_idle_clip_id_ = select_next_idle_clip_id(active_idle_is_oneshot_);
       idle_chunk_idx_ = 0;
     }
 
-    std::vector<std::uint16_t> lat5;
-    std::string chosen_id = active_idle_clip_id_;
-    const LatentClip* clip = chosen_id.empty() ? nullptr : bank_->clip(chosen_id);
-    int nchunks = 1;
-    if (clip) {
-      nchunks = std::max(1, clip->chunk_count(bank_->chunked_bookends()));
-      lat5 = clip->chunk_5(idle_chunk_idx_ % nchunks, bank_->chunked_bookends());
-    } else {
-      // Minimal 0-clip pack fallback: decode pure mood anchor cleanly
-      lat5 = bank_->pure_anchor(mood_);
-      chosen_id = "anchor_" + mood_;
-    }
-
-    std::vector<std::uint8_t> rgb;
-    VideoChunkTimings tm{};
-    tm.is_idle_wander = true;
-    ok = decode_wander_chunk_rgb(lat5, *ctx.cuda, rgb, &tm.vae_decode_ms, &err);
-    if (ok) {
+    auto dyn_it = !active_idle_clip_id_.empty() ? dynamic_clips_.find(active_idle_clip_id_)
+                                                : dynamic_clips_.end();
+    if (dyn_it != dynamic_clips_.end()) {
+      // Zero-DiT, Zero-VAE playback of a dynamically LTX-2.x-forged & bookended gesture clip!
+      const auto t_dyn0 = std::chrono::steady_clock::now();
+      const DynamicClip& dc = dyn_it->second;
       constexpr std::size_t kFrameBytes = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
-      if (!handoff_blend_frame_.empty()) {
-        // Tiny 4-frame sub-pixel micro-feather ONLY right after live_settle_home -> common home
-        blend_home_seam(handoff_blend_frame_.data(), rgb, 4);
+      const int nchunks = std::max(1, (dc.num_frames + kChunkFrames - 1) / kChunkFrames);
+      const int cidx = idle_chunk_idx_ % nchunks;
+      const int off_f = cidx * kChunkFrames;
+      const int take_f = std::max(1, std::min(kChunkFrames, dc.num_frames - off_f));
+      std::vector<std::uint8_t> rgb(static_cast<std::size_t>(take_f) * kFrameBytes);
+      std::memcpy(rgb.data(), dc.rgb.data() + static_cast<std::size_t>(off_f) * kFrameBytes,
+                  rgb.size());
+      const std::uint8_t* seam_prev =
+          !handoff_blend_frame_.empty()
+              ? handoff_blend_frame_.data()
+              : (speech_active_ && !last_speech_frame_.empty() ? last_speech_frame_.data()
+                                                               : nullptr);
+      if (cidx == 0 && seam_prev != nullptr) {
+        blend_home_seam(seam_prev, rgb, std::min(handoff_blend_frames_, take_f));
         handoff_blend_frame_.clear();
+        handoff_blend_frames_ = 4;
+        speech_blend_frame_.clear();
+        cur_chunk_blend_from_prev_ = false;
+        speech_active_ = false;
       }
       if (rgb.size() >= kFrameBytes) {
         last_idle_frame_.assign(rgb.end() - static_cast<std::ptrdiff_t>(kFrameBytes), rgb.end());
       }
-      // Keep `cur_motion_prefix_` exact causal `[1f, 8f]` via TRT 9-frame encoder (~3.5 ms)
-      // instead of slicing `[t3(8f), t4(8f)]` from lat5!
-      if (rgb.size() >= 9 * kFrameBytes && vae_enc9_trt_.valid()) {
+      if (dc.num_frames >= 9 && (off_f + take_f) >= 9 && vae_enc9_trt_.valid()) {
+        const int tail_start = (off_f + take_f) - 9;
         (void)sync_motion_prefix_from_rgb9(
-            rgb.data() + rgb.size() - 9 * kFrameBytes, *ctx.cuda, nullptr);
-      } else {
-        cur_motion_prefix_ = extract_trailing_2_latents(lat5);
+            dc.rgb.data() + static_cast<std::size_t>(tail_start) * kFrameBytes, *ctx.cuda, nullptr);
       }
-      tm.total_ms = tm.vae_decode_ms;
+      VideoChunkTimings tm{};
+      tm.is_idle_wander = true;
+      tm.total_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_dyn0)
+                        .count();
       last_idle_timings_ = tm;
-      active_clip_name_ = chosen_id.empty() ? "wander" : chosen_id;
-      current_surface_anchor_ =
-          (!chosen_id.empty() && bank_) ? bank_->clip_anchor_mood(chosen_id) : "neutral";
+      active_clip_name_ = "forged_" + dc.id;
       chunk_timings_.push_back(tm);
       rendered_chunks_.push_back(std::move(rgb));
-      buffered_video_frames_ += kChunkFrames;
-      out.units_produced = kChunkFrames;
+      buffered_video_frames_ += take_f;
+      out.units_produced = take_f;
       ++idle_chunk_idx_;
       if (idle_chunk_idx_ >= nchunks) {
+        handoff_blend_frame_ = last_idle_frame_;
+        handoff_blend_frames_ = 4;
         active_idle_clip_id_.clear();
         active_idle_is_oneshot_ = false;
         idle_chunk_idx_ = 0;
       }
+    } else if (live_scene_mode_ && live_scene_idle_chunks_ >= 2 &&
+               live_scene_idle_rgb_.size() >=
+                   static_cast<std::size_t>(2 * kChunkFrames) * kVideoW * kVideoH * 3) {
+      // Zero-DiT, Zero-VAE playback of cached 48f forward breathing loop for active live scene!
+      const auto t_sc0 = std::chrono::steady_clock::now();
+      constexpr std::size_t kFrameBytes = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+      const int cidx = live_scene_idle_cursor_ % 2;
+      live_scene_idle_cursor_ = (cidx + 1) % 2;
+      std::vector<std::uint8_t> rgb(static_cast<std::size_t>(kChunkFrames) * kFrameBytes);
+      std::memcpy(rgb.data(),
+                  live_scene_idle_rgb_.data() +
+                      static_cast<std::size_t>(cidx * kChunkFrames) * kFrameBytes,
+                  rgb.size());
+      if (!handoff_blend_frame_.empty()) {
+        blend_home_seam(handoff_blend_frame_.data(), rgb,
+                        std::min(handoff_blend_frames_, kChunkFrames));
+        handoff_blend_frame_.clear();
+        handoff_blend_frames_ = 4;
+        speech_blend_frame_.clear();
+        cur_chunk_blend_from_prev_ = false;
+      }
+      last_idle_frame_.assign(rgb.end() - static_cast<std::ptrdiff_t>(kFrameBytes), rgb.end());
+      if (!live_scene_idle_prefix_[cidx].empty()) {
+        cur_motion_prefix_ = live_scene_idle_prefix_[cidx];
+#if GLITTER_HAS_CUDA
+        deferred_enc9_pending_ = false;
+#endif
+      }
+      VideoChunkTimings tm{};
+      tm.is_idle_wander = true;
+      tm.total_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_sc0)
+                        .count();
+      last_idle_timings_ = tm;
+      active_clip_name_ = "scene_idle_" + live_scene_id_;
+      current_surface_anchor_ = live_scene_id_;
+      chunk_timings_.push_back(tm);
+      rendered_chunks_.push_back(std::move(rgb));
+      buffered_video_frames_ += kChunkFrames;
+      out.units_produced = kChunkFrames;
+    } else if (!live_scene_mode_ && bank_ && bank_->loaded()) {
+      std::vector<std::uint16_t> lat5;
+      std::string chosen_id = active_idle_clip_id_;
+      const LatentClip* clip = chosen_id.empty() ? nullptr : bank_->clip(chosen_id);
+      int nchunks = 1;
+      if (clip) {
+        nchunks = std::max(1, clip->chunk_count(bank_->chunked_bookends()));
+        lat5 = clip->chunk_5(idle_chunk_idx_ % nchunks, bank_->chunked_bookends());
+      } else {
+        // Minimal 0-clip pack fallback: decode pure mood anchor cleanly
+        lat5 = bank_->pure_anchor(mood_);
+        chosen_id = "anchor_" + mood_;
+      }
+
+      std::vector<std::uint8_t> rgb;
+      VideoChunkTimings tm{};
+      tm.is_idle_wander = true;
+      ok = decode_wander_chunk_rgb(lat5, *ctx.cuda, rgb, &tm.vae_decode_ms, &err);
+      if (ok) {
+        constexpr std::size_t kFrameBytes = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+        if (!handoff_blend_frame_.empty()) {
+          // Cosine feather: 4f after live_settle_home, 8f on smooth studio return crossfade
+          blend_home_seam(handoff_blend_frame_.data(), rgb,
+                          std::min(handoff_blend_frames_, kChunkFrames));
+          handoff_blend_frame_.clear();
+          handoff_blend_frames_ = 4;
+          speech_blend_frame_.clear();
+          cur_chunk_blend_from_prev_ = false;
+        }
+        if (rgb.size() >= kFrameBytes) {
+          last_idle_frame_.assign(rgb.end() - static_cast<std::ptrdiff_t>(kFrameBytes), rgb.end());
+        }
+        // Keep `cur_motion_prefix_` exact causal `[1f, 8f]` via TRT 9-frame encoder (~3.5 ms)
+        // instead of slicing `[t3(8f), t4(8f)]` from lat5!
+        if (rgb.size() >= 9 * kFrameBytes && vae_enc9_trt_.valid()) {
+          (void)sync_motion_prefix_from_rgb9(
+              rgb.data() + rgb.size() - 9 * kFrameBytes, *ctx.cuda, nullptr);
+        } else {
+          cur_motion_prefix_ = extract_trailing_2_latents(lat5);
+        }
+        tm.total_ms = tm.vae_decode_ms;
+        last_idle_timings_ = tm;
+        active_clip_name_ = chosen_id.empty() ? "wander" : chosen_id;
+        current_surface_anchor_ =
+            (!chosen_id.empty() && bank_) ? bank_->clip_anchor_mood(chosen_id) : "neutral";
+        chunk_timings_.push_back(tm);
+        rendered_chunks_.push_back(std::move(rgb));
+        buffered_video_frames_ += kChunkFrames;
+        out.units_produced = kChunkFrames;
+        ++idle_chunk_idx_;
+        if (idle_chunk_idx_ >= nchunks) {
+          active_idle_clip_id_.clear();
+          active_idle_is_oneshot_ = false;
+          idle_chunk_idx_ = 0;
+        }
+      }
+    } else {
+      // Fallback: no bank and no dynamic clip queued -> silent breathing chunk
+      ++pending_settle_chunks_;
     }
   }
 

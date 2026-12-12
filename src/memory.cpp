@@ -1,7 +1,10 @@
 #include "glitter/memory.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+
+#include "glitter/display_carveout.hpp"
 
 namespace glitter {
 
@@ -49,6 +52,20 @@ bool MemorySlab::allocate(std::size_t bytes, MemKind kind) {
     return true;
   }
 
+  if (kind == MemKind::DisplayCarveout || kind == MemKind::DevicePreferCarveout) {
+    std::byte* p = DisplayCarveout::instance().alloc(aligned, kAlignBytes);
+    if (p) {
+      ptr_ = p;
+      size_bytes_ = aligned;
+      kind_ = MemKind::DisplayCarveout;
+      return true;
+    }
+    if (kind == MemKind::DisplayCarveout) {
+      return false;
+    }
+    kind = MemKind::Device;
+  }
+
 #if GLITTER_HAS_CUDA
   std::byte* p = detail::cuda_alloc_slab(aligned, kind);
   if (!p) return false;
@@ -66,6 +83,8 @@ void MemorySlab::release() noexcept {
   if (!ptr_) return;
   if (kind_ == MemKind::HostAligned) {
     std::free(ptr_);
+  } else if (kind_ == MemKind::DisplayCarveout) {
+    (void)DisplayCarveout::instance().free(ptr_);
   } else {
 #if GLITTER_HAS_CUDA
     detail::cuda_free_slab(ptr_, kind_);
@@ -77,21 +96,73 @@ void MemorySlab::release() noexcept {
 
 bool WeightArena::init(std::size_t capacity_bytes, MemKind kind) {
   used_bytes_ = 0;
+  ephemeral_bytes_ = 0;
+  carveout_bytes_ = 0;
   current_owner_ = kInvalidModelId;
+  current_ephemeral_ = false;
   regions_.clear();
+  ephemeral_.clear();
   if (!slab_.allocate(capacity_bytes, kind)) return false;
   regions_.push_back(Region{0, slab_.size_bytes(), kInvalidModelId, true});
   return true;
 }
 
 std::byte* WeightArena::alloc(std::size_t bytes, std::size_t alignment) noexcept {
+  if (current_ephemeral_) {
+    return alloc_ephemeral_for(current_owner_, bytes, alignment);
+  }
   return alloc_for(current_owner_, bytes, alignment);
+}
+
+std::byte* WeightArena::alloc_ephemeral_for(ModelId owner, std::size_t bytes,
+                                            std::size_t alignment) noexcept {
+  if (bytes == 0) return nullptr;
+  const std::size_t align = std::max(alignment, kAlignBytes);
+  const std::size_t size_aligned = align_up(bytes, kAlignBytes);
+  const std::size_t alloc_bytes = size_aligned + (align > kAlignBytes ? align : 0);
+
+  MemKind target_kind = slab_.valid() ? slab_.kind() : MemKind::HostAligned;
+  if (target_kind == MemKind::DisplayCarveout) target_kind = MemKind::Device;
+  if (use_display_carveout_ && target_kind == MemKind::Device) {
+    target_kind = MemKind::DevicePreferCarveout;
+  }
+
+  MemorySlab s;
+  if (!s.allocate(alloc_bytes, target_kind)) return nullptr;
+
+  const auto base_addr = reinterpret_cast<std::uintptr_t>(s.data());
+  const std::uintptr_t aligned_addr = align_up(base_addr, align);
+  const std::size_t off = static_cast<std::size_t>(aligned_addr - base_addr);
+  const bool is_carv = (s.kind() == MemKind::DisplayCarveout);
+  const std::size_t slab_sz = s.size_bytes();
+
+  if (is_carv) {
+    carveout_bytes_ += slab_sz;
+  } else {
+    ephemeral_bytes_ += slab_sz;
+  }
+  ephemeral_.push_back(EphemeralAlloc{owner, std::move(s), off, slab_sz, is_carv});
+  return ephemeral_.back().slab.data() + off;
 }
 
 std::byte* WeightArena::alloc_for(ModelId owner, std::size_t bytes, std::size_t alignment) noexcept {
   if (!slab_.valid() || bytes == 0) return nullptr;
   const std::size_t align = std::max(alignment, kAlignBytes);
   const std::size_t size_aligned = align_up(bytes, kAlignBytes);
+
+  // If GB10 DisplayCarveout is active and can satisfy this allocation directly, place it in the
+  // 2 GiB L2-cached scanout heap first to save real system RAM!
+  if (use_display_carveout_ && slab_.kind() != MemKind::HostAligned &&
+      DisplayCarveout::instance().active() &&
+      DisplayCarveout::instance().largest_free_block() >= size_aligned) {
+    MemorySlab carv;
+    if (carv.allocate(size_aligned, MemKind::DisplayCarveout)) {
+      const std::size_t slab_sz = carv.size_bytes();
+      carveout_bytes_ += slab_sz;
+      ephemeral_.push_back(EphemeralAlloc{owner, std::move(carv), 0, slab_sz, true});
+      return ephemeral_.back().slab.data();
+    }
+  }
 
   for (std::size_t i = 0; i < regions_.size(); ++i) {
     if (!regions_[i].free) continue;
@@ -112,11 +183,15 @@ std::byte* WeightArena::alloc_for(ModelId owner, std::size_t bytes, std::size_t 
     used_bytes_ += size_aligned;
     return slab_.data() + start;
   }
+
+  if (allow_dynamic_growth_) {
+    return alloc_ephemeral_for(owner, bytes, alignment);
+  }
   return nullptr;
 }
 
 std::size_t WeightArena::free_owner(ModelId owner) noexcept {
-  if (owner == kInvalidModelId || regions_.empty()) return 0;
+  if (owner == kInvalidModelId) return 0;
   std::size_t reclaimed = 0;
   for (auto& r : regions_) {
     if (!r.free && r.owner == owner) {
@@ -125,19 +200,37 @@ std::size_t WeightArena::free_owner(ModelId owner) noexcept {
       reclaimed += r.size;
     }
   }
-  if (reclaimed == 0) return 0;
-  used_bytes_ -= reclaimed;
+  if (reclaimed > 0) {
+    used_bytes_ -= reclaimed;
+    // Coalesce adjacent free regions in one linear pass.
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < regions_.size(); ++read) {
+      if (write > 0 && regions_[write - 1].free && regions_[read].free) {
+        regions_[write - 1].size += regions_[read].size;
+      } else {
+        regions_[write++] = regions_[read];
+      }
+    }
+    regions_.resize(write);
+  }
 
-  // Coalesce adjacent free regions in one linear pass.
-  std::size_t write = 0;
-  for (std::size_t read = 0; read < regions_.size(); ++read) {
-    if (write > 0 && regions_[write - 1].free && regions_[read].free) {
-      regions_[write - 1].size += regions_[read].size;
+  // Immediately release any ephemeral or DisplayCarveout slabs owned by `owner` back to CUDA/UMA.
+  std::size_t eph_write = 0;
+  for (std::size_t i = 0; i < ephemeral_.size(); ++i) {
+    if (ephemeral_[i].owner == owner) {
+      reclaimed += ephemeral_[i].size;
+      if (ephemeral_[i].is_carveout) {
+        carveout_bytes_ -= ephemeral_[i].size;
+      } else {
+        ephemeral_bytes_ -= ephemeral_[i].size;
+      }
+      ephemeral_[i].slab.release();
     } else {
-      regions_[write++] = regions_[read];
+      if (eph_write != i) ephemeral_[eph_write] = std::move(ephemeral_[i]);
+      ++eph_write;
     }
   }
-  regions_.resize(write);
+  ephemeral_.resize(eph_write);
   return reclaimed;
 }
 

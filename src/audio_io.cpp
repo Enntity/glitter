@@ -159,4 +159,59 @@ std::vector<float> resample_linear(const float* in, std::size_t n, std::uint32_t
   return out;
 }
 
+namespace {
+double bessel_i0(double x) {
+  double sum = 1.0;
+  double term = 1.0;
+  const double half_x = 0.5 * x;
+  for (int k = 1; k <= 20; ++k) {
+    term *= (half_x / static_cast<double>(k)) * (half_x / static_cast<double>(k));
+    sum += term;
+    if (term < 1e-12 * sum) break;
+  }
+  return sum;
+}
+}  // namespace
+
+std::vector<float> resample_sinc(const float* in, std::size_t n, std::uint32_t src_sr,
+                                 std::uint32_t dst_sr) {
+  if (n == 0 || src_sr == dst_sr) return std::vector<float>(in, in + n);
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kBeta = 5.0;
+  const double inv_i0_beta = 1.0 / bessel_i0(kBeta);
+
+  const double ratio = static_cast<double>(src_sr) / static_cast<double>(dst_sr);
+  const std::size_t out_n =
+      std::max<std::size_t>(1, static_cast<std::size_t>(std::llround(static_cast<double>(n) / ratio)));
+  std::vector<float> out(out_n, 0.0f);
+
+  // Low-pass cutoff strictly below target Nyquist when downsampling (prevents aliasing!).
+  const double cutoff = (dst_sr < src_sr) ? (0.95 * static_cast<double>(dst_sr) / static_cast<double>(src_sr)) : 0.95;
+  const int half_taps = static_cast<int>(std::ceil(12.0 / std::max(cutoff, 0.05)));
+  const double inv_half = 1.0 / static_cast<double>(half_taps);
+
+  for (std::size_t i = 0; i < out_n; ++i) {
+    const double center = static_cast<double>(i) * ratio;
+    const int k0 = static_cast<int>(std::floor(center)) - half_taps;
+    const int k1 = static_cast<int>(std::ceil(center)) + half_taps;
+    const int lo = std::max(0, k0);
+    const int hi = std::min(static_cast<int>(n) - 1, k1);
+    double acc = 0.0;
+    double wsum = 0.0;
+    for (int k = lo; k <= hi; ++k) {
+      const double dx = static_cast<double>(k) - center;
+      const double norm = dx * inv_half;
+      if (std::abs(norm) >= 1.0) continue;
+      const double arg = kPi * cutoff * dx;
+      const double sinc = (std::abs(arg) < 1e-9) ? 1.0 : (std::sin(arg) / arg);
+      const double win = bessel_i0(kBeta * std::sqrt(std::max(0.0, 1.0 - norm * norm))) * inv_i0_beta;
+      const double w = sinc * win;
+      acc += static_cast<double>(in[k]) * w;
+      wsum += w;
+    }
+    out[i] = (wsum > 1e-12) ? static_cast<float>(acc / wsum) : 0.0f;
+  }
+  return out;
+}
+
 }  // namespace glitter

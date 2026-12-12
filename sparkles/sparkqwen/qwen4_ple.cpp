@@ -287,6 +287,28 @@ void Qwen4PleGeometry::compute_chunk_row_ids_into(const std::uint32_t* carry, st
 
 Qwen4PleTable::~Qwen4PleTable() { close(); }
 
+Qwen4PleTable::Qwen4PleTable(Qwen4PleTable&& other) noexcept { swap(other); }
+
+Qwen4PleTable& Qwen4PleTable::operator=(Qwen4PleTable&& other) noexcept {
+  if (this != &other) {
+    close();
+    swap(other);
+  }
+  return *this;
+}
+
+void Qwen4PleTable::swap(Qwen4PleTable& other) noexcept {
+  std::swap(mode_, other.mode_);
+  std::swap(fd_, other.fd_);
+  std::swap(mapped_, other.mapped_);
+  std::swap(mapped_bytes_, other.mapped_bytes_);
+  std::swap(dev_ptr_, other.dev_ptr_);
+  std::swap(owns_dev_ptr_, other.owns_dev_ptr_);
+  std::swap(total_rows_, other.total_rows_);
+  std::swap(head_dim_, other.head_dim_);
+  std::swap(weight_scale_, other.weight_scale_);
+}
+
 void Qwen4PleTable::close() noexcept {
 #if GLITTER_HAS_CUDA
   if (owns_dev_ptr_ && dev_ptr_) {
@@ -297,6 +319,11 @@ void Qwen4PleTable::close() noexcept {
     ::munmap(const_cast<std::uint8_t*>(mapped_), mapped_bytes_);
   }
   if (fd_ >= 0) {
+#if defined(POSIX_FADV_DONTNEED)
+    if (mode_ == Mode::Mmap) {
+      (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
     ::close(fd_);
   }
   mapped_ = nullptr;
@@ -365,16 +392,24 @@ void Qwen4PleTable::bind_resident(const void* dev_fp8_ptr, std::uint64_t total_r
 
 bool Qwen4PleTable::load_resident_file(const std::string& path, std::uint64_t expected_rows,
                                        std::uint32_t head_dim, float weight_scale,
-                                       std::string* err_out) {
+                                       std::string* err_out,
+                                       bool (*cancel_fn)(void*) noexcept, void* cancel_user) {
 #if !GLITTER_HAS_CUDA
   (void)path;
   (void)expected_rows;
   (void)head_dim;
   (void)weight_scale;
+  (void)cancel_fn;
+  (void)cancel_user;
   if (err_out) *err_out = "Resident PLE table requires CUDA build";
   return false;
 #else
   close();
+  auto is_cancelled = [&]() noexcept { return cancel_fn && cancel_fn(cancel_user); };
+  if (is_cancelled()) {
+    if (err_out) *err_out = "cancelled";
+    return false;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) {
@@ -399,10 +434,9 @@ bool Qwen4PleTable::load_resident_file(const std::string& path, std::uint64_t ex
     return false;
   }
 #if defined(POSIX_FADV_SEQUENTIAL)
+  // Avoid whole-file POSIX_FADV_WILLNEED on UMA hosts so the kernel doesn't speculatively
+  // duplicate 19 GiB into Linux page cache alongside the GPU allocation.
   (void)::posix_fadvise(fd, 0, static_cast<off_t>(need), POSIX_FADV_SEQUENTIAL);
-#endif
-#if defined(POSIX_FADV_WILLNEED)
-  (void)::posix_fadvise(fd, 0, static_cast<off_t>(need), POSIX_FADV_WILLNEED);
 #endif
 
   void* d_buf = nullptr;
@@ -412,7 +446,8 @@ bool Qwen4PleTable::load_resident_file(const std::string& path, std::uint64_t ex
     return false;
   }
 
-  constexpr std::size_t kChunk = 64ull * 1024ull * 1024ull;
+  const std::size_t kChunk =
+      cancel_fn ? (32ull * 1024ull * 1024ull) : (64ull * 1024ull * 1024ull);
   void* h_stage[2] = {nullptr, nullptr};
   cudaStream_t copy_s = nullptr;
   cudaEvent_t done_ev[2] = {nullptr, nullptr};
@@ -439,8 +474,14 @@ bool Qwen4PleTable::load_resident_file(const std::string& path, std::uint64_t ex
   std::size_t off = 0;
   int slot = 0;
   bool ok = true;
+  bool cancelled = false;
   bool inflight[2] = {false, false};
   while (off < need) {
+    if (is_cancelled()) {
+      cancelled = true;
+      ok = false;
+      break;
+    }
     if (pinned_ok && inflight[slot]) {
       cudaEventSynchronize(done_ev[slot]);
       inflight[slot] = false;
@@ -488,10 +529,16 @@ bool Qwen4PleTable::load_resident_file(const std::string& path, std::uint64_t ex
     cudaFreeHost(h_stage[0]);
     cudaFreeHost(h_stage[1]);
   }
+#if defined(POSIX_FADV_DONTNEED)
+  (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
   ::close(fd);
   if (!ok) {
     cudaFree(d_buf);
-    if (err_out) *err_out = "Failed streaming resident PLE table into GPU memory: " + path;
+    if (err_out) {
+      *err_out = cancelled ? "cancelled"
+                           : ("Failed streaming resident PLE table into GPU memory: " + path);
+    }
     return false;
   }
 

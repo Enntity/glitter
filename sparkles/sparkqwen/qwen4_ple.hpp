@@ -87,6 +87,10 @@ class Qwen4PleTable {
 
   Qwen4PleTable(const Qwen4PleTable&) = delete;
   Qwen4PleTable& operator=(const Qwen4PleTable&) = delete;
+  Qwen4PleTable(Qwen4PleTable&& other) noexcept;
+  Qwen4PleTable& operator=(Qwen4PleTable&& other) noexcept;
+
+  void swap(Qwen4PleTable& other) noexcept;
 
   [[nodiscard]] bool open_mmap(const std::string& path, std::uint64_t expected_rows,
                                std::uint32_t head_dim, float weight_scale,
@@ -94,9 +98,12 @@ class Qwen4PleTable {
 
   /// Stream `ple_ngram.bin` directly into a single GPU-resident `cudaMalloc` slab so every
   /// prefill and decode gather runs on GPU in microseconds with ZERO NVMe page faults.
+  /// Optional `cancel_fn(cancel_user)` is polled every 32 MiB chunk for fast abort.
   [[nodiscard]] bool load_resident_file(const std::string& path, std::uint64_t expected_rows,
                                         std::uint32_t head_dim, float weight_scale,
-                                        std::string* err_out = nullptr);
+                                        std::string* err_out = nullptr,
+                                        bool (*cancel_fn)(void*) noexcept = nullptr,
+                                        void* cancel_user = nullptr);
 
   void bind_resident(const void* dev_fp8_ptr, std::uint64_t total_rows, std::uint32_t head_dim,
                      float weight_scale) noexcept;
@@ -105,6 +112,9 @@ class Qwen4PleTable {
 
   [[nodiscard]] Mode mode() const noexcept { return mode_; }
   [[nodiscard]] bool ready() const noexcept { return mode_ != Mode::None; }
+  [[nodiscard]] bool owns_resident() const noexcept {
+    return mode_ == Mode::Resident && owns_dev_ptr_ && dev_ptr_ != nullptr;
+  }
   [[nodiscard]] std::uint64_t total_rows() const noexcept { return total_rows_; }
   [[nodiscard]] std::uint32_t head_dim() const noexcept { return head_dim_; }
   [[nodiscard]] float weight_scale() const noexcept { return weight_scale_; }

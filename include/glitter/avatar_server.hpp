@@ -13,6 +13,8 @@ struct AvatarServerConfig {
   std::string default_entity{"default"};
   std::string default_mood{"warm"};
   std::string preset_dir{};
+  std::string profile{"full-128g"};      // "full-128g" | "lite-64g" | "presence-only"
+  std::string scene_cache_dir{};         // Persistent forever-cache for compiled scene keyframes
   double load_secs{0.0};
 };
 

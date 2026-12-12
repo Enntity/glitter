@@ -131,6 +131,7 @@ set(GLITTER_RUNTIME_SOURCES
   src/audio_io.cpp
   src/avatar_server.cpp
   src/bpe_tokenizer.cpp
+  src/display_carveout.cpp
   src/format.cpp
   src/memory.cpp
   src/scheduler.cpp
@@ -421,6 +422,101 @@ glitter_add_sparkle(wan_motion
 )
 target_link_libraries(glitter_sparkle_wan_motion PRIVATE glitter_trt)
 
+# 3j. LTX-2.3 & LTX-2.5 22B AV-DiT Open-World Video Sparkles (48L NVFP4 + TRT Video/Audio VAE + Preemptible Quanta)
+set(LTX2_CORE_SOURCES
+  sparkles/ltx23/ltx23.cpp
+)
+if(GLITTER_ENABLE_CUDA)
+  list(APPEND LTX2_CORE_SOURCES sparkles/ltx23/kernels_ltx23.cu)
+endif()
+add_library(glitter_ltx2_core OBJECT ${LTX2_CORE_SOURCES})
+set_target_properties(glitter_ltx2_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(glitter_ltx2_core PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sparkles/ltx23"
+)
+glitter_apply_compile_flags(glitter_ltx2_core IEEE_CUDA)
+target_link_libraries(glitter_ltx2_core PRIVATE glitter_runtime glitter_trt)
+if(GLITTER_ENABLE_CUDA)
+  target_link_libraries(glitter_ltx2_core PRIVATE CUDA::cublasLt)
+endif()
+
+glitter_add_sparkle(ltx23 IEEE_CUDA sparkles/ltx23/sparkle_ltx23.cpp $<TARGET_OBJECTS:glitter_ltx2_core>)
+target_link_libraries(glitter_sparkle_ltx23 PRIVATE glitter_trt)
+if(GLITTER_ENABLE_CUDA)
+  target_link_libraries(glitter_sparkle_ltx23 PRIVATE CUDA::cublasLt)
+endif()
+if(ZLIB_FOUND)
+  target_compile_definitions(glitter_sparkle_ltx23 PRIVATE GLITTER_HAS_ZLIB=1)
+  target_link_libraries(glitter_sparkle_ltx23 PRIVATE ZLIB::ZLIB)
+else()
+  target_compile_definitions(glitter_sparkle_ltx23 PRIVATE GLITTER_HAS_ZLIB=0)
+endif()
+if(JPEG_FOUND)
+  target_compile_definitions(glitter_sparkle_ltx23 PRIVATE GLITTER_HAS_JPEG=1)
+  target_link_libraries(glitter_sparkle_ltx23 PRIVATE JPEG::JPEG)
+else()
+  target_compile_definitions(glitter_sparkle_ltx23 PRIVATE GLITTER_HAS_JPEG=0)
+endif()
+
+glitter_add_sparkle(ltx25 IEEE_CUDA sparkles/ltx25/sparkle_ltx25.cpp $<TARGET_OBJECTS:glitter_ltx2_core>)
+target_include_directories(glitter_sparkle_ltx25 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sparkles/ltx23")
+target_link_libraries(glitter_sparkle_ltx25 PRIVATE glitter_trt)
+if(GLITTER_ENABLE_CUDA)
+  target_link_libraries(glitter_sparkle_ltx25 PRIVATE CUDA::cublasLt)
+endif()
+if(ZLIB_FOUND)
+  target_compile_definitions(glitter_sparkle_ltx25 PRIVATE GLITTER_HAS_ZLIB=1)
+  target_link_libraries(glitter_sparkle_ltx25 PRIVATE ZLIB::ZLIB)
+else()
+  target_compile_definitions(glitter_sparkle_ltx25 PRIVATE GLITTER_HAS_ZLIB=0)
+endif()
+if(JPEG_FOUND)
+  target_compile_definitions(glitter_sparkle_ltx25 PRIVATE GLITTER_HAS_JPEG=1)
+  target_link_libraries(glitter_sparkle_ltx25 PRIVATE JPEG::JPEG)
+else()
+  target_compile_definitions(glitter_sparkle_ltx25 PRIVATE GLITTER_HAS_JPEG=0)
+endif()
+
+# 3j2. LTX-2.5 Staged-NVMe Gemma-4-12B + 1D Connector Prompt Encoder (0 GiB steady-state!)
+set(LTX25_ENC_SOURCES
+  sparkles/ltx25_enc/ltx25_enc.cpp
+  sparkles/ltx25_enc/sparkle_ltx25_enc.cpp
+)
+if(GLITTER_ENABLE_CUDA)
+  list(APPEND LTX25_ENC_SOURCES sparkles/ltx25_enc/kernels_ltx25_enc.cu)
+endif()
+glitter_add_sparkle(ltx25_enc IEEE_CUDA ${LTX25_ENC_SOURCES})
+if(GLITTER_ENABLE_CUDA)
+  target_link_libraries(glitter_sparkle_ltx25_enc PRIVATE CUDA::cublasLt)
+endif()
+
+# 3k. Qwen-Image-2.1-Turbo NVFP4 Sparkle (Two-Stage Sequential NVMe Qwen3-VL-8B + 32L DiT + TRT RGBA VAE)
+set(QWEN_IMAGE_SOURCES
+  sparkles/qwen_image/qwen_image.cpp
+  sparkles/qwen_image/sparkle_qwen_image.cpp
+)
+if(GLITTER_ENABLE_CUDA)
+  list(APPEND QWEN_IMAGE_SOURCES sparkles/qwen_image/kernels_qwen_image.cu)
+endif()
+glitter_add_sparkle(qwen_image IEEE_CUDA ${QWEN_IMAGE_SOURCES})
+target_link_libraries(glitter_sparkle_qwen_image PRIVATE glitter_trt)
+if(GLITTER_ENABLE_CUDA)
+  target_link_libraries(glitter_sparkle_qwen_image PRIVATE CUDA::cublasLt)
+endif()
+if(ZLIB_FOUND)
+  target_compile_definitions(glitter_sparkle_qwen_image PRIVATE GLITTER_HAS_ZLIB=1)
+  target_link_libraries(glitter_sparkle_qwen_image PRIVATE ZLIB::ZLIB)
+else()
+  target_compile_definitions(glitter_sparkle_qwen_image PRIVATE GLITTER_HAS_ZLIB=0)
+endif()
+if(JPEG_FOUND)
+  target_compile_definitions(glitter_sparkle_qwen_image PRIVATE GLITTER_HAS_JPEG=1)
+  target_link_libraries(glitter_sparkle_qwen_image PRIVATE JPEG::JPEG)
+else()
+  target_compile_definitions(glitter_sparkle_qwen_image PRIVATE GLITTER_HAS_JPEG=0)
+endif()
+
 add_custom_target(sparkles ALL DEPENDS
   glitter_sparkle_qwen
   glitter_sparkle_drama3
@@ -431,6 +527,10 @@ add_custom_target(sparkles ALL DEPENDS
   glitter_sparkle_sparkqwen
   glitter_sparkle_flux2
   glitter_sparkle_wan_motion
+  glitter_sparkle_ltx23
+  glitter_sparkle_ltx25
+  glitter_sparkle_ltx25_enc
+  glitter_sparkle_qwen_image
 )
 
 # ---------------------------------------------------------------------------

@@ -34,11 +34,17 @@ class TrtPlanRunner {
 #endif
   void release() noexcept;
   [[nodiscard]] bool valid() const noexcept { return ctx_ != nullptr; }
+  [[nodiscard]] std::size_t declared_workspace_bytes() const noexcept { return eng_ws_bytes_; }
+  [[nodiscard]] static std::size_t shared_workspace_bytes() noexcept;
 
  private:
   void* runtime_{nullptr};
   void* engine_{nullptr};
   void* ctx_{nullptr};
+  std::size_t eng_ws_bytes_{0};
+  void* bound_ws_ptr_{nullptr};
+  std::size_t bound_ws_bytes_{0};
+  bool shape_dirty_{true};
 };
 
 }  // namespace glitter

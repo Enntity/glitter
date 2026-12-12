@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
@@ -223,12 +224,15 @@ class SparkQwenModelSlot final : public ModelSlot {
     const std::string dflash2_path = pack.asset("dflash2");
     const std::string ple_mode = pack.option("ple_mode", "auto");
     const auto max_ctx = static_cast<std::uint32_t>(pack.option_int("max_ctx", 65536));
+    const auto bg_max_ctx = static_cast<std::uint32_t>(pack.option_int("bg_max_ctx", 16384));
+    const auto aux_max_ctx = static_cast<std::uint32_t>(pack.option_int("aux_max_ctx", 8192));
     const auto chunk = static_cast<std::uint32_t>(pack.option_int("prefill_chunk", 2048));
     const std::string effort = pack.option("default_reasoning_effort", "low");
 
     WeightOwnerScope own(*rt.weights, id_);
     return engine_.load(pack.weights_path, tok_path, tok_cfg_path, ple_bin_path, ple_mode,
-                        *rt.weights, max_ctx, chunk, effort, err_out, dflash2_path);
+                        *rt.weights, max_ctx, chunk, effort, err_out, dflash2_path, bg_max_ctx,
+                        aux_max_ctx);
   }
 
   void unload(SparkleRuntime& rt) noexcept override {
@@ -276,6 +280,80 @@ class SparkQwenModelSlot final : public ModelSlot {
       } clear_busy{in_flight_};
       engine_.reset_cache(active_stream());
       if (json_out) *json_out = "{\"ok\":true}";
+      return true;
+    }
+    if (cmd == "set_ple_mode") {
+      std::string mode_req;
+      (void)json::get_string(json_args, "mode", mode_req);
+      if (mode_req != "mmap" && mode_req != "resident") {
+        if (err_out) *err_out = "set_ple_mode requires mode 'mmap' or 'resident'";
+        return false;
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      if (mode_req == "mmap") {
+        if (in_flight_.exchange(true, std::memory_order_acq_rel)) {
+          if (err_out) *err_out = "SparkQwen concurrent re-entry rejected";
+          return false;
+        }
+        struct ClearBusy {
+          std::atomic<bool>& flag;
+          ~ClearBusy() { flag.store(false, std::memory_order_release); }
+        } clear_busy{in_flight_};
+        std::size_t freed = 0;
+        if (!engine_.demote_ple_to_mmap(active_stream(), &freed, err_out)) return false;
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        if (json_out) {
+          std::ostringstream oss;
+          oss << "{\"ok\":true,\"ple_mode\":\"" << engine_.ple_mode_str()
+              << "\",\"freed_bytes\":" << freed << ",\"elapsed_ms\":" << ms << "}";
+          *json_out = oss.str();
+        }
+        return true;
+      }
+      // mode_req == "resident": two-phase commit so multi-second NVMe DMA runs outside GPU lock
+      // (`ScopedGpuIoSuspend`) while FlashHead + Foreground Bank-0 LLM stay 100% live on mmap!
+      if (engine_.ple_mode() == sparkqwen::Qwen4PleTable::Mode::Resident) {
+        if (json_out) {
+          *json_out = "{\"ok\":true,\"ple_mode\":\"resident\",\"unchanged\":true}";
+        }
+        return true;
+      }
+      if (!engine_.can_toggle_ple()) {
+        if (err_out) *err_out = "SparkQwen PLE cannot be promoted (missing external ple_table)";
+        return false;
+      }
+      const CancelHook cancel = current_thread_cancel_hook();
+      sparkqwen::Qwen4PleTable staged;
+      bool prep_ok = false;
+      {
+        ScopedGpuIoSuspend io_guard(gpu_yield_);
+        prep_ok = engine_.prepare_resident_ple(staged, cancel.is_cancelled, cancel.user, err_out);
+      }
+      if (!prep_ok) return false;
+      if (cancel.is_cancelled && cancel.is_cancelled(cancel.user)) {
+        if (err_out) *err_out = "cancelled";
+        return false;
+      }
+      if (in_flight_.exchange(true, std::memory_order_acq_rel)) {
+        if (err_out) *err_out = "SparkQwen concurrent re-entry rejected";
+        return false;
+      }
+      struct ClearBusy {
+        std::atomic<bool>& flag;
+        ~ClearBusy() { flag.store(false, std::memory_order_release); }
+      } clear_busy{in_flight_};
+      if (!engine_.adopt_resident_ple(std::move(staged), active_stream(), err_out)) return false;
+      const double ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (json_out) {
+        std::ostringstream oss;
+        oss << "{\"ok\":true,\"ple_mode\":\"" << engine_.ple_mode_str()
+            << "\",\"resident_bytes\":" << engine_.ple_resident_bytes() << ",\"elapsed_ms\":" << ms
+            << "}";
+        *json_out = oss.str();
+      }
       return true;
     }
     if (cmd == "chat" || cmd == "generate" || cmd == "warm") {
@@ -662,8 +740,12 @@ bool probe_sparkqwen(const SparklePack& pack, SparkleFootprint* out, std::string
 
   std::size_t state_bytes = bank_kv_bytes(max_ctx, 6);
   if (max_ctx >= 4096ull) {
-    state_bytes += bank_kv_bytes(std::min<std::size_t>(max_ctx, 32768ull), 4);
-    state_bytes += bank_kv_bytes(std::min<std::size_t>(max_ctx, 16384ull), 2);
+    const std::size_t bg_ctx =
+        static_cast<std::size_t>(std::max(0, pack.option_int("bg_max_ctx", 16384)));
+    const std::size_t aux_ctx =
+        static_cast<std::size_t>(std::max(0, pack.option_int("aux_max_ctx", 8192)));
+    if (bg_ctx > 0) state_bytes += bank_kv_bytes(std::min<std::size_t>(max_ctx, bg_ctx), 3);
+    if (aux_ctx > 0) state_bytes += bank_kv_bytes(std::min<std::size_t>(max_ctx, aux_ctx), 2);
   }
   std::size_t extra_state = 336ull * 1024ull * 1024ull;  // Pre-transposed mHC up_wt (320 MiB) + tables
   if (!pack.asset("dflash2").empty()) {

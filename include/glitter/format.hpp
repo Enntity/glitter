@@ -128,9 +128,22 @@ class GlitFile {
   [[nodiscard]] const std::string& path() const noexcept { return path_; }
 
   /// Stream the entire 256B-aligned payload slab directly into a single contiguous WeightArena
-  /// region via pinned DMA (avoids millions of mmap page faults on multi-GB packs).
+  /// region via double-buffered parallel NVMe pread + async pinned H2D DMA.
   [[nodiscard]] bool load_payload_into(std::byte* dst, bool dst_is_device,
                                        std::string* err_out = nullptr) const;
+
+  /// Stream a byte sub-range `[rel_offset, rel_offset + bytes)` of the payload slab into `dst`.
+  /// Ideal for multi-stage on-demand Sparkles streaming individual stages from NVMe.
+  [[nodiscard]] bool load_range_into(std::size_t rel_offset, std::size_t bytes, std::byte* dst,
+                                     bool dst_is_device, std::string* err_out = nullptr) const;
+
+  /// Non-blocking OS page-cache read-ahead hint (`POSIX_FADV_WILLNEED`) so an upcoming
+  /// on-demand Sparkle swap-in hits RAM page cache at ~20+ GB/s instead of cold NVMe.
+  static bool warm_nvme_cache(const std::string& path, std::size_t offset = 0,
+                              std::size_t bytes = 0) noexcept;
+
+  /// Advise OS that cached pages for `path` can be evicted (`POSIX_FADV_DONTNEED`).
+  static bool drop_page_cache(const std::string& path) noexcept;
 
  private:
   std::string path_{};

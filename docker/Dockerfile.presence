@@ -1,0 +1,35 @@
+# Glitter SM121 Unified Presence Serving Image (GB10 / Blackwell)
+# Includes ffmpeg (with libx264) for LTX-2.3 CRF-33 still conditioning on scene switches.
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.10-py3
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg \
+      libx264-dev \
+      libjpeg-turbo8-dev \
+      zlib1g-dev \
+      ninja-build \
+    && rm -rf /var/lib/apt/lists/* \
+    && ffmpeg -hide_banner -encoders | grep -q libx264
+
+WORKDIR /opt/glitter
+COPY CMakeLists.txt Makefile ./
+COPY include ./include
+COPY src ./src
+COPY sparkles ./sparkles
+COPY tests ./tests
+
+RUN cmake -B build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DGLITTER_CUDA=ON \
+      -DGLITTER_CUDA_ARCH=120f \
+    && cmake --build build -j"$(nproc)"
+
+ENV LD_LIBRARY_PATH="/opt/glitter/build:/usr/local/lib/python3.12/dist-packages/tensorrt_libs:${LD_LIBRARY_PATH}"
+ENV PATH="/opt/glitter/build:${PATH}"
+
+EXPOSE 8791
+ENTRYPOINT ["glitter"]
+CMD ["serve-presence", "--help"]

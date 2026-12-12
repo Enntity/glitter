@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "glitter/idle_pacing.hpp"
 #include "glitter/cuda_ctx.hpp"
 #include "glitter/format.hpp"
 #include "glitter/memory.hpp"
@@ -27,6 +28,20 @@ inline constexpr int kDitAudioCtxPerFrame = 32;
 inline constexpr int kDitAudioCtxTotal = kDitGridF * kDitAudioCtxPerFrame;  // 160
 inline constexpr std::array<float, 5> kModelLiteTimesteps = {1000.0f, 937.5f, 833.3333f, 625.0f,
                                                              0.0f};
+
+/// Dynamically forged (LTX-2.x -> FlashHead bookended) RGB24 gesture/idle clip stored in RAM & disk.
+struct DynamicClip {
+  std::string id;
+  std::string entity;
+  std::string scene;
+  std::string category{"gesture"};  // "gesture" | "idle" | "emotion"
+  std::string mood{"warm"};
+  std::string prompt;
+  int num_frames{0};  // multiple of 3 (>= 9)
+  bool one_shot{true};
+  std::string disk_path;
+  std::vector<std::uint8_t> rgb;  // [num_frames * 512 * 512 * 3]
+};
 
 struct FlashHeadConfig {
   int dim{1536};
@@ -109,13 +124,75 @@ class FlashHeadModelSlot final : public ModelSlot {
                                                   const CudaContext& cuda,
                                                   std::string* err_out = nullptr);
 
-  /// Encode a single `[512, 512, 3]` RGB portrait into a `[16, 5, 64, 64]` BF16 still-anchor
-  /// latent via TRT `ltx_vae_enc9` (~4 ms, zero PyTorch required for cold-start Avatar Studio).
-  [[nodiscard]] bool encode_still_anchor_rgb512(const std::uint8_t* rgb_512,
-                                                const CudaContext& cuda,
-                                                std::vector<std::uint16_t>& anchor_bf16_out,
-                                                double* ms_out = nullptr,
-                                                std::string* err_out = nullptr);
+  /// Dynamically anchor FlashHead onto ANY live 512x512 RGB frame (e.g. LTX-2.3 handoff or an
+  /// avatar-pack home.png) in ~4-8 ms using existing TRT `vae_enc9_trt_`, optionally carrying exact
+  /// 9-frame trailing motion from `tail9_opt` for zero-cut LTX-2.3 -> FlashHead handoffs!
+  [[nodiscard]] bool set_live_anchor_rgb(const std::uint8_t* rgb_512,
+                                         const std::uint8_t* tail9_opt, std::string scene_id,
+                                         const CudaContext& cuda,
+                                         std::string* err_out = nullptr);
+
+  /// Encode one 512x512 RGB portrait into the `[128, 5, 16, 16]` BF16 studio anchor an avatar bank
+  /// stores, with the same TRT `vae_enc9_trt_` pass as `set_live_anchor_rgb`. The live stage is left
+  /// exactly as it was, so a new avatar can be built while another is on screen.
+  [[nodiscard]] bool encode_anchor_rgb(const std::uint8_t* rgb_512, const CudaContext& cuda,
+                                       std::vector<std::uint16_t>& anchor_out,
+                                       std::string* err_out = nullptr);
+
+  /// Load the 33-frame LTX-VAE encoder that turns a filmed clip into bank chunks. Optional: an
+  /// engine without the plan keeps filmed clips as raw frames.
+  [[nodiscard]] bool load_clip_encoder(const std::string& vae_enc33_plan, const CudaContext& cuda,
+                                       std::string* err_out = nullptr);
+  [[nodiscard]] bool can_encode_clips() const noexcept { return vae_enc33_trt_.valid(); }
+
+  /// Encode `num_frames` 512x512 RGB frames into the `[128, 5 * chunks, 16, 16]` BF16 latents an
+  /// avatar bank stores for a clip: 24 frames a chunk, each encoded together with the 9 frames
+  /// before it (the first frame stands in ahead of the clip, the last one fills the final chunk).
+  /// The live stage is left exactly as it was.
+  [[nodiscard]] bool encode_clip_rgb(const std::uint8_t* rgb, int num_frames, const CudaContext& cuda,
+                                     std::vector<std::uint16_t>& latents_out,
+                                     std::string* err_out = nullptr);
+
+  /// Leave ad-hoc live-scene mode and restore the canonical WanderBank studio anchor.
+  void restore_bank_anchor(const std::string& mood_opt = {});
+
+  /// Render one standalone silent 24f FlashHead settle chunk bridging `tail9_rgb` smoothly back onto
+  /// `anchor_rgb_opt` (or current live anchor) — used to bookend LTX-2.3 forged gestures!
+  [[nodiscard]] bool render_settle_from_rgb9(const std::uint8_t* tail9_rgb,
+                                             const std::uint8_t* anchor_rgb_opt,
+                                             const CudaContext& cuda,
+                                             std::vector<std::uint8_t>& rgb_24f_out,
+                                             double* ms_out = nullptr,
+                                             std::string* err_out = nullptr);
+
+  /// Render a standalone 24f FlashHead speech chunk completely isolated from live call state.
+  /// Never touches live queues (`pending_speech_audio_`, `rendered_chunks_`), live scene anchor
+  /// (`live_scene_mode_`, `cur_ref_anchor_`), or `stage_`. Refuses cleanly if live speech is active.
+  [[nodiscard]] bool render_offscreen_speech_chunk(
+      const float* audio_2s_16k, const std::uint8_t* tail9_rgb_opt,
+      const std::uint8_t* anchor_rgb_opt, const std::vector<std::uint16_t>* prev_motion_opt,
+      const CudaContext& cuda, std::vector<std::uint8_t>& rgb_24f_out,
+      std::vector<std::uint16_t>& next_motion_out, double* ms_out = nullptr,
+      std::string* err_out = nullptr);
+
+  /// Hot-register a dynamically forged gesture/idle clip into FlashHead's expanding avatar pack
+  /// (and optionally persist it under `<save_dir>/<entity>/gestures/<id>.glitclip`).
+  [[nodiscard]] bool register_dynamic_clip(DynamicClip clip, const std::string& save_dir = {},
+                                           std::string* err_out = nullptr);
+
+  /// Reload persisted `.glitclip` dynamic gestures from `<dir>/<entity>/gestures/`.
+  int load_dynamic_pack(const std::string& dir, const std::string& entity_filter = {});
+  /// Drop a filmed clip's raw frames, in memory and on disk: its avatar's bank now holds it.
+  void forget_dynamic_clip(const std::string& id);
+
+  [[nodiscard]] bool live_scene_mode() const noexcept { return live_scene_mode_; }
+  [[nodiscard]] const std::string& live_scene_id() const noexcept { return live_scene_id_; }
+  [[nodiscard]] const std::vector<std::uint8_t>& live_anchor_rgb() const noexcept {
+    return live_anchor_rgb_;
+  }
+  [[nodiscard]] const std::unordered_map<std::string, DynamicClip>& dynamic_clips() const noexcept {
+    return dynamic_clips_;
+  }
 
   /// Whether a smooth FlashHead DiT transition chunk is needed before the next idle clip
   /// (either a cross-anchor mood change like warm -> angry, or bridging mid-base-idle to home
@@ -125,7 +202,7 @@ class FlashHeadModelSlot final : public ModelSlot {
 
   // Unified micro-quantum scheduler interface (preemptible between every DiT step & VAE decode!)
   void attach_wander_bank(const WanderBank* bank, std::string mood = "neutral");
-  void queue_speech_chunk(std::vector<float> audio_2s_16k);
+  void queue_speech_chunk(std::vector<float> audio_2s_16k, int valid_frames = kChunkFrames);
   void request_settle_chunk();
   void request_idle_chunk();
   void enqueue_gesture(std::string gesture);
@@ -165,6 +242,10 @@ class FlashHeadModelSlot final : public ModelSlot {
 
  private:
   enum class Stage : std::uint8_t { Idle = 0, SpeechDit = 1, SpeechVae = 2 };
+
+  /// Run any deferred live 9-frame motion encode now, so `vae_enc_in_fp16_` can be borrowed for
+  /// offscreen work with live continuity preserved bit-for-bit.
+  [[nodiscard]] bool flush_deferred_enc9(const CudaContext& cuda, std::string* err_out);
 
   struct Bf16Lin {
     const void* w{nullptr};
@@ -226,6 +307,7 @@ class FlashHeadModelSlot final : public ModelSlot {
 
   // Persistent GPU workspace & TRT I/O slab (zero per-chunk mallocs!)
   MemorySlab work_slab_;
+  MemorySlab clip_enc_slab_;  // 33-frame clip encoder I/O, only when its plan is loaded
   void* patch_in_{nullptr};
   void* x_{nullptr};
   void* norm_x_{nullptr};
@@ -272,6 +354,7 @@ class FlashHeadModelSlot final : public ModelSlot {
   TrtPlanRunner wav2vec_trt_;
   TrtPlanRunner vae_dec_trt_;
   TrtPlanRunner vae_enc9_trt_;
+  TrtPlanRunner vae_enc33_trt_;
 
 #if GLITTER_HAS_CUDA
   CudaGraphSlot dit_step_graph_;
@@ -284,17 +367,30 @@ class FlashHeadModelSlot final : public ModelSlot {
   std::vector<std::uint16_t> cur_motion_prefix_;
   bool has_color_lab_{false};
   float cur_color_lab_[6]{};
+  bool live_scene_mode_{false};
+  std::string live_scene_id_;
+  std::vector<std::uint8_t> live_anchor_rgb_;
+  std::vector<std::uint16_t> offscreen_next_motion_;
+  std::unordered_map<std::string, DynamicClip> dynamic_clips_;
+  std::string dynamic_pack_dir_;
 
   // Settle/bridge transitions, deduplicated full-frame gestures, & calm base-presence pacing
   bool cur_chunk_is_settle_{false};
   int pending_settle_chunks_{0};
   std::string current_surface_anchor_{"neutral"};
   std::string settle_target_anchor_{"neutral"};
-  std::vector<std::uint8_t> handoff_blend_frame_;  // 512x512x3 RGB for 4f cosine micro-feather
+  std::vector<std::uint8_t> handoff_blend_frame_;  // 512x512x3 RGB for cosine seam/scene crossfade
+  int handoff_blend_frames_{4};                    // 4f normal micro-feather, 8f scene crossfade
   std::vector<std::uint8_t> last_idle_frame_;      // trailing frame of last idle chunk
   std::vector<std::uint8_t> last_speech_frame_;    // trailing frame of last speech chunk
-  std::vector<std::uint8_t> speech_blend_frame_;   // source frame for smooth mood-change blend
+  std::vector<std::uint8_t> speech_blend_frame_;   // source frame for smooth mood/scene crossfade
+  int speech_blend_frames_{6};                     // 6f mood/handoff, 8f scene crossfade
   bool cur_chunk_blend_from_prev_{false};
+  std::vector<std::uint8_t> live_scene_idle_rgb_;  // Cached 48f (2-chunk) zero-DiT forward breathing loop
+  std::vector<std::uint16_t> live_scene_idle_prefix_[2];  // Exact causal [1f, 8f] motion prefix per cached chunk
+  int live_scene_idle_chunks_{0};
+  int live_scene_idle_cursor_{0};
+  bool live_scene_idle_active_{false};
   bool speech_active_{false};
   bool speech_mood_changed_{false};
   std::string last_speech_mood_;
@@ -308,17 +404,24 @@ class FlashHeadModelSlot final : public ModelSlot {
   bool mood_preempt_requested_{false};
   int idle_chunk_idx_{0};
   std::size_t idle_clip_cursor_{0};
+  std::string dynamic_idle_mood_;
   std::string last_mood_family_;
-  std::string last_base_id_;
-  std::string last_accent_id_;
+  ClipBag base_bag_;         // what the avatar rests on
+  ClipBag mood_accent_bag_;  // the accents of the mood it is in
+  ClipBag accent_bag_;       // the other accents its mood allows
+  bool last_accent_was_moods_{false};
+  bool mood_reaction_played_{false};  // the mood's own clip has just played as its reaction
   bool last_idle_was_accent_{false};
-  int base_cycles_remaining_{0};
+  double base_cycles_remaining_{0};  // base clips left before an accent, at an even energy
+  double energy_{0.5};               // how lively the moment is, 0 to 1: sets the pace to the next accent
   std::uint64_t pace_rng_{0x9E3779B97F4A7C15ULL};
 
   Stage stage_{Stage::Idle};
   int dit_step_idx_{0};
   VideoChunkTimings cur_timings_{};
   std::deque<std::vector<float>> pending_speech_audio_;
+  std::deque<int> pending_speech_valid_frames_;
+  int cur_speech_valid_frames_{kChunkFrames};
   int pending_idle_chunks_{0};
   int buffered_video_frames_{0};
   std::deque<std::vector<std::uint8_t>> rendered_chunks_;

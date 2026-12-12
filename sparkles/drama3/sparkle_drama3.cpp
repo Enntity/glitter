@@ -493,8 +493,6 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
       }
     }
 
-    bool return_codes = false;
-    (void)json::get_bool(json_args, "return_codes", return_codes);
     const int tf = std::max(1, timed_frames_);
     const double avg_bb = sum_bb_ms_ / tf;
     const double avg_tw = sum_tw_ms_ / tf;
@@ -529,15 +527,15 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
          << ",\"peak\":" << peak
          << ",\"graph_captured\":" << (graph_captured() ? "true" : "false")
          << ",\"tower_graph_captured\":" << (tower_graph_captured_ ? "true" : "false");
+      bool return_codes = false;
+      (void)json::get_bool(json_args, "return_codes", return_codes);
       if (return_codes) {
+        // The 10 codebooks just spoken, in the layout a voice reference stores (`codes[cb][t]`), so
+        // a caller can keep this exact voice.
         ss << ",\"codes\":[";
         for (int cb = 0; cb < 10; ++cb) {
-          if (cb > 0) ss << ",";
-          ss << "[";
-          for (std::size_t t = 0; t < frames.size(); ++t) {
-            if (t > 0) ss << ",";
-            ss << frames[t][1 + cb];
-          }
+          ss << (cb ? ",[" : "[");
+          for (std::size_t t = 0; t < frames.size(); ++t) ss << (t ? "," : "") << frames[t][1 + cb];
           ss << "]";
         }
         ss << "]";

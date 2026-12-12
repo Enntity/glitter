@@ -738,6 +738,34 @@ void test_sparkqwen_dynamic_discovery_and_alias(const char* argv0) {
   SQ_CHECK(found);
 }
 
+void test_ple_table_move_and_swap() {
+  const std::string tmp_path = "/tmp/glitter_test_ple_swap.bin";
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    std::vector<std::uint8_t> data(64 * 128, 0x3Cu);
+    for (std::size_t r = 0; r < 64; ++r) data[r * 128] = static_cast<std::uint8_t>(r);
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+  }
+  glitter::sparkqwen::Qwen4PleTable a;
+  std::string err;
+  SQ_CHECK(a.open_mmap(tmp_path, 64, 128, 0.5f, &err));
+  SQ_CHECK(a.mode() == glitter::sparkqwen::Qwen4PleTable::Mode::Mmap);
+  SQ_CHECK(!a.owns_resident());
+
+  glitter::sparkqwen::Qwen4PleTable b(std::move(a));
+  SQ_CHECK(a.mode() == glitter::sparkqwen::Qwen4PleTable::Mode::None);
+  SQ_CHECK(b.mode() == glitter::sparkqwen::Qwen4PleTable::Mode::Mmap);
+
+  const std::uint32_t ids[2] = {5u, 17u};
+  std::uint8_t out[2 * 128]{};
+  SQ_CHECK(b.gather_mmap_rows(ids, 1, 2, out));
+  SQ_CHECK(out[0] == 5u);
+  SQ_CHECK(out[128] == 17u);
+
+  b.close();
+  std::remove(tmp_path.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -748,6 +776,7 @@ int main(int argc, char** argv) {
   test_multimodal_chat_expansion_and_mrope();
   test_dflash2_taps_and_conf_policy();
   test_sparkqwen_dynamic_discovery_and_alias(argv[0]);
+  test_ple_table_move_and_swap();
   std::printf("ALL SPARKQWEN UNIT TESTS PASSED\n");
   return 0;
 }

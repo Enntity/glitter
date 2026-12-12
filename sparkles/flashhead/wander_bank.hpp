@@ -81,6 +81,9 @@ class WanderBank {
   /// Precomputed CIE Lab `[mean_L, mean_a, mean_b, std_L, std_a, std_b]` of `color.<mood>`.
   [[nodiscard]] bool color_lab(const std::string& mood, float out_lab[6]) const;
 
+  /// Zero-copy pointer to `512x512x3` RGB u8 anchor image `color.<mood>` (or neutral/warm fallback).
+  [[nodiscard]] const std::uint8_t* color_rgb(const std::string& mood = "neutral") const noexcept;
+
   /// Pick next calm idle clip ID for `sticky_mood` (round-robin across matching idle clips).
   [[nodiscard]] const LatentClip* pick_idle_clip(const std::string& sticky_mood,
                                                  std::size_t cursor,
@@ -106,6 +109,7 @@ class WanderBank {
   std::unordered_map<std::string, std::vector<std::string>> idle_mood_families_;
   std::unordered_map<std::string, LatentClip> anchors_;
   std::unordered_map<std::string, std::array<float, 6>> color_labs_;
+  std::unordered_map<std::string, const std::uint8_t*> color_rgbs_;
   std::unordered_map<std::string, LatentClip> clips_;
 };
 
