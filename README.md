@@ -8,28 +8,36 @@
 Glitter treats a single unified-memory Spark box as one cohesive neural host rather than N competing inference processes — and via **Sparkles**, it supports any combination of models that fit in memory with **0% performance penalty**, dynamically `dlopen()`-ing support **only** for the architectures you actually load.
 
 - **One process, one CUDA context, one stream:** Eliminates OS/GPU context switching, duplicate runtime buffers, and L2 cache thrashing on GB10's unified LPDDR5X bus.
-- **Dynamic *Sparkles* plugin ABI (`GlitterSparkleV1`):** Core `glitter` (`147 KB`) and `libglitter_runtime.so` (`832 KB`) contain zero model code, zero TensorRT, zero cuBLAS, and zero CUTLASS. Each model family compiles into an isolated `libglitter_sparkle_<arch>.so` loaded strictly on demand:
-  - Pure CUDA Sparkles (e.g., `libglitter_sparkle_qwen.so`, `78 KB`) **never** map `libnvinfer.so`, `libcublas.so`, or FlashHead CUTLASS cubins.
-  - Only TRT-backed Sparkles link `libglitter_trt.so` → `libnvinfer.so`; only `libglitter_sparkle_flashhead.so` links CUTLASS 4.0 SM120F + cuBLAS.
+- **Dynamic *Sparkles* plugin ABI (`GlitterSparkleV1`):** Core `glitter` (`151 KB`) and `libglitter_runtime.so` (`1.6 MB`) contain zero model code, zero TensorRT, zero cuBLAS, and zero CUTLASS. Each model family compiles into an isolated `libglitter_sparkle_<arch>.so` loaded strictly on demand:
+  - Pure CUDA Sparkles (e.g., `libglitter_sparkle_qwen.so`, `144 KB`) **never** map `libnvinfer.so`, `libcublas.so`, or FlashHead CUTLASS cubins.
+  - Only TRT-backed Sparkles link `libglitter_trt.so` → `libnvinfer.so`, and only the Sparkles whose models use cuBLAS link it (table below).
 - **Canonical SM121 data types & portable `.sparkle` packs:** Standardizes weights onto `NVFP4_E2M1` (block-16 microscaled) and `BF16` in 256-byte-aligned `.glit` v1 packs wrapped by portable `sparkle.json` manifests (relative asset paths + options + multi-entity banks).
 - **Three-tier shared memory layout with live hot-swap:**
   1. **Shared `WeightArena`:** Per-`ModelId` coalescing region allocator (`alloc_for` / `free_owner`) supporting N co-resident models and clean live unload/swap.
   2. **Global Paged KV / State Pool (`KvPagePool`):** Fixed-size physical byte pages shared across stateful models with prefix pinning, LRU eviction, and per-model purge.
   3. **Shared Activation `Scratchpad` + Zero-Copy `TensorBus`:** Single transient arena and direct in-process tensor exchange.
+- **The engine behind [SparkLive](https://github.com/Enntity/sparklive):** `glitter serve-presence` serves voice, 25 fps lip-synced video, speech recognition, scoring and an optional local language model from one process. It also builds new avatars: it encodes the portrait, films idle and gesture clips with LTX-2.5, and draws portraits with Qwen-Image, loading those two models only while they are needed.
 - **L2-warm deadline scheduler (`QuantumScheduler`):** Hard-RT guard windows protect live audio frames between every FlashHead DiT step and LTX-VAE decode, delivering **0 audio underruns** while leaving **>27% free GPU headroom** for concurrent STT/LLM/scoring.
 
 ## Verified Dynamic Isolation (`ldd` on GB10 SM121)
 
-| Artifact | `libglitter_runtime` | `libnvinfer` (TRT) | `libcublas` / CUTLASS |
-|---|:---:|:---:|:---:|
-| `build/glitter` | yes | **no** | **no** |
-| `build/libglitter_runtime.so` | — | **no** | **no** |
-| `build/sparkles/libglitter_sparkle_qwen.so` | yes | **no** | **no** |
-| `build/sparkles/libglitter_sparkle_sparkscore.so` | yes | **no** | **no** |
-| `build/sparkles/libglitter_sparkle_inkling.so` | yes | **no** | **no** |
-| `build/sparkles/libglitter_sparkle_parakeet.so` | yes | yes (FastConformer) | **no** |
-| `build/sparkles/libglitter_sparkle_drama3.so` | yes | yes (Fish DAC) | **no** |
-| `build/sparkles/libglitter_sparkle_flashhead.so` | yes | yes (W2V2/VAE) | yes (DiT) |
+Measured on a CUDA build of this tree. The core maps no model library; each Sparkle maps only what its model needs.
+
+| Artifact | Size | `libglitter_runtime` | `libnvinfer` (TRT) | `libcublas` |
+|---|---:|:---:|:---:|:---:|
+| `build/glitter` | 151 KB | yes | **no** | **no** |
+| `build/libglitter_runtime.so` | 1.6 MB | — | **no** | **no** |
+| `build/sparkles/libglitter_sparkle_qwen.so` | 144 KB | yes | **no** | **no** |
+| `build/sparkles/libglitter_sparkle_parakeet.so` | 142 KB | yes | yes (FastConformer) | **no** |
+| `build/sparkles/libglitter_sparkle_flux2.so`, `…_wan_motion.so` | 78 KB, 76 KB | yes | yes | **no** |
+| `build/sparkles/libglitter_sparkle_sparkscore.so` | 7.6 MB | yes | **no** | yes |
+| `build/sparkles/libglitter_sparkle_inkling.so` | 14.6 MB | yes | **no** | yes |
+| `build/sparkles/libglitter_sparkle_sparkqwen.so` | 15.9 MB | yes | **no** | yes |
+| `build/sparkles/libglitter_sparkle_ltx25_enc.so` | 355 KB | yes | **no** | yes |
+| `build/sparkles/libglitter_sparkle_drama3.so` | 1.9 MB | yes | yes (Fish DAC) | yes |
+| `build/sparkles/libglitter_sparkle_flashhead.so` | 2.1 MB | yes | yes (W2V2/VAE) | yes (DiT) |
+| `build/sparkles/libglitter_sparkle_ltx23.so`, `…_ltx25.so` | 4.4 MB each | yes | yes (VAE) | yes |
+| `build/sparkles/libglitter_sparkle_qwen_image.so` | 762 KB | yes | yes (VAE) | yes |
 
 ## All-on-One-Box 5-Model GB10 Presence Stack (`glitter serve-presence`)
 
@@ -106,6 +114,12 @@ cmake --build build --parallel
                                 --flashhead-pack /path/to/flashhead-nvfp4.sparkle --entity default
 ```
 
+## Before You Deploy
+
+- **Models are not included.** Glitter ships no weights. Each `.sparkle` pack is built from its upstream weights with the `tools/pack_*.py` scripts, and each model carries its own license.
+- **No access control.** `serve-avatar` and `serve-presence` have no authentication and listen on every interface by default (`--host 0.0.0.0`). Run them on a network you trust, bind them to `127.0.0.1`, or put an authenticated proxy in front.
+- **Releases.** The last tagged release is `v0.3.0`. `main` is ahead of it: the LTX-2.x and Qwen-Image Sparkles and the avatar-building endpoints are on `main` only.
+
 ## Authoring a New Sparkle
 
 Every Sparkle lives under `sparkles/<arch>/` and exports a single C ABI symbol `extern "C" const glitter::GlitterSparkleV1* glitter_sparkle_v1()` implementing:
@@ -119,10 +133,10 @@ Every Sparkle lives under `sparkles/<arch>/` and exports a single C ABI symbol `
 - **Optional TRT Helper (`libglitter_trt.{so,dylib}`):** `trt_runner.{hpp,cpp}` (linked ONLY by TRT-using Sparkles)
 - **First-Party Sparkles (`sparkles/`):**
   - `sparkles/drama3/` — Fish Audio Drama 3 NVFP4 (`40L` + `13L` CUDA Graphs + Fish DAC TRT + multi-entity voice refs)
-  - `sparkles/flashhead/` — SoulX-FlashHead 1.3B DiT (SM121 CUTLASS NVFP4 & BF16 + Wav2Vec2/LTX-VAE TRT + Kling Wander Banks, settle-to-home, live gestures)
+  - `sparkles/flashhead/` — SoulX-FlashHead 1.3B DiT (SM121 CUTLASS NVFP4 & BF16 + Wav2Vec2/LTX-VAE TRT + filmed idle and gesture clip banks, settle-to-home, live gestures)
   - `sparkles/parakeet/` — NVIDIA Parakeet Unified EN 0.6B STT (FastConformer TRT FP16 + native C++ log-Mel + 2L LSTM/Joint greedy RNNT)
-  - `sparkles/sparkscore/` — SparkScore `d3-ultra` 27B NVFP4 (64L Qwen3.5 48 GDN + 16 `prefix_bidir` + calibrated FP32 readout; 0 TRT, 0 CUTLASS)
-  - `sparkles/inkling/` — Inkling 2 Mini Spark NVFP4 (24L→48 looped 128E top-8 MoE, 40 SWA + 8 Global no-RoPE, 64K pure BF16 KV, Hard-RT yield hook; 0 TRT, 0 CUTLASS)
+  - `sparkles/sparkscore/` — SparkScore `d3-ultra` 27B NVFP4 (64L Qwen3.5 48 GDN + 16 `prefix_bidir` + calibrated FP32 readout; no TensorRT)
+  - `sparkles/inkling/` — Inkling 2 Mini Spark NVFP4 (24L→48 looped 128E top-8 MoE, 40 SWA + 8 Global no-RoPE, 64K pure BF16 KV, Hard-RT yield hook; no TensorRT)
   - `sparkles/sparkqwen/` — Qwen4-35B-A3B SM121 NVFP4/MXFP8 MoE + ViT multimodal LLM with DFlash2 speculative decoding and incremental SSE XML tool calls
   - `sparkles/flux2/` & `sparkles/wan_motion/` — On-demand cold-start portrait & idle-clip generator Sparkles for Avatar Studio
   - `sparkles/qwen/` — Pure CUDA Qwen2.5/Qwen3 SM121 LLM & Embedder/Scorer (zero TRT, zero cuBLAS)
@@ -134,7 +148,7 @@ Every Sparkle lives under `sparkles/<arch>/` and exports a single C ABI symbol `
 ## Ecosystem
 
 - **[SparkLive](https://github.com/Enntity/sparklive)** — Open-source real-time voice & 25 fps neural video avatar stack powered by Glitter (WebRTC/WS gateway, real-time Voice-Call Bridge for external bots, Avatar Studio, browser/Python SDKs, and macOS SwiftUI reference app).
-- **[SparkScore](https://github.com/Enntity/sparkscore)** — Out-of-tree Glitter Sparkle for typed, calibrated System One decisions (`d3-ultra` 27B NVFP4 + native ViT vision).
+- **[SparkScore](https://github.com/Enntity/sparkscore)** — Typed, calibrated System One decisions (`d3-ultra` 27B NVFP4 with native ViT vision). The product runs on Atlas; Glitter carries the same model as the in-tree `sparkscore` Sparkle.
 
 ## License
 
