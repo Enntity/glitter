@@ -1,0 +1,31 @@
+{
+  "schema": "glitter.catalog.v1",
+  "sparkles": {
+    "drama3": "hf:Enntity/Drama-3-NVFP4-Sparkle@56b0dda90ad93471a11dcac8d2e13fe1a4bab56b",
+    "flashhead": "hf:Enntity/SoulX-FlashHead-Lite-NVFP4-Sparkle@2b705586d7687bea353c7740670c2dbb2a1fc956",
+    "parakeet": "hf:Enntity/Parakeet-0.6B-Sparkle@109672353ad032a9d94982cfadd87feec68ecce2",
+    "sparkscore": "hf:Enntity/d3-ultra-NVFP4-Sparkle@4922f8d069cc73a270ca409925b441801764b7b3",
+    "ltx25": "hf:Enntity/LTX-2.5-NVFP4-Sparkle@2d1c3e6f094760b5e7a0bd15b3f894603c9b67ff",
+    "qwen-image": "hf:Enntity/Image-2.1-Turbo-NVFP4-Sparkle@9bf3edbc235f0ba9b6847b08f1b55802afd4a00c",
+    "qwen4": "hf:Enntity/Qwen4-35B-A3B-NVFP4-Sparkle@6166d2e5eb12fa78358426ee084405328f9fcdb6",
+    "qwen3-embedding": "hf:Enntity/Qwen3-Embedding-4B-NVFP4-Sparkle@f60c3ab846ca43150f49efaa500b91af18fbce85"
+  },
+  "bundles": {
+    "sparklive-avatar-only": { "profile": "avatar-only", "sparkles": ["drama3", "flashhead"] },
+    "sparklive-compact": {
+      "profile": "compact",
+      "sparkles": ["drama3", "flashhead", "parakeet"],
+      "on_demand_sparkles": ["ltx25", "qwen-image"]
+    },
+    "sparklive-presence": {
+      "profile": "presence",
+      "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore"],
+      "on_demand_sparkles": ["ltx25", "qwen-image"]
+    },
+    "sparklive-single-box": {
+      "profile": "single-box",
+      "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore", "qwen4", "qwen3-embedding"],
+      "on_demand_sparkles": ["ltx25", "qwen-image"]
+    }
+  }
+}

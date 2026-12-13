@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -18,6 +21,7 @@
 #include "glitter/dtype.hpp"
 #include "glitter/format.hpp"
 #include "glitter/idle_pacing.hpp"
+#include "glitter/install.hpp"
 #include "glitter/memory.hpp"
 #include "glitter/model.hpp"
 #include "glitter/prefix_ckpt_plan.hpp"
@@ -1559,6 +1563,275 @@ void test_bg_media_priority_over_bg_llm() {
   GLIT_CHECK(!bg_stole_lock.load());
 }
 
+// ---------------------------------------------------------------------------
+// Installing packs
+// ---------------------------------------------------------------------------
+
+namespace fs_t = std::filesystem;
+
+void write_file(const fs_t::path& p, const std::string& body) {
+  fs_t::create_directories(p.parent_path());
+  std::ofstream(p, std::ios::binary) << body;
+}
+
+std::string read_file(const fs_t::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+fs_t::path fresh_dir(const char* name) {
+  const fs_t::path d = fs_t::temp_directory_path() / (std::string("glitter_test_") + name);
+  fs_t::remove_all(d);
+  fs_t::create_directories(d);
+  return d;
+}
+
+// A sealed pack on disk: two files, and a manifest that lists them with their checksums.
+fs_t::path make_sealed_pack(const fs_t::path& dir, const std::string& name,
+                            const std::string& weights_body) {
+  write_file(dir / "model.glit", weights_body);
+  write_file(dir / "engines/decoder.plan", "plan-bytes");
+  std::string w_sha, p_sha;
+  GLIT_CHECK(glitter::sha256_file((dir / "model.glit").string(), w_sha));
+  GLIT_CHECK(glitter::sha256_file((dir / "engines/decoder.plan").string(), p_sha));
+  write_file(dir / "sparkle.json",
+             "{\"schema\":\"glitter.sparkle.v1\",\"name\":\"" + name +
+                 "\",\"arch\":\"dummy\",\"version\":\"1.0.0\",\"weights\":\"model.glit\","
+                 "\"assets\":{\"decoder_plan\":\"engines/decoder.plan\"},"
+                 "\"license\":{\"name\":\"Test License\",\"file\":\"model.glit\",\"use\":\"Tests only.\"},"
+                 "\"files\":{\"model.glit\":{\"bytes\":" + std::to_string(weights_body.size()) +
+                 ",\"sha256\":\"" + w_sha + "\"},\"engines/decoder.plan\":{\"bytes\":10,\"sha256\":\"" +
+                 p_sha + "\"}}}");
+  return dir;
+}
+
+void test_json_string_arrays() {
+  std::vector<std::string> v;
+  GLIT_CHECK(glitter::json::get_string_array(R"({"a": 1, "list": ["one", "t\"wo", "three"]})", "list", v));
+  GLIT_CHECK(v.size() == 3 && v[0] == "one" && v[1] == "t\"wo" && v[2] == "three");
+  GLIT_CHECK(glitter::json::get_string_array(R"({"list": []})", "list", v) && v.empty());
+  GLIT_CHECK(!glitter::json::get_string_array(R"({"list": "one"})", "list", v));
+  GLIT_CHECK(!glitter::json::get_string_array(R"({"other": ["x"]})", "list", v));
+}
+
+void test_sha256_matches_the_published_vectors() {
+  const fs_t::path d = fresh_dir("sha");
+  std::string hex;
+  write_file(d / "empty", "");
+  GLIT_CHECK(glitter::sha256_file((d / "empty").string(), hex));
+  GLIT_CHECK(hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  write_file(d / "abc", "abc");
+  GLIT_CHECK(glitter::sha256_file((d / "abc").string(), hex));
+  GLIT_CHECK(hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  write_file(d / "million", std::string(1000000, 'a'));  // crosses many blocks and the read buffer
+  GLIT_CHECK(glitter::sha256_file((d / "million").string(), hex));
+  GLIT_CHECK(hex == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  GLIT_CHECK(!glitter::sha256_file((d / "missing").string(), hex));
+  fs_t::remove_all(d);
+}
+
+void test_install_sources_and_versions() {
+  using glitter::install_source_url;
+  GLIT_CHECK(install_source_url("hf:Enntity/voice") == "https://huggingface.co/Enntity/voice/resolve/main/");
+  GLIT_CHECK(install_source_url("hf:Enntity/voice@abc123") ==
+             "https://huggingface.co/Enntity/voice/resolve/abc123/");
+  GLIT_CHECK(install_source_url("https://example.com/packs/voice") == "https://example.com/packs/voice/");
+  const fs_t::path d = fresh_dir("src");
+  GLIT_CHECK(install_source_url(d.string()) == "file://" + fs_t::canonical(d).string() + "/");
+  fs_t::create_directories(d / "my packs [1]");
+  const std::string odd = install_source_url((d / "my packs [1]").string());
+  GLIT_CHECK(odd.find("/my%20packs%20%5B1%5D/") != std::string::npos);
+  fs_t::remove_all(d);
+
+  using glitter::version_at_least;
+  GLIT_CHECK(version_at_least("0.3.0", "0.3.0"));
+  GLIT_CHECK(version_at_least("0.10.0", "0.9.5"));
+  GLIT_CHECK(version_at_least("1.0", "0.9.9"));
+  GLIT_CHECK(!version_at_least("0.3.0", "0.3.1"));
+  GLIT_CHECK(version_at_least("0.3.0", ""));
+}
+
+void test_pack_listing_refuses_what_it_cannot_install_safely() {
+  const auto manifest = [](const std::string& weights, const std::string& file) {
+    return "{\"name\":\"p\",\"arch\":\"dummy\",\"weights\":\"" + weights + "\",\"files\":{\"" + file +
+           "\":{\"bytes\":3,\"sha256\":\"" + std::string(64, 'a') + "\"}}}";
+  };
+  glitter::PackListing l;
+  std::string err;
+  GLIT_CHECK(glitter::PackListing::parse(manifest("w.glit", "w.glit"), l, &err));
+  GLIT_CHECK(l.name == "p" && l.files.size() == 1 && l.files[0].bytes == 3 && l.total_bytes() == 3);
+
+  // A file may not leave the pack folder, replace the manifest, or need quoting in a URL.
+  // Nor may it be the manifest under another spelling, or the name a part-fetched file is given.
+  for (const char* bad : {"../w.glit", "/etc/w.glit", "a/../../w.glit", "sparkle.json", "w .glit",
+                          "a//w.glit", "./w.glit", ".hidden", "Sparkle.JSON", "w.glit.part",
+                          "sparkle.json.part"}) {
+    GLIT_CHECK(!glitter::PackListing::parse(manifest(bad, bad), l, &err));
+  }
+  // The pack must work where it lands: weights and assets are files it brings with it.
+  GLIT_CHECK(!glitter::PackListing::parse(manifest("../shared/w.glit", "w.glit"), l, &err));
+  GLIT_CHECK(!glitter::PackListing::parse(manifest("/assets/w.glit", "w.glit"), l, &err));
+  GLIT_CHECK(err.find("w.glit") != std::string::npos);
+  // No name, no files, a name that is not a plain folder name, a checksum that is not one.
+  GLIT_CHECK(!glitter::PackListing::parse(R"({"arch":"dummy","files":{}})", l, &err));
+  GLIT_CHECK(!glitter::PackListing::parse(R"({"name":"p","arch":"dummy","files":{}})", l, &err));
+  GLIT_CHECK(!glitter::PackListing::parse(
+      R"({"name":"../p","arch":"dummy","files":{"w":{"bytes":1,"sha256":")" + std::string(64, 'a') + "\"}}}",
+      l, &err));
+  GLIT_CHECK(!glitter::PackListing::parse(R"({"name":"p","arch":"dummy","files":{"w":{"bytes":1,"sha256":"abc"}}})",
+                                          l, &err));
+  // What a manifest says about itself is shown on a terminal, so it carries no control characters.
+  GLIT_CHECK(glitter::PackListing::parse(
+      R"({"name":"p","arch":"dummy","source":"up\u001b[2Jstream","license":{"name":"L\nM"},"files":{"w":{"bytes":1,"sha256":")" +
+          std::string(64, 'a') + "\"}}}",
+      l, &err));
+  GLIT_CHECK(l.source == "up [2Jstream" && l.license_name == "L M");
+  // An empty file is nothing to fetch or check, and a size is a whole number a disk could hold.
+  for (const char* bytes : {"0", "1e999", "-5", "1e30"}) {
+    GLIT_CHECK(!glitter::PackListing::parse(std::string(R"({"name":"p","arch":"dummy","files":{"w":{"bytes":)") +
+                                                bytes + R"(,"sha256":")" + std::string(64, 'a') + "\"}}}",
+                                            l, &err));
+  }
+  // What it refuses, it names without passing control characters on to the terminal.
+  GLIT_CHECK(!glitter::PackListing::parse(
+      R"({"name":"p","arch":"dummy","files":{"w\u001b[2J":{"bytes":1,"sha256":")" + std::string(64, 'a') + "\"}}}",
+      l, &err));
+  GLIT_CHECK(err.find('\x1b') == std::string::npos && err.find("[2J") != std::string::npos);
+  // An engine version it cannot read is not one it can promise to meet.
+  GLIT_CHECK(!glitter::PackListing::parse(
+      R"({"name":"p","arch":"dummy","requires":{"glitter":"v9"},"files":{"w":{"bytes":1,"sha256":")" +
+          std::string(64, 'a') + "\"}}}",
+      l, &err));
+}
+
+void test_install_fetches_checks_and_carries_on() {
+  const fs_t::path root = fresh_dir("install");
+  const std::string weights(300000, 'w');
+  const fs_t::path src = make_sealed_pack(root / "published", "voice-test", weights);
+  const std::string packs = (root / "packs").string();
+
+  glitter::InstallReport rep;
+  std::string err;
+  GLIT_CHECK(glitter::install_pack(src.string(), packs, rep, &err));
+  GLIT_CHECK(rep.fetched == 2 && rep.kept == 0);
+  GLIT_CHECK(rep.pack_dir == (root / "packs/voice-test").string());
+  GLIT_CHECK(read_file(root / "packs/voice-test/model.glit") == weights);
+  GLIT_CHECK(rep.listing.license_name == "Test License" && rep.listing.license_use == "Tests only.");
+  GLIT_CHECK(glitter::verify_pack(rep.pack_dir, &err));
+
+  // The installed folder is a pack the engine loads as it stands.
+  glitter::SparklePack pack;
+  GLIT_CHECK(glitter::SparklePack::load(rep.pack_dir, pack, &err));
+  GLIT_CHECK(pack.arch == "dummy" && fs_t::exists(pack.weights_path) && fs_t::exists(pack.asset("decoder_plan")));
+
+  // Again: nothing to fetch.
+  GLIT_CHECK(glitter::install_pack(src.string(), packs, rep, &err));
+  GLIT_CHECK(rep.fetched == 0 && rep.kept == 2);
+
+  // A damaged file is noticed and fetched again.
+  write_file(root / "packs/voice-test/model.glit", std::string(300000, 'x'));
+  GLIT_CHECK(!glitter::verify_pack(rep.pack_dir, &err));
+  GLIT_CHECK(glitter::install_pack(src.string(), packs, rep, &err));
+  GLIT_CHECK(rep.fetched == 1 && rep.kept == 1);
+  GLIT_CHECK(read_file(root / "packs/voice-test/model.glit") == weights);
+
+  // An install that stopped part-way carries on from the bytes it has.
+  fs_t::remove_all(root / "packs");
+  write_file(root / "packs/voice-test/model.glit.part", weights.substr(0, 100000));
+  GLIT_CHECK(glitter::install_pack(src.string(), packs, rep, &err));
+  GLIT_CHECK(read_file(root / "packs/voice-test/model.glit") == weights);
+  GLIT_CHECK(!fs_t::exists(root / "packs/voice-test/model.glit.part"));
+
+  // What arrives must match the manifest. If it does not, the pack is not left looking installed.
+  fs_t::remove_all(root / "packs");
+  write_file(src / "model.glit", std::string(300000, 'z'));
+  GLIT_CHECK(!glitter::install_pack(src.string(), packs, rep, &err));
+  GLIT_CHECK(err.find("model.glit") != std::string::npos);
+  GLIT_CHECK(!fs_t::exists(root / "packs/voice-test/sparkle.json"));
+  GLIT_CHECK(!fs_t::exists(root / "packs/voice-test/model.glit"));
+
+  // A source cannot fill the disk: a file stops arriving at the size its manifest gives.
+  write_file(src / "model.glit", std::string(900000, 'w'));
+  GLIT_CHECK(!glitter::install_pack(src.string(), packs, rep, &err));
+  GLIT_CHECK(err.find("could not fetch") != std::string::npos);
+  GLIT_CHECK(fs_t::file_size(root / "packs/voice-test/model.glit.part") <= weights.size());
+
+  // An update that cannot be fetched leaves the pack that was installed as it was.
+  fs_t::remove_all(root / "packs");
+  write_file(src / "model.glit", weights);
+  GLIT_CHECK(glitter::install_pack(src.string(), packs, rep, &err));
+  const fs_t::path newer = make_sealed_pack(root / "newer", "voice-test", std::string(300000, 'n'));
+  fs_t::remove(newer / "model.glit");
+  GLIT_CHECK(!glitter::install_pack(newer.string(), packs, rep, &err));
+  GLIT_CHECK(glitter::verify_pack((root / "packs/voice-test").string(), &err));
+
+  // One install of a pack at a time: a second waits its turn by failing, not by sharing files.
+  {
+    const int held = ::open((root / "packs/.voice-test.lock").c_str(), O_CREAT | O_RDWR, 0644);
+    GLIT_CHECK(held >= 0 && ::flock(held, LOCK_EX | LOCK_NB) == 0);
+    GLIT_CHECK(!glitter::install_pack(src.string(), packs, rep, &err));
+    GLIT_CHECK(err.find("another install") != std::string::npos);
+    ::close(held);
+    GLIT_CHECK(glitter::install_pack(src.string(), packs, rep, &err));
+  }
+
+  // A folder anywhere is a source, whatever its name needs in a URL.
+  const fs_t::path odd = make_sealed_pack(root / "my packs [v1] #2" / "voice", "odd-test", "odd-weights");
+  GLIT_CHECK(glitter::install_pack(odd.string(), packs, rep, &err));
+  GLIT_CHECK(read_file(root / "packs/odd-test/model.glit") == "odd-weights");
+
+  GLIT_CHECK(!glitter::install_pack((root / "nowhere").string(), packs, rep, &err));
+  GLIT_CHECK(!glitter::verify_pack((root / "nowhere").string(), &err));
+  GLIT_CHECK(err.find("no sparkle.json") != std::string::npos);
+  fs_t::remove_all(root);
+}
+
+void test_catalog_installs_names_and_bundles() {
+  const fs_t::path root = fresh_dir("catalog");
+  const fs_t::path voice = make_sealed_pack(root / "published/voice", "voice-test", "voice-weights");
+  const fs_t::path video = make_sealed_pack(root / "published/video", "video-test", "video-weights");
+  const fs_t::path image = make_sealed_pack(root / "published/image", "image-test", "image-weights");
+  write_file(root / "catalog.json",
+             "{\"schema\":\"glitter.catalog.v1\",\"sparkles\":{\"voice\":\"" + voice.string() +
+                 "\",\"video\":\"" + video.string() + "\",\"image\":\"" + image.string() +
+                 "\"},\"bundles\":{\"avatar\":{\"profile\":\"avatar-only\",\"sparkles\":[\"voice\",\"video\"],"
+                 "\"on_demand_sparkles\":[\"image\"]}}}");
+  glitter::Catalog cat;
+  std::string err;
+  GLIT_CHECK(glitter::Catalog::load((root / "catalog.json").string(), cat, &err));
+  GLIT_CHECK(cat.sparkles.size() == 3 && cat.bundles.count("avatar") == 1);
+  const std::string packs = (root / "packs").string();
+
+  std::vector<glitter::InstallReport> reps;
+  GLIT_CHECK(cat.install("voice", packs, reps, &err));
+  GLIT_CHECK(reps.size() == 1 && reps[0].listing.name == "voice-test");
+
+  // A source that is not a catalog name installs as it is.
+  GLIT_CHECK(cat.install(image.string(), packs, reps, &err));
+  GLIT_CHECK(reps.size() == 1 && reps[0].listing.name == "image-test");
+
+  // A bundle installs its packs and writes the file `serve-presence --bundle` reads.
+  GLIT_CHECK(cat.install("avatar", packs, reps, &err));
+  GLIT_CHECK(reps.size() == 3);
+  const std::string bundle = read_file(root / "packs/avatar.json");
+  std::string profile, schema;
+  std::vector<std::string> resident, on_demand;
+  GLIT_CHECK(glitter::json::get_string(bundle, "schema", schema) && schema == "glitter.bundle.v1");
+  GLIT_CHECK(glitter::json::get_string(bundle, "profile", profile) && profile == "avatar-only");
+  GLIT_CHECK(glitter::json::get_string_array(bundle, "sparkles", resident));
+  GLIT_CHECK(glitter::json::get_string_array(bundle, "on_demand_sparkles", on_demand));
+  GLIT_CHECK(resident == (std::vector<std::string>{"voice-test", "video-test"}));
+  GLIT_CHECK(on_demand == (std::vector<std::string>{"image-test"}));
+  for (const auto& rel : resident) {
+    glitter::SparklePack pack;
+    GLIT_CHECK(glitter::SparklePack::load((root / "packs" / rel).string(), pack, &err));
+  }
+
+  GLIT_CHECK(!cat.install("no-such-pack", packs, reps, &err));
+  GLIT_CHECK(err.find("no-such-pack") != std::string::npos);
+  fs_t::remove_all(root);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1576,6 +1849,12 @@ int main(int argc, char** argv) {
   test_sparkles_dynamic_discovery_and_plan(argv[0]);
   test_qwen_embedding_sparkle_command(argv[0]);
   test_json_unicode_escapes();
+  test_json_string_arrays();
+  test_sha256_matches_the_published_vectors();
+  test_install_sources_and_versions();
+  test_pack_listing_refuses_what_it_cannot_install_safely();
+  test_install_fetches_checks_and_carries_on();
+  test_catalog_installs_names_and_bundles();
   test_priority_gpu_lock_exclusivity();
   test_sampling_and_opener_penalties();
   test_tool_choice_state();

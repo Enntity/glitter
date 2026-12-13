@@ -305,6 +305,22 @@ bool get_object(std::string_view obj, std::string_view key, std::string_view& ou
   return true;
 }
 
+bool get_string_array(std::string_view obj, std::string_view key, std::vector<std::string>& out) {
+  out.clear();
+  std::size_t pos = 0;
+  if (!find_top_level_key(obj, key, pos) || pos >= obj.size() || obj[pos] != '[') return false;
+  ++pos;
+  while (true) {
+    pos = skip_ws(obj, pos);
+    if (pos < obj.size() && obj[pos] == ']') return true;
+    std::string item;
+    if (!parse_json_str(obj, pos, item)) return false;
+    out.push_back(std::move(item));
+    pos = skip_ws(obj, pos);
+    if (pos < obj.size() && obj[pos] == ',') ++pos;
+  }
+}
+
 bool parse_flat_map(std::string_view obj, std::unordered_map<std::string, std::string>& out) {
   std::size_t pos = skip_ws(obj, 0);
   if (pos >= obj.size() || obj[pos] != '{') return false;

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -386,6 +387,7 @@ bool Ltx23ModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt, std:
   rcfg_.ref_kv_from_chunk0 = pack.option_bool("ref_kv_from_chunk0", false);
   rcfg_.ref_kv_cap_step = pack.option_int("ref_kv_cap_step", -1);
 
+  pack_dir_ = std::filesystem::path(pack.weights_path).parent_path().string();
   const std::string prompts = pack.asset("prompts_glit");
   const std::string vdec = pack.asset("vae_dec_plan");
   const std::string venc = pack.asset("vae_enc_plan");
@@ -747,7 +749,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     if (it != entities_.end()) ref_path = it->second.ref_path;
     if (json_out) {
       *json_out = "{\"ok\":true,\"entity\":\"" + json::escape(eid) + "\",\"ref_path\":\"" +
-                  json::escape(ref_path) + "\"}";
+                  json::escape(ref_path) + "\",\"pack_dir\":\"" + json::escape(pack_dir_) + "\"}";
     }
     return true;
   }

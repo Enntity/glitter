@@ -133,6 +133,7 @@ set(GLITTER_RUNTIME_SOURCES
   src/bpe_tokenizer.cpp
   src/display_carveout.cpp
   src/format.cpp
+  src/install.cpp
   src/memory.cpp
   src/scheduler.cpp
   src/sparkle.cpp
@@ -151,6 +152,7 @@ target_include_directories(glitter_runtime PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 glitter_apply_compile_flags(glitter_runtime)
+target_compile_definitions(glitter_runtime PUBLIC GLITTER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(glitter_runtime PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 if(GLITTER_ENABLE_CUDA)
   target_link_libraries(glitter_runtime PUBLIC CUDA::cudart CUDA::cublas)
@@ -545,6 +547,9 @@ set_target_properties(glitter PROPERTIES
   INSTALL_RPATH "${GLITTER_RPATH_BIN}"
 )
 
+# `glitter install <name>` reads the catalog from beside the binary.
+configure_file(sparkles/catalog.json "${CMAKE_BINARY_DIR}/catalog.json" COPYONLY)
+
 add_executable(glitter_tests tests/test_glitter.cpp)
 glitter_apply_compile_flags(glitter_tests)
 target_link_libraries(glitter_tests PRIVATE glitter_runtime)
@@ -619,7 +624,7 @@ install(TARGETS ${GLITTER_EXPORT_TARGETS}
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
 )
 install(DIRECTORY include/glitter DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/glitter")
+install(FILES LICENSE sparkles/catalog.json DESTINATION "${CMAKE_INSTALL_DATADIR}/glitter")
 
 install(EXPORT GlitterTargets
   FILE GlitterTargets.cmake

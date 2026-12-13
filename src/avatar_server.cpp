@@ -2141,10 +2141,15 @@ struct LiveEngineState {
     gb10_duty_pct = ((dit_ms + vae_ms + aud_ms) / chunk_dur_ms) * 100.0;
 
     bool p_ready = false;
-    if (profile == "presence-only") {
-      p_ready = (drama_id != kInvalidModelId && fh_id != kInvalidModelId);
-    } else if (profile == "lite-64g") {
-      p_ready = (drama_id != kInvalidModelId && fh_id != kInvalidModelId && stt_id != kInvalidModelId);
+    // Ready means everything the profile promises is loaded. The first name of each pair is the
+    // one the catalog's bundles use.
+    const bool face_and_voice = drama_id != kInvalidModelId && fh_id != kInvalidModelId;
+    if (profile == "avatar-only" || profile == "presence-only") {
+      p_ready = face_and_voice;
+    } else if (profile == "compact" || profile == "lite-64g") {
+      p_ready = face_and_voice && stt_id != kInvalidModelId;
+    } else if (profile == "presence") {
+      p_ready = face_and_voice && stt_id != kInvalidModelId && scorer_id != kInvalidModelId;
     } else {
       p_ready = (drama_id != kInvalidModelId && fh_id != kInvalidModelId &&
                  stt_id != kInvalidModelId && scorer_id != kInvalidModelId &&
@@ -7247,16 +7252,30 @@ int run_avatar_server(SparkleHost& host, const AvatarServerConfig& cfg) {
     namespace fs = std::filesystem;
     std::vector<std::string> candidate_dirs;
     if (const SparklePack* dp = host.find_dormant_pack("ltx25")) {
+      // Beside the weights first: a private manifest for hand-made avatars sits in a folder of
+      // its own and points at a published pack's files.
+      if (!dp->weights_path.empty()) {
+        candidate_dirs.push_back(fs::path(dp->weights_path).parent_path().string());
+      }
       if (!dp->base_dir.empty()) candidate_dirs.push_back(dp->base_dir);
     }
     if (st.ltx23_id != kInvalidModelId) {
-      std::string eref_j, rp;
-      if (host.command(st.ltx23_id, "entity_ref", "{}", &eref_j) &&
-          json::get_string(eref_j, "ref_path", rp) && !rp.empty()) {
-        candidate_dirs.push_back(fs::path(rp).parent_path().string());
+      std::string eref_j, rp, pack_dir;
+      if (host.command(st.ltx23_id, "entity_ref", "{}", &eref_j)) {
+        if (json::get_string(eref_j, "pack_dir", pack_dir) && !pack_dir.empty()) {
+          candidate_dirs.push_back(pack_dir);
+        }
+        if (json::get_string(eref_j, "ref_path", rp) && !rp.empty()) {
+          candidate_dirs.push_back(fs::path(rp).parent_path().string());
+        }
       }
     }
-    for (const auto& dir : candidate_dirs) {
+    // Each folder once, in order: a pack's weights usually sit in its own folder.
+    std::vector<std::string> dirs;
+    for (const auto& d : candidate_dirs) {
+      if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
+    }
+    for (const auto& dir : dirs) {
       const std::string g_path = dir + "/ltx25_text_enc_nvfp4.glit";
       const std::string e_path = dir + "/gemma4_embed_bf16.bin";
       const std::string t_path = dir + "/gemma4_tokenizer.json";

@@ -1,4 +1,7 @@
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -19,6 +22,7 @@
 #include "glitter/display_carveout.hpp"
 #include "glitter/dtype.hpp"
 #include "glitter/format.hpp"
+#include "glitter/install.hpp"
 #include "glitter/kernels.hpp"
 #include "glitter/memory.hpp"
 #include "glitter/scheduler.hpp"
@@ -67,7 +71,7 @@ std::string format_caps(std::uint32_t caps) {
 
 void print_usage() {
   std::printf(
-      "glitter 0.2.0 — SM121 multi-model inference runtime (Sparkles architecture)\n"
+      "glitter " GLITTER_VERSION " — SM121 multi-model inference runtime (Sparkles architecture)\n"
       "\n"
       "Usage:\n"
       "  glitter info                                 Show build & SM121 GPU capabilities\n"
@@ -75,6 +79,10 @@ void print_usage() {
       "  glitter display-carveout [--lock=PATH] -- <cmd...>\n"
       "                                               Lend GB10 2 GiB display carveout to <cmd>\n"
       "  glitter sparkles                             List installed Sparkle plugins\n"
+      "  glitter install [name|bundle|source] [--dir DIR]\n"
+      "                                               Fetch a Sparkle pack, or a bundle of them, and\n"
+      "                                               check every file. No name: list the catalog\n"
+      "  glitter verify <pack>                        Check an installed pack against its checksums\n"
       "  glitter inspect <pack|file.glit>             Inspect a Sparkle pack or .glit binary\n"
       "  glitter plan <pack1> [pack2 ...]             Verify unified memory admission plan\n"
       "  glitter run <pack1> [pack2 ...]              Load any N Sparkles into one shared runtime\n"
@@ -92,7 +100,7 @@ void print_usage() {
 }
 
 int cmd_info() {
-  std::printf("Glitter 0.2.0 (Sparkles plugin runtime)\n");
+  std::printf("Glitter " GLITTER_VERSION " (Sparkles plugin runtime)\n");
   std::printf("  Alignment:        %zu B (TMA / 128-bit coalesced)\n", glitter::kAlignBytes);
   std::printf("  NVFP4 block size: %zu elems + 1B FP8_E4M3 scale\n", glitter::kNvfp4BlockSize);
 #if GLITTER_HAS_CUDA
@@ -787,22 +795,12 @@ bool load_presence_bundle(const std::string& bundle_path, std::vector<glitter::S
 
   auto parse_pack_array = [&](const std::string& key, std::vector<glitter::SparklePack>& out,
                               bool required) -> bool {
-    const std::string pat = "\"" + key + "\"";
-    const std::size_t kpos = raw.find(pat);
-    const std::size_t lb = (kpos != std::string::npos) ? raw.find('[', kpos) : std::string::npos;
-    const std::size_t rb = (lb != std::string::npos) ? raw.find(']', lb) : std::string::npos;
-    if (lb == std::string::npos || rb == std::string::npos) {
+    std::vector<std::string> rels;
+    if (!glitter::json::get_string_array(raw, key, rels)) {
       if (required && err_out) *err_out = "Bundle missing '" + key + "' array: " + bundle_path;
       return !required;
     }
-    std::size_t pos = lb + 1;
-    while (pos < rb) {
-      const std::size_t q1 = raw.find('"', pos);
-      if (q1 == std::string::npos || q1 >= rb) break;
-      const std::size_t q2 = raw.find('"', q1 + 1);
-      if (q2 == std::string::npos || q2 >= rb) break;
-      const std::string rel = raw.substr(q1 + 1, q2 - q1 - 1);
-      pos = q2 + 1;
+    for (const auto& rel : rels) {
       if (rel.empty()) continue;
       fs::path sp(rel);
       const std::string resolved =
@@ -1088,6 +1086,102 @@ int cmd_call(const char* argv0, const std::string& pack_path, const std::string&
   return 0;
 }
 
+/// The folder the running binary is in (through a symlink on the PATH where the OS can say).
+std::filesystem::path exe_dir(const char* argv0) {
+  std::error_code ec;
+#if defined(__APPLE__)
+  char buf[4096];
+  std::uint32_t n = sizeof(buf);
+  std::filesystem::path exe = _NSGetExecutablePath(buf, &n) == 0 ? std::filesystem::weakly_canonical(buf, ec)
+                                                                 : std::filesystem::path{};
+#else
+  std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+  if (ec || exe.empty()) exe = std::filesystem::weakly_canonical(argv0, ec);
+  return exe.parent_path();
+}
+
+int cmd_install(int argc, char** argv) {
+  std::string catalog_path = get_arg(argc, argv, "--catalog");
+  if (const char* env = std::getenv("GLITTER_CATALOG"); catalog_path.empty() && env) catalog_path = env;
+  if (catalog_path.empty()) {
+    const auto dir = exe_dir(argv[0]);
+    catalog_path = (dir / "catalog.json").string();
+    if (!std::filesystem::exists(catalog_path)) {
+      catalog_path = (dir / ".." / "share" / "glitter" / "catalog.json").string();
+    }
+  }
+  std::string packs_dir = get_arg(argc, argv, "--dir");
+  if (const char* env = std::getenv("GLITTER_PACKS_DIR"); packs_dir.empty() && env) packs_dir = env;
+  if (packs_dir.empty()) packs_dir = "packs";
+
+  glitter::Catalog catalog;
+  std::string err;
+  (void)glitter::Catalog::load(catalog_path, catalog, &err);  // a source needs no catalog
+
+  std::vector<std::string> wanted;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a(argv[i]);
+    if (a == "--dir" || a == "--catalog") {
+      ++i;
+    } else if (!a.empty() && a[0] != '-') {
+      wanted.emplace_back(a);
+    }
+  }
+  if (wanted.empty()) {
+    std::printf("Usage: glitter install <name|bundle|hf:org/repo[@revision]|URL|folder> [--dir DIR]\n");
+    const auto list = [](const char* title, const auto& entries) {
+      std::vector<std::string> names;
+      for (const auto& [name, _] : entries) names.push_back(name);
+      std::sort(names.begin(), names.end());
+      std::printf("\n%s:\n", title);
+      for (const auto& n : names) std::printf("  %s\n", n.c_str());
+    };
+    if (!catalog.bundles.empty()) list("Bundles", catalog.bundles);
+    if (!catalog.sparkles.empty()) list("Sparkles", catalog.sparkles);
+    return 0;
+  }
+
+  std::vector<glitter::InstallReport> reports;
+  bool ok = true;
+  for (std::size_t i = 0; ok && i < wanted.size(); ++i) {
+    std::vector<glitter::InstallReport> these;
+    ok = catalog.install(wanted[i], packs_dir, these, &err);
+    reports.insert(reports.end(), these.begin(), these.end());
+  }
+  for (const auto& r : reports) {
+    const auto& l = r.listing;
+    if (l.name.empty()) continue;  // never got as far as its manifest
+    std::printf("\n%s", l.name.c_str());
+    if (!l.source.empty()) std::printf(" (from %s)", l.source.c_str());
+    if (!l.license_name.empty()) {
+      std::printf("\n  License: %s", l.license_name.c_str());
+      if (!l.license_file.empty()) std::printf(", in %s/%s", r.pack_dir.c_str(), l.license_file.c_str());
+    }
+    if (!l.license_use.empty()) std::printf("\n  %s", l.license_use.c_str());
+    if (!l.requires_tensorrt.empty()) {
+      std::printf("\n  Its engines were built with TensorRT %s", l.requires_tensorrt.c_str());
+    }
+    std::printf("\n");
+  }
+  if (!ok) {
+    std::fprintf(stderr, "\ninstall failed: %s\n", err.c_str());
+    return 1;
+  }
+  std::printf("\nInstalled in %s\n", packs_dir.c_str());
+  return 0;
+}
+
+int cmd_verify(const char* pack_dir) {
+  std::string err;
+  if (!glitter::verify_pack(pack_dir, &err)) {
+    std::fprintf(stderr, "verify failed: %s\n", err.c_str());
+    return 1;
+  }
+  std::printf("%s: every file matches its checksum\n", pack_dir);
+  return 0;
+}
+
 int cmd_display_carveout(int argc, char** argv) {
   std::string lock_path;
   std::vector<std::string> child_argv;
@@ -1135,6 +1229,8 @@ int main(int argc, char** argv) {
   if (cmd == "bench") return cmd_bench();
   if (cmd == "display-carveout") return cmd_display_carveout(argc, argv);
   if (cmd == "sparkles") return cmd_sparkles(argv[0]);
+  if (cmd == "install") return cmd_install(argc, argv);
+  if (cmd == "verify" && argc >= 3) return cmd_verify(argv[2]);
   if (cmd == "inspect" && argc >= 3) return cmd_inspect(argv[0], argv[2]);
   if (cmd == "plan") return cmd_plan_or_run(argc, argv, false);
   if (cmd == "run") return cmd_plan_or_run(argc, argv, true);

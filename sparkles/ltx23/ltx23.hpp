@@ -578,6 +578,7 @@ class Ltx23ModelSlot final : public ModelSlot {
   // Multi-entity & open-world scene state
   std::unordered_map<std::string, EntityProfile> entities_;
   std::string active_entity_{"default"};
+  std::string pack_dir_;  // the folder holding the weights; the prompt encoder sits beside them
   std::string active_mood_{"neutral"};
   std::string active_scene_{"studio"};
   std::string active_clip_name_{"idle_cached"};

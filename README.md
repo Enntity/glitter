@@ -94,6 +94,12 @@ cmake --build build --parallel
 ./build/drama3_tests
 ./build/parakeet_tests
 
+# Fetch a model pack, or a bundle of them, and check every file against its checksum
+./build/glitter install                                    # what the catalog offers
+./build/glitter install drama3 --dir /path/to/packs
+./build/glitter install sparklive-presence --dir /path/to/packs
+./build/glitter verify /path/to/packs/drama3-nvfp4
+
 # Discover installed Sparkle plugins & verify memory admission before loading
 ./build/glitter sparkles
 ./build/glitter inspect /path/to/drama3-nvfp4.sparkle
@@ -116,7 +122,7 @@ cmake --build build --parallel
 
 ## Before You Deploy
 
-- **Models are not included.** Glitter ships no weights. Each `.sparkle` pack is built from its upstream weights with the `tools/pack_*.py` scripts, and each model carries its own license.
+- **Models come as packs, each under its own license.** This repository holds no weights. `glitter install <name>` fetches a published pack from Hugging Face, checks every file, and prints the pack's license; [`sparkles/catalog.json`](sparkles/catalog.json) lists the packs and the bundles made of them. Read the license before you use a pack. In short: the FlashHead pack's video decoder and the Qwen-Image pack are for research use only; Drama 3 (Fish Audio) and LTX-2.5 (Lightricks) are free for research and for commercial use under a revenue cap (USD 500,000 and USD 10,000,000 a year); Parakeet, the scorer, Qwen4-35B-A3B and Qwen3-Embedding allow commercial use. Any other model is packed from upstream weights with the `tools/pack_*.py` scripts.
 - **No access control.** `serve-avatar` and `serve-presence` have no authentication and listen on every interface by default (`--host 0.0.0.0`). Run them on a network you trust, bind them to `127.0.0.1`, or put an authenticated proxy in front.
 - **Releases.** The last tagged release is `v0.3.0`. `main` is ahead of it: the LTX-2.x and Qwen-Image Sparkles and the avatar-building endpoints are on `main` only.
 
@@ -126,6 +132,34 @@ Every Sparkle lives under `sparkles/<arch>/` and exports a single C ABI symbol `
 - `probe(pack, footprint*)` — dry-run memory footprint (weights, private state, KV min/ideal, scratch) for `glitter plan` admission control before allocating GPU memory.
 - `create(id, name)` / `destroy(slot)` — returns a `ModelSlot` subclass implementing `load_pack`, `unload`, `next_quantum`, `execute_quantum`, and JSON/binary `command()`.
 - Links ONLY `glitter_runtime` (plus optional `glitter_trt` or custom kernels scoped exclusively to that plugin).
+
+## Publishing a Pack
+
+A pack is the downloadable half of a Sparkle: a folder holding `sparkle.json` and every file that manifest points at. `glitter install` accepts a catalog name, `hf:org/repo[@revision]`, a URL or a folder, so a pack can be published anywhere those reach.
+
+```json
+{
+  "schema": "glitter.sparkle.v1",
+  "name": "drama3-nvfp4",
+  "arch": "drama3",
+  "version": "1.0.0",
+  "source": "fishaudio/drama-3",
+  "weights": "drama3_nvfp4.glit",
+  "assets": { "tokenizer": "tokenizer.json", "dac_plan": "fish_dac_dec_fp16.plan" },
+  "license": { "name": "Fish Audio Community License 1.0", "file": "LICENSE.md", "use": "One line on what it allows." },
+  "requires": { "glitter": "0.3.0", "tensorrt": "10.13.3.9" },
+  "files": { "drama3_nvfp4.glit": { "bytes": 17378475008, "sha256": "..." } }
+}
+```
+
+- **Self-contained.** `weights` and every asset are paths inside the folder, so the pack loads wherever it is installed. Per-avatar files (voices, portraits, motion clips) do not belong in a pack: a server registers them at run time.
+- **Licensed.** `license` names the license and the file in the pack that holds its text. Keep the upstream notices and say what you changed.
+- **Sealed.** `python3 tools/seal_pack.py <folder>` checks the above and writes `files`: the size and SHA-256 of everything in the folder. `glitter verify <folder>` checks a pack against it, and `glitter install` refuses a file that does not match.
+- **TensorRT engines are built for one GPU and one TensorRT version.** State the version in `requires.tensorrt`; `install` prints it.
+
+To give a pack a short name, add it to [`sparkles/catalog.json`](sparkles/catalog.json) with a pinned revision. A bundle there names the packs a server loads; installing it also writes the bundle file that `glitter serve-presence --bundle` reads.
+
+An avatar made by hand (voice references loaded with the voice pack, a motion bank with the video pack, a portrait with the motion pack) does not go into a published pack either. `python3 tools/overlay_pack.py <installed pack> <new folder> --asset voice_ref.mine=/path/ref.json` writes a small manifest beside the pack that points at the pack's files and adds yours; list that folder in your bundle in place of the pack. The pack stays as installed.
 
 ## Layout
 
@@ -143,7 +177,7 @@ Every Sparkle lives under `sparkles/<arch>/` and exports a single C ABI symbol `
   - `sparkles/ltx23/` — the LTX-2.x live video engine beside FlashHead (scenes, gesture and idle-clip forging that returns to the portrait); builds the `ltx23` plugin for LTX-2.3 weights
   - `sparkles/ltx25/` — the same engine built as the `ltx25` plugin for LTX-2.5 NVFP4 weights; `sparkles/ltx25_enc/` is its prompt encoder
   - `sparkles/qwen_image/` — Qwen-Image-2.1-Turbo NVFP4 for scenes and portraits
-- **CLI, Tools & Tests:** `src/main.cpp`, `tools/pack_avatarlive.py`, `tools/pack_parakeet.py`, `tools/pack_sparkscore.py`, `tools/pack_inkling.py`, `tools/pack_sparkqwen.py`, `tools/pack_ltx25.py`, `tools/pack_qwen_image.py`, `tools/pack_glit.py`, `tools/run_dual_poc.py`, `tests/`
+- **CLI, Tools & Tests:** `src/main.cpp`, `src/install.cpp` (`glitter install`, `glitter verify`), `tools/seal_pack.py`, `tools/overlay_pack.py` (your own avatars on a published pack), `tools/pack_avatarlive.py`, `tools/pack_parakeet.py`, `tools/pack_sparkscore.py`, `tools/pack_inkling.py`, `tools/pack_sparkqwen.py`, `tools/pack_ltx25.py`, `tools/pack_qwen_image.py`, `tools/pack_glit.py`, `tools/run_dual_poc.py`, `tests/`
 
 ## Ecosystem
 

@@ -40,6 +40,8 @@ namespace json {
 [[nodiscard]] bool get_int(std::string_view obj, std::string_view key, int& out);
 [[nodiscard]] bool get_bool(std::string_view obj, std::string_view key, bool& out);
 [[nodiscard]] bool get_object(std::string_view obj, std::string_view key, std::string_view& out);
+[[nodiscard]] bool get_string_array(std::string_view obj, std::string_view key,
+                                    std::vector<std::string>& out);
 [[nodiscard]] bool parse_flat_map(std::string_view obj,
                                   std::unordered_map<std::string, std::string>& out);
 [[nodiscard]] std::string escape(std::string_view s);
