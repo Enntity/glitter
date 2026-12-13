@@ -4,10 +4,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "bpe.hpp"
+#include "drama3.hpp"
 
 #define D3_CHECK(cond)                                                                        \
   do {                                                                                        \
@@ -154,10 +156,37 @@ void test_prompt_builder_multiref_and_multiturn() {
   fs::remove_all(dir);
 }
 
+void test_a_recording_becomes_one_code_frame_per_2048_samples() {
+  using glitter::dac_encode_frames;
+  D3_CHECK(dac_encode_frames(0) == 0);  // nothing to encode
+  D3_CHECK(dac_encode_frames(1) == 1);  // a part frame is padded with silence, as the codec does
+  D3_CHECK(dac_encode_frames(2048) == 1);
+  D3_CHECK(dac_encode_frames(2049) == 2);
+  const std::size_t window = static_cast<std::size_t>(glitter::kDacEncWindowFrames) * 2048;
+  D3_CHECK(dac_encode_frames(window) == glitter::kDacEncWindowFrames);
+  D3_CHECK(dac_encode_frames(window + 1) == 0);  // longer than the encoder's window: refused
+  // The length a caller is told it may send: the whole seconds that fit the window.
+  D3_CHECK(static_cast<int>(glitter::kDacEncWindowSeconds) == 29);
+  D3_CHECK(dac_encode_frames(static_cast<std::size_t>(glitter::kDacEncWindowSeconds * 44100)) ==
+           glitter::kDacEncWindowFrames);
+}
+
+void test_voice_codes_are_written_one_row_per_codebook() {
+  // The layout a voice reference stores and `/v1/audio/speech` answers with: codes[cb][t].
+  std::ostringstream ss;
+  glitter::write_voice_codes_json(ss, 2, [](int cb, std::size_t t) {
+    return static_cast<std::uint32_t>(cb * 10 + static_cast<int>(t));
+  });
+  D3_CHECK(ss.str() ==
+           "[[0,1],[10,11],[20,21],[30,31],[40,41],[50,51],[60,61],[70,71],[80,81],[90,91]]");
+}
+
 }  // namespace
 
 int main() {
   test_prompt_builder_multiref_and_multiturn();
+  test_a_recording_becomes_one_code_frame_per_2048_samples();
+  test_voice_codes_are_written_one_row_per_codebook();
   std::printf("ALL DRAMA3 TESTS PASSED\n");
   return 0;
 }

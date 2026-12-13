@@ -4,7 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 
 #include "glitter/audio_io.hpp"
@@ -84,6 +86,8 @@ bool Drama3ModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt, std
     return false;
   }
   cuda_ref_ = rt.cuda;
+  bus_ref_ = rt.bus;
+  gpu_yield_ = rt.gpu_yield;
   entity_ = pack.option("entity", "default");
   const int max_seq = pack.option_int("max_seq_len", 1536);
   default_cfg_gamma_ = std::clamp(pack.option_float("cfg_gamma", 1.0f), 1.0f, 3.0f);
@@ -105,6 +109,13 @@ bool Drama3ModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt, std
     prompt_loaded_ = true;
   }
 
+  // Optional: the audio encoder that turns a recording into a voice. A pack without it still speaks.
+  dac_enc_plan_path_ = pack.asset("dac_enc_plan");
+  if (!dac_enc_plan_path_.empty() && !std::filesystem::is_regular_file(dac_enc_plan_path_)) {
+    std::fprintf(stderr, "[drama3] audio encoder plan not found, recordings cannot be encoded: %s\n",
+                 dac_enc_plan_path_.c_str());
+    dac_enc_plan_path_.clear();
+  }
   const std::string dac_path = pack.asset("dac_plan");
   if (!load(pack.weights_path, dac_path, *rt.weights, *rt.kv_pool, *rt.cuda, max_seq, err_out)) {
     return false;
@@ -118,6 +129,8 @@ void Drama3ModelSlot::unload(SparkleRuntime& rt) noexcept {
   if (rt.kv_pool) reset_utterance(*rt.kv_pool);
   pcm_read_cursor_ = 0;
   cuda_ref_ = nullptr;
+  bus_ref_ = nullptr;
+  gpu_yield_ = nullptr;
 }
 
 bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
@@ -161,6 +174,8 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
        << ",\"peak\":" << peak
        << ",\"prefix_cache_slots\":" << prefix_cache_slots_valid()
        << ",\"prefix_cache_capacity\":" << kMaxPrefixCacheSlots
+       << ",\"audio_encoder\":" << (can_encode_audio() ? "true" : "false")
+       << ",\"audio_encoder_seconds\":" << kDacEncWindowSeconds
        << ",\"weight_bytes\":" << weight_bytes_ << "}";
     if (json_out) *json_out = ss.str();
     return true;
@@ -227,6 +242,38 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
         ss << "\"" << json::escape(targets[i]) << "\"";
       }
       ss << "]}";
+      *json_out = ss.str();
+    }
+    return true;
+  }
+
+  if (cmd == "encode_voice") {
+    // A recording in (mono float PCM at 44.1 kHz on the bus), the codes of its voice out: what a
+    // voice reference stores, so the voice can be registered like one the engine rolled.
+    std::string topic;
+    (void)json::get_string(json_args, "topic", topic);
+    const BusTensor* bt = bus_ref_ ? bus_ref_->latest(topic) : nullptr;
+    if (!bt || bt->dtype != DType::F32 || bt->on_device) {
+      if (err_out) *err_out = "Drama3 encode_voice needs a float PCM bus tensor: " + topic;
+      return false;
+    }
+    if (!cuda_ref_) {
+      if (err_out) *err_out = "Drama3 encode_voice requires CUDA";
+      return false;
+    }
+    std::array<std::vector<std::uint32_t>, 10> codes;
+    double ms = 0.0;
+    if (!encode_dac(static_cast<const float*>(bt->ptr), bt->byte_size / sizeof(float), *cuda_ref_,
+                    codes, &ms, err_out)) {
+      return false;
+    }
+    if (json_out) {
+      std::ostringstream ss;
+      ss << "{\"ok\":true,\"sample_rate\":" << kDacSampleRate
+         << ",\"num_frames\":" << codes[0].size() << ",\"encode_ms\":" << ms << ",\"codes\":";
+      write_voice_codes_json(ss, codes[0].size(),
+                             [&](int cb, std::size_t t) { return codes[cb][t]; });
+      ss << "}";
       *json_out = ss.str();
     }
     return true;
@@ -530,15 +577,10 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
       bool return_codes = false;
       (void)json::get_bool(json_args, "return_codes", return_codes);
       if (return_codes) {
-        // The 10 codebooks just spoken, in the layout a voice reference stores (`codes[cb][t]`), so
-        // a caller can keep this exact voice.
-        ss << ",\"codes\":[";
-        for (int cb = 0; cb < 10; ++cb) {
-          ss << (cb ? ",[" : "[");
-          for (std::size_t t = 0; t < frames.size(); ++t) ss << (t ? "," : "") << frames[t][1 + cb];
-          ss << "]";
-        }
-        ss << "]";
+        // The 10 codebooks just spoken, so a caller can keep this exact voice.
+        ss << ",\"codes\":";
+        write_voice_codes_json(ss, frames.size(),
+                               [&](int cb, std::size_t t) { return frames[t][1 + cb]; });
       }
       ss << "}";
       *json_out = ss.str();

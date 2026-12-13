@@ -1,7 +1,7 @@
 {
   "schema": "glitter.catalog.v1",
   "sparkles": {
-    "drama3": "hf:Enntity/Drama-3-NVFP4-Sparkle@56b0dda90ad93471a11dcac8d2e13fe1a4bab56b",
+    "drama3": "hf:Enntity/Drama-3-NVFP4-Sparkle@cdc7b3b717a5827ec2516308c3eacbe4ca376261",
     "flashhead": "hf:Enntity/SoulX-FlashHead-Lite-NVFP4-Sparkle@2b705586d7687bea353c7740670c2dbb2a1fc956",
     "parakeet": "hf:Enntity/Parakeet-0.6B-Sparkle@109672353ad032a9d94982cfadd87feec68ecce2",
     "sparkscore": "hf:Enntity/d3-ultra-NVFP4-Sparkle@4922f8d069cc73a270ca409925b441801764b7b3",

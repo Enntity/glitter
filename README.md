@@ -154,6 +154,7 @@ A pack is the downloadable half of a Sparkle: a folder holding `sparkle.json` an
 ```
 
 - **Self-contained.** `weights` and every asset are paths inside the folder, so the pack loads wherever it is installed. Per-avatar files (voices, portraits, motion clips) do not belong in a pack: a server registers them at run time.
+- **Optional assets.** A Drama 3 pack may also name `dac_enc_plan`, the codec's audio encoder. With it the engine turns a recording into the codes of its voice (`POST /v1/audio/encode`, a WAV of up to 29 seconds in) and `/health` reports `capabilities.voice_encode`; without it the pack still speaks, and the route answers `501`. The plan is loaded for each recording and let go after it.
 - **Licensed.** `license` names the license and the file in the pack that holds its text. Keep the upstream notices and say what you changed.
 - **Sealed.** `python3 tools/seal_pack.py <folder>` checks the above and writes `files`: the size and SHA-256 of everything in the folder. `glitter verify <folder>` checks a pack against it, and `glitter install` refuses a file that does not match.
 - **TensorRT engines are built for one GPU and one TensorRT version.** State the version in `requires.tensorrt`; `install` prints it.

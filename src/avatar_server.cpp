@@ -384,6 +384,7 @@ void send_json(int fd, int status, std::string_view json_body,
   const char* reason = (status == 200) ? "OK" :
                        (status == 400) ? "Bad Request" :
                        (status == 404) ? "Not Found" :
+                       (status == 501) ? "Not Implemented" :
                        (status == 503) ? "Service Unavailable" : "Internal Server Error";
   send_http(fd, status, reason, "application/json", json_body.data(), json_body.size(), extra);
 }
@@ -2092,6 +2093,8 @@ struct LiveEngineState {
     bool d_act = false;
     (void)json::get_number(d_stat, "frame_ms", v_ms);
     (void)json::get_bool(d_stat, "active", d_act);
+    bool voice_encode = false;
+    (void)json::get_bool(d_stat, "audio_encoder", voice_encode);
     (void)json::get_number(f_stat, "chunk_ms", c_ms);
     (void)json::get_number(f_stat, "dit4_ms", d_ms);
     (void)json::get_number(f_stat, "vae_ms", va_ms);
@@ -2207,6 +2210,7 @@ struct LiveEngineState {
        << ",\"bg_llm_preempts\":" << bg_llm_preempts.load(std::memory_order_relaxed)
        << ",\"presence_ready\":" << (p_ready ? "true" : "false")
        << ",\"capabilities\":{\"tts\":" << (drama_id != kInvalidModelId ? "true" : "false")
+       << ",\"voice_encode\":" << (voice_encode ? "true" : "false")
        << ",\"video\":" << (fh_id != kInvalidModelId ? "true" : "false")
        << ",\"stt\":" << (stt_id != kInvalidModelId ? "true" : "false")
        << ",\"scorer\":" << (scorer_id != kInvalidModelId ? "true" : "false")
@@ -6766,6 +6770,73 @@ void handle_client(int fd, LiveEngineState* st) {
                {"x-drama3-top-k", std::to_string(used_top_k)},
                {"x-drama3-tower-temp", std::to_string(used_tw_temp)},
                {"x-drama3-history-turns", std::to_string(used_hist_turns)}});
+    ::close(fd);
+    return;
+  }
+
+  // A recording -> the codes of its voice, in the layout `/v1/audio/speech` answers with for a
+  // rolled voice (`return_codes`), so a recorded voice is registered the same way. Body: a WAV.
+  if (req.method == "POST" && req.path == "/v1/audio/encode") {
+    if (st->drama_id == kInvalidModelId) {
+      send_json(fd, 503, "{\"ok\":false,\"error\":\"Drama 3 Sparkle not loaded\"}");
+      ::close(fd);
+      return;
+    }
+    // What the caller got wrong is a 400 and is settled here, before the GPU is asked for: a
+    // recording is resampled on this thread while the stage carries on.
+    std::string d_stat, out_j, err;
+    bool has_encoder = false;
+    double max_s = 0.0;
+    (void)st->host->command(st->drama_id, "status", "{}", &d_stat);
+    (void)json::get_bool(d_stat, "audio_encoder", has_encoder);
+    (void)json::get_number(d_stat, "audio_encoder_seconds", max_s);
+    std::vector<float> pcm;
+    std::uint32_t sr = 0;
+    int status = 200;
+    if (!has_encoder) {
+      status = 501;
+      err = "no audio encoder: the voice pack carries no dac_enc_plan";
+    } else if (!decode_wav_mono_f32(req.body.data(), req.body.size(), pcm, &sr, &err)) {
+      status = 400;
+    } else if (sr < 8000 || sr > 192000) {
+      status = 400;
+      err = "sample rate must be between 8 and 192 kHz";
+    } else if (pcm.empty()) {
+      status = 400;
+      err = "no audio to encode";
+    } else if (static_cast<double>(pcm.size()) / sr > max_s) {
+      status = 400;
+      err = "recording too long: the audio encoder takes at most " +
+            std::to_string(static_cast<int>(max_s)) + " seconds";
+    } else {
+      if (sr != kPcm44Rate) pcm = resample_sinc(pcm.data(), pcm.size(), sr, kPcm44Rate);
+      // Resampling may round a recording of the full length up by a sample or two.
+      pcm.resize(std::min(pcm.size(), static_cast<std::size_t>(max_s * kPcm44Rate)));
+      // Background work: a voice being made waits for whoever is speaking on the stage.
+      BgMediaGpuGuard lk(st->gpu_lock);
+      BusTensor bt{};
+      bt.topic = "studio/voice_pcm";
+      bt.dtype = DType::F32;
+      bt.rank = 1;
+      bt.shape = {pcm.size()};
+      bt.ptr = pcm.data();
+      bt.byte_size = pcm.size() * sizeof(float);
+      bt.on_device = false;
+      st->host->bus().publish(std::move(bt));
+      if (!st->host->command(st->drama_id, "encode_voice", "{\"topic\":\"studio/voice_pcm\"}",
+                             &out_j, nullptr, &err)) {
+        status = 500;  // the recording was fine: the encoder did not run
+      }
+      // The recording is this request's: leave nothing on the bus pointing at it.
+      BusTensor gone{};
+      gone.topic = "studio/voice_pcm";
+      st->host->bus().publish(std::move(gone));
+    }
+    if (status == 200) {
+      send_json(fd, 200, out_j);
+    } else {
+      send_json(fd, status, "{\"ok\":false,\"error\":\"" + json::escape(err) + "\"}");
+    }
     ::close(fd);
     return;
   }

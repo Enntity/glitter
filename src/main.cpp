@@ -513,6 +513,8 @@ int cmd_avatar_unified(int argc, char** argv) {
     dp.assets["tokenizer"] = get_arg(argc, argv, "--tokenizer");
     dp.assets["voice_refs"] = get_arg(argc, argv, "--voice-refs");
     dp.assets["dac_plan"] = trt_dir + "/fish_dac_dec_fp16.plan";
+    const std::string dac_enc_plan = trt_dir + "/fish_dac_enc_fp32.plan";  // optional
+    if (std::filesystem::is_regular_file(dac_enc_plan)) dp.assets["dac_enc_plan"] = dac_enc_plan;
     dp.options["entity"] = get_arg(argc, argv, "--entity", "default");
 
     glitter::SparklePack fp;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -23,6 +24,29 @@ inline constexpr int kDacFirstStride = 21;    // 21*2048 = 43008 >= 42336 (Chunk
 inline constexpr int kDacNewStride = 21;      // 21*2048 = 43008 >= 42336 (+672 sample surplus every FlashHead chunk!)
 inline constexpr int kDacHopSamples = 2048;
 inline constexpr std::uint32_t kDacSampleRate = 44100;
+inline constexpr int kDacEncWindowFrames = 640;  // the audio encoder plan's fixed window: 29.7 s
+inline constexpr double kDacEncWindowSeconds =
+    static_cast<double>(kDacEncWindowFrames) * kDacHopSamples / kDacSampleRate;
+
+/// Code frames a recording of `samples` at 44.1 kHz becomes: one per 2048 samples, a part frame
+/// padded with silence as the codec pads it. 0 when there is nothing to encode or the recording is
+/// longer than the encoder's window.
+[[nodiscard]] constexpr int dac_encode_frames(std::size_t samples) noexcept {
+  const std::size_t frames = (samples + kDacHopSamples - 1) / kDacHopSamples;
+  return frames > static_cast<std::size_t>(kDacEncWindowFrames) ? 0 : static_cast<int>(frames);
+}
+
+/// The ten codebooks of a voice in the layout a voice reference stores: `codes[cb][t]`.
+template <typename Stream, typename CodeAt>
+void write_voice_codes_json(Stream& os, std::size_t frames, CodeAt&& code_at) {
+  os << "[";
+  for (int cb = 0; cb < 10; ++cb) {
+    os << (cb ? ",[" : "[");
+    for (std::size_t t = 0; t < frames; ++t) os << (t ? "," : "") << code_at(cb, t);
+    os << "]";
+  }
+  os << "]";
+}
 
 struct Drama3Config {
   int hidden{2048};
@@ -155,6 +179,14 @@ class Drama3ModelSlot final : public ModelSlot {
   [[nodiscard]] bool decode_dac_chunk(const std::vector<std::array<std::uint32_t, 10>>& new_frames,
                                       const CudaContext& cuda, std::vector<float>& pcm_44k_out,
                                       double* dac_ms_out = nullptr, std::string* err_out = nullptr);
+
+  /// A recording (mono, 44.1 kHz) -> the ten codebooks a voice reference stores, `codes[cb][t]`.
+  /// The encoder plan is loaded for the call and let go after it: it serves one recorded voice at
+  /// a time, and a box that is not making one does not hold it.
+  [[nodiscard]] bool encode_dac(const float* pcm_44k, std::size_t samples, const CudaContext& cuda,
+                                std::array<std::vector<std::uint32_t>, 10>& codes_out,
+                                double* enc_ms_out = nullptr, std::string* err_out = nullptr);
+  [[nodiscard]] bool can_encode_audio() const noexcept { return !dac_enc_plan_path_.empty(); }
 
   [[nodiscard]] bool decode_all_dac(const std::vector<std::array<std::uint32_t, 11>>& frames,
                                     const CudaContext& cuda, std::vector<float>& pcm_44k_out,
@@ -341,6 +373,7 @@ class Drama3ModelSlot final : public ModelSlot {
   void* dac_pcm_dev_{nullptr};                 // [32 * 2048] f32
 
   TrtPlanRunner dac_trt_;
+  std::string dac_enc_plan_path_;  // empty: this pack carries no audio encoder
   std::vector<std::array<std::uint32_t, 10>> dac_history_;
   std::vector<std::array<std::uint32_t, 10>> dac_pending_;
 
@@ -416,6 +449,8 @@ class Drama3ModelSlot final : public ModelSlot {
   bool prompt_loaded_{false};
   std::string entity_{"default"};
   const CudaContext* cuda_ref_{nullptr};
+  TensorBus* bus_ref_{nullptr};
+  const GpuYieldHook* gpu_yield_{nullptr};
   std::size_t pcm_read_cursor_{0};
   std::size_t last_prompt_frames_{0};
 };

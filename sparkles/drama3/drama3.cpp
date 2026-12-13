@@ -1568,6 +1568,79 @@ bool Drama3ModelSlot::decode_dac_chunk(const std::vector<std::array<std::uint32_
 #endif
 }
 
+bool Drama3ModelSlot::encode_dac(const float* pcm_44k, std::size_t samples, const CudaContext& cuda,
+                                 std::array<std::vector<std::uint32_t>, 10>& codes_out,
+                                 double* enc_ms_out, std::string* err_out) {
+  if (!can_encode_audio()) {
+    if (err_out) *err_out = "no audio encoder: the voice pack carries no dac_enc_plan";
+    return false;
+  }
+  const int frames = dac_encode_frames(samples);
+  if (!pcm_44k || frames == 0) {
+    if (err_out) {
+      *err_out = samples == 0 ? "no audio to encode"
+                              : "recording too long: the audio encoder takes at most " +
+                                    std::to_string(static_cast<int>(kDacEncWindowSeconds)) + " seconds";
+    }
+    return false;
+  }
+#if !GLITTER_HAS_CUDA
+  (void)cuda; (void)codes_out; (void)enc_ms_out;
+  if (err_out) *err_out = "Fish DAC requires CUDA+TRT";
+  return false;
+#else
+  const auto t0 = std::chrono::steady_clock::now();
+  constexpr std::size_t kPcmBytes =
+      static_cast<std::size_t>(kDacEncWindowFrames) * kDacHopSamples * sizeof(float);
+  constexpr std::size_t kCodeBytes =
+      static_cast<std::size_t>(10) * kDacEncWindowFrames * sizeof(std::int32_t);
+  TrtPlanRunner enc;
+  MemorySlab pcm_dev, codes_dev;
+  {
+    // Reading the plan takes a second or more: the stage keeps the GPU meanwhile.
+    ScopedGpuIoSuspend io_guard(gpu_yield_);
+    if (!enc.load(dac_enc_plan_path_, err_out)) return false;
+  }
+  std::vector<std::int64_t> dims;
+  if (!enc.get_tensor_shape("codes", dims, err_out)) return false;
+  if (dims != std::vector<std::int64_t>{1, 10, kDacEncWindowFrames}) {
+    if (err_out) *err_out = "audio encoder plan is not the [1, 10, 640] window this engine expects";
+    return false;
+  }
+  if (!pcm_dev.allocate(kPcmBytes, MemKind::Device) ||
+      !codes_dev.allocate(kCodeBytes, MemKind::Device)) {
+    if (err_out) *err_out = "failed to allocate Fish DAC encoder buffers";
+    return false;
+  }
+  if (!enc.set_tensor("pcm_44k", pcm_dev.data(), err_out)) return false;
+  if (!enc.set_tensor("codes", codes_dev.data(), err_out)) return false;
+
+  cudaStream_t stream = cuda.stream();
+  cudaMemsetAsync(pcm_dev.data(), 0, kPcmBytes, stream);  // silence to the right of the recording
+  cudaMemcpyAsync(pcm_dev.data(), pcm_44k, samples * sizeof(float), cudaMemcpyHostToDevice,
+                  stream);
+  const bool ran = enc.enqueue(stream, err_out);
+  std::vector<std::int32_t> win(static_cast<std::size_t>(10) * kDacEncWindowFrames);
+  if (ran) cudaMemcpyAsync(win.data(), codes_dev.data(), kCodeBytes, cudaMemcpyDeviceToHost, stream);
+  // The buffers are let go on return: nothing queued on the stream may still be using them.
+  const bool settled = cudaStreamSynchronize(stream) == cudaSuccess;
+  if (!ran) return false;
+  if (!settled) {
+    if (err_out) *err_out = "Fish DAC encoder run failed";
+    return false;
+  }
+  for (int cb = 0; cb < 10; ++cb) {
+    const auto* row = win.data() + static_cast<std::size_t>(cb) * kDacEncWindowFrames;
+    codes_out[cb].assign(row, row + frames);
+  }
+  if (enc_ms_out) {
+    *enc_ms_out =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return true;
+#endif
+}
+
 bool Drama3ModelSlot::decode_all_dac(const std::vector<std::array<std::uint32_t, 11>>& frames,
                                      const CudaContext& cuda, std::vector<float>& pcm_44k_out,
                                      double* dac_ms_out, std::string* err_out) {

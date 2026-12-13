@@ -77,7 +77,7 @@ bool decode_wav_mono_f32(const std::byte* raw_b, std::size_t raw_len,
     std::uint32_t sz = 0;
     std::memcpy(&sz, raw + pos + 4, 4);
     const std::size_t end = std::min(pos + 8 + static_cast<std::size_t>(sz), raw_len);
-    if (std::memcmp(raw + pos, "fmt ", 4) == 0 && sz >= 16) {
+    if (std::memcmp(raw + pos, "fmt ", 4) == 0 && sz >= 16 && pos + 24 <= raw_len) {
       std::memcpy(&fmt, raw + pos + 8, 2);
       std::memcpy(&ch, raw + pos + 10, 2);
       std::memcpy(&sr, raw + pos + 12, 4);
