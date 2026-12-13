@@ -111,7 +111,7 @@ __device__ __forceinline__ std::size_t dense_sf_swz(unsigned int r, unsigned int
 __global__ void __launch_bounds__(64) quant_fp4_swz_tiled_kernel(
     const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q_out,
     unsigned char* __restrict__ s_swz_out, std::uint32_t rows, std::uint32_t K, float inv_g_a) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t r = blockIdx.y;
   const std::uint32_t t = blockIdx.x * 64u + threadIdx.x;
   const std::uint32_t kb = t >> 1;
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(64) silu_mul_quant_fp4_swz_tiled_kernel(
     const __nv_bfloat16* __restrict__ gu, unsigned char* __restrict__ q_out,
     unsigned char* __restrict__ s_swz_out, std::uint32_t rows, std::uint32_t I, float up_ratio,
     float inv_g_a) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t r = blockIdx.y;
   const std::uint32_t t = blockIdx.x * 64u + threadIdx.x;
   const std::uint32_t kb = t >> 1;
@@ -226,7 +226,7 @@ __global__ void __launch_bounds__(64) silu_mul_quant_fp4_swz_tiled_kernel(
 __global__ void __launch_bounds__(256) quant_fp8_static_kernel(
     const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q_out, std::size_t nvec16,
     float inv_scale) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= nvec16) return;
   const uint4 w0 = reinterpret_cast<const uint4*>(x)[2 * idx];

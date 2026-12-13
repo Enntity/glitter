@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Enntity Labs
 // Qwen3.5/3.8 ViT CUDA kernels: GPU Catmull-Rom resize+patchify, GPU bilinear pos_embed + 2D RoPE,
 // cached cuBLASLt BF16+bias GEMM, LayerNorm, gelu_pytorch_tanh, spatial merge, and FlashAttn d72.
-// FlashAttention d72 & LayerNorm kernels adapted from Atlas (`Enntity/atlas`).
 
 #include "vision.hpp"
 

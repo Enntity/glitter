@@ -31,7 +31,7 @@
 // Grid (V_DIM / 64, num_v_heads, batch), block 256, dynamic smem SMEM below.
 // Requires k_dim = v_dim = 128 and 16-byte aligned rows (strides % 8 == 0).
 
-#include "atlas_pdl.cuh"
+#include "glitter_pdl.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
@@ -284,7 +284,7 @@ __device__ __forceinline__ void gdn_chunk_tc_prefill_body(
     const float* const* __restrict__ h_init_scale
 ) {
     using namespace gdn_chunk_tc;
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     const int vb = blockIdx.x, vh = blockIdx.y, b = blockIdx.z;
     if (vh >= (int)num_v_heads || b >= (int)batch_size) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, q = lane & 3;
@@ -794,7 +794,7 @@ gdn_chunk_tc_conv1d_varlen(
     unsigned int output_stride,
     unsigned int batch_size
 ) {
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     const unsigned int b = blockIdx.z;
     if (b >= batch_size) return;
     const unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
@@ -868,7 +868,7 @@ gdn_chunk_tc_conv1d_varlen_bf16_init(
     unsigned int output_stride,
     unsigned int batch_size
 ) {
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     const unsigned int b = blockIdx.z;
     if (b >= batch_size) return;
     const unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;

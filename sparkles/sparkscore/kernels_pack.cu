@@ -5,7 +5,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include "kernels/atlas_pdl.cuh"
+#include "kernels/glitter_pdl.cuh"
 #include "kernels/pdl_launch.cuh"
 
 namespace glitter::sparkscore {
@@ -17,7 +17,7 @@ namespace {
 __global__ void __launch_bounds__(256) save_pack_gdn_h_fp8_kernel(
     const float* __restrict__ h_f32, unsigned char* __restrict__ h_fp8,
     float* __restrict__ h_scale, std::uint32_t head_elems) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t hv = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
   const float* src = h_f32 + static_cast<std::size_t>(hv) * head_elems;
@@ -68,7 +68,7 @@ __global__ void __launch_bounds__(256) save_pack_gdn_h_fp8_kernel(
 __global__ void __launch_bounds__(256) save_pack_gdn_conv_bf16_kernel(
     const float* __restrict__ conv_f32, __nv_bfloat16* __restrict__ conv_bf16,
     std::uint32_t conv_dim) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= conv_dim) return;
   const float4 v = reinterpret_cast<const float4*>(conv_f32)[ch];
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(32) save_pack_kv_fp8_d256_kernel(
     const int* __restrict__ block_table, unsigned char* __restrict__ k_fp8,
     unsigned char* __restrict__ v_fp8, float* __restrict__ k_scale, float* __restrict__ v_scale,
     std::uint32_t num_tokens, std::uint32_t nkv, std::uint32_t block_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t tok = blockIdx.x;
   const std::uint32_t hk = blockIdx.y;  // 0..nkv-1 = K, nkv..2*nkv-1 = V
   if (tok >= num_tokens) return;
@@ -142,7 +142,7 @@ __global__ void __launch_bounds__(32) unpack_pack_kv_fp8_d256_kernel(
     const float* __restrict__ k_scale, const float* __restrict__ v_scale,
     __nv_bfloat16* __restrict__ k_cache, __nv_bfloat16* __restrict__ v_cache, int base_block,
     std::uint32_t num_tokens, std::uint32_t nkv, std::uint32_t block_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t tok = blockIdx.x;
   const std::uint32_t hk = blockIdx.y;
   if (tok >= num_tokens) return;

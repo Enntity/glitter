@@ -23,7 +23,7 @@
 // entries (score passes) pack a KV head's query heads into each tile and can
 // split a long KV range across a 2-CTA cluster; see the end of the file.
 
-#include "atlas_pdl.cuh"
+#include "glitter_pdl.cuh"
 #include <cooperative_groups.h>
 #include <cuda.h>   // CUtensorMap
 #include <cuda_bf16.h>
@@ -298,7 +298,7 @@ __device__ __forceinline__ void rows128_body(
     const CUtensorMap* kmap, const CUtensorMap* vmap
 ) {
     using namespace rows128;
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     // GQA: blockIdx.x is the KV head and the CTA's rows are its G query
     // heads' rows interleaved, flat index f = row * G + head-in-group, so a
     // short stream fills one tile instead of G mostly empty ones.

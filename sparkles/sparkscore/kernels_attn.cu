@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(128) fused_attn_qkv_norm_mrope_cache_d256_kern
     __nv_bfloat16* __restrict__ v_cache,         // [blocks, block_size, nkv, 256]
     std::uint32_t num_tokens, std::uint32_t nq, std::uint32_t nkv, std::uint32_t rotary_dim,
     float theta, float eps, std::uint32_t block_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t tok = blockIdx.y;
   if (tok >= num_tokens) return;
   const std::uint32_t warp = threadIdx.x >> 5;
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(128) copy_kv_partial_blocks_kernel(
     const int* __restrict__ src_blocks, const int* __restrict__ dst_blocks,
     const int* __restrict__ row_counts, std::uint32_t num_copies, std::uint32_t kv_elems,
     std::uint32_t block_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t ci = blockIdx.x;
   const std::uint32_t r = blockIdx.y;
   if (ci >= num_copies) return;

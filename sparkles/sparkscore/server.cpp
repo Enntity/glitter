@@ -2060,3 +2060,7 @@ int serve_cli_main(int argc, char** argv) {
 extern "C" GLITTER_SPARKLE_EXPORT int glitter_sparkscore_serve_main(int argc, char** argv) {
   return glitter::sparkscore::serve_cli_main(argc, argv);
 }
+
+extern "C" GLITTER_SPARKLE_EXPORT int glitter_sparkle_serve_main(int argc, char** argv) {
+  return glitter::sparkscore::serve_cli_main(argc, argv);
+}

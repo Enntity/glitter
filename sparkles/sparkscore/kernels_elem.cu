@@ -1,17 +1,175 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Enntity Labs
 #include "kernels_sparkscore.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "kernels/glitter_pdl.cuh"
 #include "kernels/pdl_launch.cuh"
-#include "kernels/rms_norm.cu"
-#include "kernels/residual_add.cu"
 
 namespace glitter::sparkscore {
 
 namespace {
+
+__device__ __forceinline__ float elem_warp_sum(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, off);
+  }
+  return v;
+}
+
+__device__ __forceinline__ float elem_block_sum(float v, float* smem) {
+  const unsigned int lane = threadIdx.x & 31u;
+  const unsigned int warp = threadIdx.x >> 5;
+  const unsigned int nwarps = (blockDim.x + 31u) >> 5;
+  v = elem_warp_sum(v);
+  if (lane == 0u) smem[warp] = v;
+  __syncthreads();
+  float out = 0.0f;
+  if (warp == 0u) {
+    out = (lane < nwarps) ? smem[lane] : 0.0f;
+    out = elem_warp_sum(out);
+    if (lane == 0u) smem[0] = out;
+  }
+  __syncthreads();
+  return smem[0];
+}
+
+// Offset-from-1 RMSNorm: out[j] = x[j] * rsqrt(mean(x^2) + eps) * (1 + weight[j]).
+// No __restrict__ on input/output so in-place calls (input == output) are alias-safe.
+__global__ void rms_norm_offset_kernel(const __nv_bfloat16* input,
+                                       const __nv_bfloat16* __restrict__ weight,
+                                       __nv_bfloat16* output, std::uint32_t dim, float eps) {
+  glitter_pdl_enter();
+  __shared__ float smem[32];
+  const std::size_t row_off = static_cast<std::size_t>(blockIdx.x) * dim;
+  const __nv_bfloat16* x = input + row_off;
+  __nv_bfloat16* out = output + row_off;
+
+  float sq = 0.0f;
+  const std::uint32_t pairs = dim >> 1;
+  const auto* x2 = reinterpret_cast<const __nv_bfloat162*>(x);
+  for (std::uint32_t i = threadIdx.x; i < pairs; i += blockDim.x) {
+    const __nv_bfloat162 b = x2[i];
+    const float f0 = __bfloat162float(__low2bfloat16(b));
+    const float f1 = __bfloat162float(__high2bfloat16(b));
+    sq += f0 * f0 + f1 * f1;
+  }
+  if ((dim & 1u) != 0u && threadIdx.x == 0u) {
+    const float f = __bfloat162float(x[dim - 1u]);
+    sq += f * f;
+  }
+  const float inv_rms = rsqrtf(elem_block_sum(sq, smem) / static_cast<float>(dim) + eps);
+
+  const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(weight);
+  auto* o2 = reinterpret_cast<__nv_bfloat162*>(out);
+  for (std::uint32_t i = threadIdx.x; i < pairs; i += blockDim.x) {
+    const __nv_bfloat162 xb = x2[i];
+    const __nv_bfloat162 wb = w2[i];
+    const float y0 = __bfloat162float(__low2bfloat16(xb)) * inv_rms *
+                     (1.0f + __bfloat162float(__low2bfloat16(wb)));
+    const float y1 = __bfloat162float(__high2bfloat16(xb)) * inv_rms *
+                     (1.0f + __bfloat162float(__high2bfloat16(wb)));
+    o2[i] = __floats2bfloat162_rn(y0, y1);
+  }
+  if ((dim & 1u) != 0u && threadIdx.x == 0u) {
+    const float y = __bfloat162float(x[dim - 1u]) * inv_rms *
+                    (1.0f + __bfloat162float(weight[dim - 1u]));
+    out[dim - 1u] = __float2bfloat16(y);
+  }
+}
+
+// Generic fused residual add + offset-from-1 RMSNorm fallback for non-H5120 hidden sizes.
+__global__ void residual_add_rms_norm_generic_kernel(__nv_bfloat16* __restrict__ hidden,
+                                                     const __nv_bfloat16* __restrict__ src,
+                                                     const __nv_bfloat16* __restrict__ weight,
+                                                     __nv_bfloat16* __restrict__ output,
+                                                     std::uint32_t dim, float eps) {
+  glitter_pdl_enter();
+  __shared__ float smem[32];
+  const std::size_t row_off = static_cast<std::size_t>(blockIdx.x) * dim;
+  __nv_bfloat16* h = hidden + row_off;
+  const __nv_bfloat16* s = src + row_off;
+  __nv_bfloat16* out = output + row_off;
+
+  float sq = 0.0f;
+  for (std::uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    const float v = __bfloat162float(h[i]) + __bfloat162float(s[i]);
+    h[i] = __float2bfloat16(v);
+    sq += v * v;
+  }
+  const float inv_rms = rsqrtf(elem_block_sum(sq, smem) / static_cast<float>(dim) + eps);
+  for (std::uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    const float y = __bfloat162float(h[i]) * inv_rms * (1.0f + __bfloat162float(weight[i]));
+    out[i] = __float2bfloat16(y);
+  }
+}
+
+// Per-head SiLU-gated RMSNorm (plain weight, non-offset) used on GDN prefill fallback path.
+// One warp handles one (token, head) slice; 8 warps (256 threads) per CTA.
+__global__ void __launch_bounds__(256)
+    gated_rms_norm_silu_kernel(const __nv_bfloat16* __restrict__ input,
+                               const __nv_bfloat16* __restrict__ gate,
+                               const __nv_bfloat16* __restrict__ weight,
+                               __nv_bfloat16* __restrict__ output, std::uint32_t head_dim,
+                               float eps, std::uint32_t input_stride, std::uint32_t gate_stride,
+                               std::uint32_t heads, std::uint32_t tokens) {
+  glitter_pdl_enter();
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint64_t item =
+      static_cast<std::uint64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (item >= static_cast<std::uint64_t>(tokens) * heads) return;
+  const std::uint32_t token = static_cast<std::uint32_t>(item / heads);
+  const std::uint32_t head = static_cast<std::uint32_t>(item % heads);
+
+  const __nv_bfloat16* x =
+      input + static_cast<std::size_t>(token) * input_stride + static_cast<std::size_t>(head) * head_dim;
+  const __nv_bfloat16* g =
+      gate + static_cast<std::size_t>(token) * gate_stride + static_cast<std::size_t>(head) * head_dim;
+  __nv_bfloat16* out =
+      output + static_cast<std::size_t>(token) * input_stride + static_cast<std::size_t>(head) * head_dim;
+
+  float sq = 0.0f;
+  for (std::uint32_t d = lane; d < head_dim; d += 32u) {
+    const float xf = __bfloat162float(x[d]);
+    sq += xf * xf;
+  }
+  const float inv_rms = rsqrtf(elem_warp_sum(sq) / static_cast<float>(head_dim) + eps);
+  for (std::uint32_t d = lane; d < head_dim; d += 32u) {
+    const float xf = __bfloat162float(x[d]);
+    const float wf = __bfloat162float(weight[d]);
+    const float gf = __bfloat162float(g[d]);
+    const float silu_g = gf / (1.0f + expf(-gf));
+    out[d] = __float2bfloat16(xf * inv_rms * wf * silu_g);
+  }
+}
+
+// Scalar tail fallback for BF16 residual add when total_elems is not a multiple of 8.
+__global__ void bf16_residual_add_scalar_kernel(__nv_bfloat16* __restrict__ residual,
+                                                const __nv_bfloat16* __restrict__ src,
+                                                std::uint32_t n) {
+  glitter_pdl_enter();
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    residual[i] = __float2bfloat16(__bfloat162float(residual[i]) + __bfloat162float(src[i]));
+  }
+}
+
+// Scalar tail fallback for BF16 sigmoid gate multiply when total_elems is not a multiple of 8.
+__global__ void sigmoid_gate_mul_scalar_kernel(const __nv_bfloat16* __restrict__ attn,
+                                               const __nv_bfloat16* __restrict__ gate,
+                                               __nv_bfloat16* __restrict__ out, std::uint32_t n) {
+  glitter_pdl_enter();
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const float x = __bfloat162float(attn[i]);
+    const float g = __bfloat162float(gate[i]);
+    out[i] = __float2bfloat16(x / (1.0f + expf(-g)));
+  }
+}
 
 __device__ __forceinline__ std::size_t elem_sf_swz(unsigned int r, unsigned int kb,
                                                    unsigned int k_blks_pad) {
@@ -22,7 +180,7 @@ __device__ __forceinline__ std::size_t elem_sf_swz(unsigned int r, unsigned int 
 __global__ void embed_gather_kernel(const __nv_bfloat16* __restrict__ table,
                                     const std::uint32_t* __restrict__ token_ids,
                                     __nv_bfloat16* __restrict__ out, std::uint32_t hidden_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t tok = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t id = token_ids[tok];
@@ -40,7 +198,7 @@ __global__ void splice_vision_rows_kernel(__nv_bfloat16* __restrict__ hidden,
                                           const __nv_bfloat16* __restrict__ vision_rows,
                                           const std::uint32_t* __restrict__ dst_rows,
                                           std::uint32_t hidden_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t vi = blockIdx.x;
   const std::uint32_t dst_r = dst_rows[vi];
   const std::uint32_t tid = threadIdx.x;
@@ -57,7 +215,7 @@ __global__ void splice_vision_rows_kernel(__nv_bfloat16* __restrict__ hidden,
 __global__ void gather_rows_kernel(const __nv_bfloat16* __restrict__ src_all,
                                    const std::uint32_t* __restrict__ row_indices,
                                    __nv_bfloat16* __restrict__ out, std::uint32_t hidden_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t out_row = blockIdx.x;
   const std::uint32_t src_row = row_indices[out_row];
   const std::uint32_t tid = threadIdx.x;
@@ -75,7 +233,7 @@ __global__ void gather_rows_kernel(const __nv_bfloat16* __restrict__ src_all,
 __global__ void bf16_residual_add_vec8_kernel(__nv_bfloat16* __restrict__ residual,
                                               const __nv_bfloat16* __restrict__ src,
                                               std::uint32_t nvec8) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= nvec8) return;
   const uint4 rv = reinterpret_cast<const uint4*>(residual)[i];
@@ -98,7 +256,7 @@ __global__ void sigmoid_gate_mul_vec8_kernel(const __nv_bfloat16* __restrict__ a
                                              const __nv_bfloat16* __restrict__ gate,
                                              __nv_bfloat16* __restrict__ out,
                                              std::uint32_t nvec8) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= nvec8) return;
   const uint4 av = reinterpret_cast<const uint4*>(attn)[i];
@@ -125,7 +283,7 @@ __global__ void __launch_bounds__(64) sigmoid_gate_mul_quant_fp4_swz_tiled_kerne
     const __nv_bfloat16* __restrict__ attn, const __nv_bfloat16* __restrict__ gate,
     unsigned char* __restrict__ q_out, unsigned char* __restrict__ s_swz_out, std::uint32_t rows,
     std::uint32_t K, float inv_g_a) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t r = blockIdx.y;
   const std::uint32_t t = blockIdx.x * 64u + threadIdx.x;  // 8-elem chunk index
   const std::uint32_t kb = t >> 1;                         // 16-elem block index
@@ -201,7 +359,7 @@ __global__ void __launch_bounds__(640, 2) residual_add_rms_norm_h5120_kernel(
     const __nv_bfloat16* __restrict__ weight, __nv_bfloat16* __restrict__ normed_bf16,
     unsigned char* __restrict__ q_out, unsigned char* __restrict__ s_swz_out,
     float* __restrict__ ag_out, std::uint32_t rows, float eps, float inv_scale) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t r = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;  // 0..639 = 8-elem chunk index
   const std::uint32_t warp = tid >> 5;
@@ -353,7 +511,7 @@ __global__ void __launch_bounds__(384, 2) gated_rms_norm_quant_fp8_d128_h48_kern
     const __nv_bfloat16* __restrict__ weight, unsigned char* __restrict__ q_fp8_out,
     float* __restrict__ ag_out, float eps, std::uint32_t input_stride, std::uint32_t gate_stride,
     std::uint32_t tokens) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t tok = blockIdx.x;
   if (tok >= tokens) return;
   const std::uint32_t warp = threadIdx.x >> 5;
@@ -433,7 +591,7 @@ __global__ void __launch_bounds__(384, 2) gated_rms_norm_quant_fp4_swz_d128_h48_
     const __nv_bfloat16* __restrict__ weight, unsigned char* __restrict__ q_out,
     unsigned char* __restrict__ s_swz_out, float eps, std::uint32_t input_stride,
     std::uint32_t gate_stride, std::uint32_t tokens, float inv_g_a) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t tok = blockIdx.x;
   const std::uint32_t warp = threadIdx.x >> 5;
   const std::uint32_t lane = threadIdx.x & 31u;
@@ -517,7 +675,7 @@ __global__ void __launch_bounds__(256) gpu_readout_logits_kernel(
     const __nv_bfloat16* __restrict__ normed_bf16, const float* __restrict__ readout_f32,
     const std::uint32_t* __restrict__ branch_of, const std::uint32_t* __restrict__ code_idx,
     float* __restrict__ logits_out, std::uint32_t total_pairs, std::uint32_t hidden_size) {
-  atlas_pdl_enter();
+  glitter_pdl_enter();
   const std::uint32_t pid = blockIdx.x;
   if (pid >= total_pairs) return;
   const std::uint32_t br = branch_of[pid];
@@ -566,8 +724,8 @@ void launch_rms_norm_offset(const void* input_bf16, const void* weight_bf16, voi
                             std::uint32_t rows, std::uint32_t dim, float eps, void* stream) {
   if (rows == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
-  const std::uint32_t threads = dim < 1024 ? dim : 1024;
-  pdl_launch(rms_norm, dim3(rows), dim3(threads), 0, s,
+  const std::uint32_t threads = dim < 1024u ? dim : 1024u;
+  pdl_launch(rms_norm_offset_kernel, dim3(rows), dim3(threads), 0, s,
              static_cast<const __nv_bfloat16*>(input_bf16),
              static_cast<const __nv_bfloat16*>(weight_bf16),
              static_cast<__nv_bfloat16*>(output_bf16), dim, eps);
@@ -587,12 +745,11 @@ void launch_residual_add_rms_norm(void* hidden_bf16, const void* src_bf16, const
                static_cast<unsigned char*>(nullptr), static_cast<float*>(nullptr), rows, eps, 1.0f);
     return;
   }
-  const std::uint32_t threads = (dim >= 1024 && (dim % 32 == 0)) ? 256 : (dim < 1024 ? dim : 1024);
-  pdl_launch(residual_add_rms_norm, dim3(rows), dim3(threads), 0, s,
+  const std::uint32_t threads = dim < 512u ? 256u : 512u;
+  pdl_launch(residual_add_rms_norm_generic_kernel, dim3(rows), dim3(threads), 0, s,
              static_cast<__nv_bfloat16*>(hidden_bf16), static_cast<const __nv_bfloat16*>(src_bf16),
              static_cast<const __nv_bfloat16*>(weight_bf16),
-             static_cast<__nv_bfloat16*>(output_bf16), static_cast<__nv_bfloat16*>(hidden_bf16),
-             dim, eps);
+             static_cast<__nv_bfloat16*>(output_bf16), dim, eps);
 }
 
 void launch_residual_add_rms_norm_quant_fp4_swz(void* hidden_bf16, const void* src_bf16,
@@ -673,7 +830,7 @@ void launch_bf16_residual_add(void* residual_bf16, const void* src_bf16, std::ui
                static_cast<const __nv_bfloat16*>(src_bf16), nvec8);
     return;
   }
-  pdl_launch(bf16_residual_add, dim3((total_elems + 255u) / 256u), dim3(256), 0, s,
+  pdl_launch(bf16_residual_add_scalar_kernel, dim3((total_elems + 255u) / 256u), dim3(256), 0, s,
              static_cast<__nv_bfloat16*>(residual_bf16),
              static_cast<const __nv_bfloat16*>(src_bf16), total_elems);
 }
@@ -687,7 +844,7 @@ void launch_gated_rms_norm_prefill(const void* input_bf16, const void* gate_bf16
   auto s = static_cast<cudaStream_t>(stream);
   const std::uint32_t total_heads = tokens * heads;
   const std::uint32_t blocks = (total_heads + 7u) / 8u;
-  pdl_launch(gated_rms_norm_prefill_warp, dim3(blocks), dim3(256), 0, s,
+  pdl_launch(gated_rms_norm_silu_kernel, dim3(blocks), dim3(256), 0, s,
              static_cast<const __nv_bfloat16*>(input_bf16),
              static_cast<const __nv_bfloat16*>(gate_bf16),
              static_cast<const __nv_bfloat16*>(weight_bf16),
@@ -707,7 +864,7 @@ void launch_sigmoid_gate_mul(const void* attn_bf16, const void* gate_bf16, void*
                static_cast<__nv_bfloat16*>(out_bf16), nvec8);
     return;
   }
-  pdl_launch(sigmoid_gate_mul, dim3((total_elems + 255u) / 256u), dim3(256), 0, s,
+  pdl_launch(sigmoid_gate_mul_scalar_kernel, dim3((total_elems + 255u) / 256u), dim3(256), 0, s,
              static_cast<const __nv_bfloat16*>(attn_bf16),
              static_cast<const __nv_bfloat16*>(gate_bf16), static_cast<__nv_bfloat16*>(out_bf16),
              total_elems);

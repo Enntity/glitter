@@ -47,7 +47,7 @@
 //  * The W4A4 kernels have persistent twins with loader warps (dz_body)
 //    from 96 rows. Every twin reproduces its 8-warp kernel bit for bit.
 
-#include "atlas_pdl.cuh"
+#include "glitter_pdl.cuh"
 #include "bf16mma_dequant.cuh"
 #include "nvfp4_block_quant.cuh"
 
@@ -523,7 +523,7 @@ __device__ __forceinline__ void db_body(
     unsigned int nchunks, unsigned char* __restrict__ Cs = nullptr)
 {
     // PDL entry before any other work (no-op unless launched with PDL).
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     static_assert(AF != DB_A_BF16 || WST == 2 || WST == 3, "the wait_group order below holds for 2 or 3 weight stages");
     constexpr int TST = db_tst<AF, WST>();
     static_assert(AF != DB_A_NVFP4 || WF == DB_NVFP4, "NVFP4 tokens take NVFP4 weights (W4A4)");
@@ -1081,7 +1081,7 @@ extern "C" __global__ void __launch_bounds__(256)
 dl_quant_nvfp4(const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q, unsigned char* __restrict__ s,
                float* __restrict__ ag, unsigned int K)
 {
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     dl_quant_nvfp4_body<false>(x, q, s, ag, K, 0);
 }
 
@@ -1090,7 +1090,7 @@ extern "C" __global__ void __launch_bounds__(256)
 dl_quant_nvfp4_kt(const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q, unsigned char* __restrict__ s,
                   float* __restrict__ ag, unsigned int K, unsigned int M)
 {
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     dl_quant_nvfp4_body<true>(x, q, s, ag, K, M);
 }
 
@@ -1098,7 +1098,7 @@ extern "C" __global__ void __launch_bounds__(256)
 dl_quant_fp8(const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q, float* __restrict__ ag,
              unsigned int K)
 {
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     const unsigned long long r = blockIdx.x;
     uint4 v[DL_QB][2];
     float bmax[DL_QB];
@@ -1328,7 +1328,7 @@ __device__ __forceinline__ void dw_body(
     __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K, unsigned int ldc,
     unsigned int nchunks)
 {
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     constexpr int HV = 2, TTM = DW_ROWS / 8;
     constexpr unsigned int FEAT = FUSED ? 64 : 128;      // weight features per half (per matrix)
     extern __shared__ __align__(16) unsigned char db_smem[];
@@ -1576,7 +1576,7 @@ __device__ __forceinline__ void dz_body(
     __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K, unsigned int ldc,
     unsigned int nchunks)
 {
-    atlas_pdl_enter();
+    glitter_pdl_enter();
     constexpr int HV = 2, TTM = DW_ROWS / 8, DZ_R = dz_stages<LANE>();
     constexpr unsigned int FEAT = FUSED ? 64 : 128;
     using Tok = DzTok<LANE>;
