@@ -681,6 +681,8 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
     const unsigned int* __restrict__ ban_depth,
     unsigned int gamma,
     unsigned int vocab_size,
+    unsigned int logit_cols,
+    const unsigned int* __restrict__ hot_vocab_ids,
     unsigned int rank,
     unsigned int top_k,
     unsigned int end0,
@@ -695,9 +697,10 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
     if (!df2_sel_shape_ok(rank, top_k)) return;
 
     const unsigned int row = blockIdx.y;
+    const unsigned int cols = logit_cols ? logit_cols : vocab_size;
     const Df2SelScratch sc = df2_sel_scratch(scratch, gamma);
     if (!df2_sel_row_topk(
-            logits + (unsigned long long)row * vocab_size, vocab_size, 0, sc,
+            logits + (unsigned long long)row * cols, cols, 0, sc,
             sc.merged_v + row * DF2_SEL_MAX_TOP_K, sc.merged_i + row * DF2_SEL_MAX_TOP_K, sh)) {
         return;
     }
@@ -707,7 +710,11 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
     auto load = [&](unsigned int r0, unsigned int rows) {
         for (unsigned int k = threadIdx.x; k < rows * DF2_SEL_MAX_TOP_K; k += blockDim.x) {
             w.rows_v[k] = __ldcg(sc.merged_v + r0 * DF2_SEL_MAX_TOP_K + k);
-            w.rows_i[k] = __ldcg(sc.merged_i + r0 * DF2_SEL_MAX_TOP_K + k);
+            unsigned int id = __ldcg(sc.merged_i + r0 * DF2_SEL_MAX_TOP_K + k);
+            if (hot_vocab_ids != nullptr && id < cols) {
+                id = hot_vocab_ids[id];
+            }
+            w.rows_i[k] = id;
         }
         __syncthreads();
     };

@@ -7,6 +7,7 @@
 // launch so M=65..128 verify reads all 256 routed experts ONCE instead of twice.
 // Routed experts with >64 hits are already split into <=64-entry units.
 
+#include "atlas_pdl.cuh"
 #include "qwen4exp_moe_c8.cuh"
 
 #define TC3_RMAX 64u
@@ -21,6 +22,7 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_moe_c8_tc3_plan128(
     unsigned int rows,
     unsigned int has_shared
 ) {
+    atlas_pdl_enter();
     constexpr unsigned NEXP = 512, NB = TC3_RMAX + 2;
     __shared__ unsigned s_cnt[NEXP], s_off[NEXP], s_bucket[NB], s_base[NB], s_wsum[16];
     const unsigned slots = rows * top_k;

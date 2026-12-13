@@ -6,12 +6,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 
+#include "pdl_launch.cuh"
+#include "kernels/atlas_pdl.cuh"
+
 #include "kernels/mxfp8_fused_epilogue.cu"
+#include "kernels/qsa_attn_fp8.cu"
 #include "kernels/qsa_attn_gqa8.cu"
 #include "kernels/qsa_decode_rows.cu"
 #include "kernels/qsa_indexer.cu"
+#include "kernels/qsa_prefill_fast.cu"
 #include "kernels/qsa_score_tc.cu"
 
 namespace glitter::sparkqwen {
@@ -43,6 +50,8 @@ void ensure_qsa_smem_attrs() {
                          65536);
     cudaFuncSetAttribute(qsa_score_rows_dec, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     cudaFuncSetAttribute(qsa_score_rows_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    cudaFuncSetAttribute(qsa_score_rows_tc_fast, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         65536);
   });
 }
 
@@ -260,6 +269,7 @@ __global__ void qsa_qkv_prep_devpos_kernel(
     __nv_bfloat16* __restrict__ v_cache, const std::uint32_t* __restrict__ d_step_pos,
     std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t rotary_dim, float rope_theta, float rms_eps) {
+  atlas_pdl_enter();
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t hb = blockIdx.y;
   const std::uint32_t d = threadIdx.x;
@@ -310,6 +320,7 @@ __global__ void qsa_copy_raw_k_devpos_kernel(const __nv_bfloat16* __restrict__ i
                                              __nv_bfloat16* __restrict__ raw_k_cache,
                                              const std::uint32_t* __restrict__ d_step_pos,
                                              std::uint32_t idx_heads, std::uint32_t idx_hd) {
+  atlas_pdl_enter();
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t d = threadIdx.x;
   const std::uint32_t first_pos = d_step_pos[0];
@@ -326,6 +337,7 @@ __global__ void qsa_block_pool_devpos_kernel(const __nv_bfloat16* __restrict__ r
                                              std::uint32_t ratio, std::uint32_t idx_hd,
                                              std::uint32_t idx_rot, float rope_theta,
                                              float rms_eps) {
+  atlas_pdl_enter();
   const std::uint32_t pos = d_step_pos[0];
   if (((pos + 1u) % ratio) != 0u) return;
   const std::uint32_t b = pos / ratio;
@@ -763,6 +775,386 @@ __global__ void qsa_dense_causal_attn_devpos_kernel(
       __float2bfloat16_rn(o_val * inv_l);
 }
 
+struct QsaPoolBatchArgs {
+  static constexpr std::uint32_t kMaxLayers = 16u;
+  QsaPoolLayerDesc layers[kMaxLayers];
+};
+
+// Single-launch batched QSA block pooler across all QSA layers after verify commit.
+__global__ void qsa_block_pool_batch_kernel(QsaPoolBatchArgs args, std::uint32_t first_block,
+                                            std::uint32_t ratio, std::uint32_t idx_hd,
+                                            std::uint32_t idx_rot, float rope_theta,
+                                            float rms_eps) {
+  const std::uint32_t b = first_block + blockIdx.x;
+  const std::uint32_t l = blockIdx.y;
+  const std::uint32_t d = threadIdx.x;
+  const std::uint32_t first_tok = b * ratio;
+  const auto* raw_k_cache = static_cast<const __nv_bfloat16*>(args.layers[l].raw_k_cache);
+  const auto* k_norm_w = static_cast<const __nv_bfloat16*>(args.layers[l].k_norm_w);
+  auto* block_keys_cache = static_cast<__nv_bfloat16*>(args.layers[l].block_keys_cache);
+
+  extern __shared__ float smem[];
+  float* stage = smem;
+  float* red = smem + idx_hd;
+
+  float acc = 0.0f;
+  for (std::uint32_t i = 0; i < ratio; ++i) {
+    acc += __bfloat162float(raw_k_cache[static_cast<std::size_t>(first_tok + i) * idx_hd + d]);
+  }
+  const float mean_v = __bfloat162float(__float2bfloat16_rn(acc / static_cast<float>(ratio)));
+  const float sq = qsa_block_reduce_sum(mean_v * mean_v, red);
+  const float rms = rsqrtf(sq / static_cast<float>(idx_hd) + rms_eps);
+  stage[d] = mean_v * rms * (1.0f + __bfloat162float(k_norm_w[d]));
+  __syncthreads();
+  qsa_rope_store(stage, block_keys_cache + static_cast<std::size_t>(b) * idx_hd, d, idx_rot,
+                 first_tok, rope_theta);
+}
+
+// Tensor-Core GQA-8 Split-K decode/verify QSA attention (`hd == 256, gqa == 8`):
+// Transposes both contractions to 100%-utilized `m16n8k16` Tensor Core MMAs (zero padding!):
+//   S^T[16, 8]  = K[16, 256]   @ Q^T[256, 8]
+//   O^T[256, 8] = V^T[256, 16] @ P^T[16, 8]
+// 2 warps (64 threads), `BC = 16`, double-buffered `cp.async.ca` prefetching `K[next]` over
+// `V[curr]` + softmax + `PV`, flat contiguous KV cache (zero page-table indirection), and
+// Split-K across `gridDim.z` targeting all 48 GB10 SMs. Combined + sigmoid-gated in one launch.
+static constexpr std::uint32_t kQsaSplitKStride = 260u;  // 256 O + m + l + 2 pad (16B aligned)
+
+template <bool SPARSE>
+__global__ void __launch_bounds__(QG8_THREADS, 2) qsa_gqa8_splitk_devpos_kernel(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, const int* __restrict__ sel,
+    std::uint32_t sel_stride, const std::uint32_t* __restrict__ d_step_pos, int ratio,
+    int block_topk, std::uint32_t num_q_heads, std::uint32_t num_kv_heads, float inv_sqrt_d,
+    float* __restrict__ partials) {
+  atlas_pdl_enter();
+  const unsigned int row = blockIdx.x;
+  const unsigned int kvh = blockIdx.y;
+  const unsigned int sk = blockIdx.z;
+  const unsigned int num_splits = gridDim.z;
+  const unsigned int tid = threadIdx.x;
+  const unsigned int warp_id = tid >> 5;
+  const unsigned int lane = tid & 31u;
+  const unsigned int g = lane >> 2;
+  const unsigned int t4 = lane & 3u;
+
+  const unsigned int pos = d_step_pos[0] + row;
+  unsigned int seq_len = pos + 1u;
+  const int* my_sel = nullptr;
+  if constexpr (SPARSE) {
+    const QsaRowGeo geo = qsa_row_geo(pos, ratio, block_topk);
+    seq_len = static_cast<unsigned int>(geo.n_sel);
+    my_sel = sel + static_cast<std::size_t>(row) * sel_stride;
+  }
+
+  const unsigned int total_blks = (seq_len + QG8_BC - 1u) / QG8_BC;
+  const unsigned int base_b = total_blks / num_splits;
+  const unsigned int rem_b = total_blks % num_splits;
+  const unsigned int blk_start = sk * base_b + (sk < rem_b ? sk : rem_b);
+  const unsigned int blk_end = blk_start + base_b + (sk < rem_b ? 1u : 0u);
+
+  if (blk_start >= blk_end) {
+    if (tid < 8u) {
+      const std::size_t qh = static_cast<std::size_t>(kvh) * 8u + tid;
+      float* dst = partials +
+                   ((static_cast<std::size_t>(row) * num_q_heads + qh) * num_splits + sk) *
+                       kQsaSplitKStride;
+      dst[256] = -1e30f;
+      dst[257] = 0.0f;
+    }
+    return;
+  }
+
+  const unsigned int row_elems = num_kv_heads * QG8_HDIM;
+  const unsigned int kvh_off = kvh * QG8_HDIM;
+
+  __shared__ __align__(16) __nv_bfloat16 smem_K[QG8_BC][QG8_HDIM_PAD];
+  __shared__ __align__(16) __nv_bfloat16 smem_V[QG8_BC][QG8_HDIM_PAD];
+  __shared__ unsigned long long smem_off[2][QG8_BC];
+  __shared__ float smem_S[QG8_WARPS][QG8_BC][8];
+  __shared__ __align__(16) __nv_bfloat16 smem_P[8][QG8_BC + 8];
+  __shared__ float smem_m[8];
+  __shared__ float smem_l[8];
+  __shared__ float smem_exp_old[8];
+
+  const unsigned int k_w_base = warp_id * QG8_K_PER_WARP;
+  const __nv_bfloat16* Q_h =
+      Q + (static_cast<std::size_t>(row) * num_q_heads + static_cast<std::size_t>(kvh) * 8u) *
+              QG8_HDIM;
+
+  unsigned int qf[QG8_KS_PER_WARP][2];
+#pragma unroll
+  for (int ks = 0; ks < QG8_KS_PER_WARP; ++ks) {
+    const unsigned int kb = k_w_base + static_cast<unsigned int>(ks) * 16u;
+    qf[ks][0] = *reinterpret_cast<const unsigned int*>(
+        &Q_h[static_cast<std::size_t>(g) * QG8_HDIM + kb + t4 * 2u]);
+    qf[ks][1] = *reinterpret_cast<const unsigned int*>(
+        &Q_h[static_cast<std::size_t>(g) * QG8_HDIM + kb + t4 * 2u + 8u]);
+  }
+
+  float acc_o[QG8_PV_MTILES][4];
+#pragma unroll
+  for (int mt = 0; mt < QG8_PV_MTILES; ++mt) {
+    acc_o[mt][0] = 0.0f;
+    acc_o[mt][1] = 0.0f;
+    acc_o[mt][2] = 0.0f;
+    acc_o[mt][3] = 0.0f;
+  }
+  if (tid < 8u) {
+    smem_m[tid] = -1e30f;
+    smem_l[tid] = 0.0f;
+  }
+
+  constexpr int CHUNKS = QG8_BC * (QG8_HDIM / 8);
+
+  // Preload first K tile.
+  {
+    const unsigned int first_start = blk_start * QG8_BC;
+    const unsigned int first_len = min(static_cast<unsigned int>(QG8_BC), seq_len - first_start);
+    const unsigned int ob0 = blk_start & 1u;
+    if (tid < static_cast<unsigned int>(QG8_BC)) {
+      if (tid < first_len) {
+        const unsigned int tok =
+            SPARSE ? static_cast<unsigned int>(my_sel[first_start + tid]) : (first_start + tid);
+        smem_off[ob0][tid] = static_cast<unsigned long long>(tok) * row_elems + kvh_off;
+      } else {
+        smem_off[ob0][tid] = 0ULL;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int idx = static_cast<int>(tid); idx < CHUNKS; idx += QG8_THREADS) {
+      const int r = idx >> 5;
+      const int col = (idx & 31) << 3;
+      if (static_cast<unsigned int>(r) < first_len) {
+        qg8_cp16_ca(&smem_K[r][col], &K_cache[smem_off[ob0][r] + col]);
+      } else {
+        *reinterpret_cast<uint4*>(&smem_K[r][col]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    asm volatile("cp.async.commit_group;");
+    asm volatile("cp.async.wait_group 0;");
+  }
+  __syncthreads();
+
+  const unsigned int pv_m_base = warp_id * (QG8_PV_MTILES * 16u);
+
+  for (unsigned int kv_block = blk_start; kv_block < blk_end; ++kv_block) {
+    const unsigned int kv_start = kv_block * QG8_BC;
+    const unsigned int kv_len = min(static_cast<unsigned int>(QG8_BC), seq_len - kv_start);
+    const unsigned int ob = kv_block & 1u;
+    const bool has_next = (kv_block + 1u < blk_end);
+
+    // 1. Issue async V[kv_block] load (overlaps QK^T + softmax).
+#pragma unroll
+    for (int idx = static_cast<int>(tid); idx < CHUNKS; idx += QG8_THREADS) {
+      const int r = idx >> 5;
+      const int col = (idx & 31) << 3;
+      if (static_cast<unsigned int>(r) < kv_len) {
+        qg8_cp16_ca(&smem_V[r][col], &V_cache[smem_off[ob][r] + col]);
+      } else {
+        *reinterpret_cast<uint4*>(&smem_V[r][col]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    asm volatile("cp.async.commit_group;");
+
+    if (has_next && tid < static_cast<unsigned int>(QG8_BC)) {
+      const unsigned int nk = (kv_block + 1u) * QG8_BC + tid;
+      if (nk < seq_len) {
+        const unsigned int tok = SPARSE ? static_cast<unsigned int>(my_sel[nk]) : nk;
+        smem_off[1u - ob][tid] = static_cast<unsigned long long>(tok) * row_elems + kvh_off;
+      } else {
+        smem_off[1u - ob][tid] = 0ULL;
+      }
+    }
+
+    // 2. QK^T: S^T[16, 8] = K[16, 256] @ Q^T[256, 8].
+    float acc_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const unsigned short* sK = reinterpret_cast<const unsigned short*>(smem_K);
+    const unsigned int mr0 = g;
+    const unsigned int mr1 = g + 8u;
+#pragma unroll
+    for (int ks = 0; ks < QG8_KS_PER_WARP; ++ks) {
+      const unsigned int kc0 = k_w_base + static_cast<unsigned int>(ks) * 16u + t4 * 2u;
+      const unsigned int kc1 = kc0 + 8u;
+      const unsigned int a0 = *reinterpret_cast<const unsigned int*>(&sK[mr0 * QG8_HDIM_PAD + kc0]);
+      const unsigned int a1 = *reinterpret_cast<const unsigned int*>(&sK[mr1 * QG8_HDIM_PAD + kc0]);
+      const unsigned int a2 = *reinterpret_cast<const unsigned int*>(&sK[mr0 * QG8_HDIM_PAD + kc1]);
+      const unsigned int a3 = *reinterpret_cast<const unsigned int*>(&sK[mr1 * QG8_HDIM_PAD + kc1]);
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+          : "+f"(acc_s[0]), "+f"(acc_s[1]), "+f"(acc_s[2]), "+f"(acc_s[3])
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qf[ks][0]), "r"(qf[ks][1]));
+    }
+
+    smem_S[warp_id][mr0][t4 * 2u] = acc_s[0];
+    smem_S[warp_id][mr0][t4 * 2u + 1u] = acc_s[1];
+    smem_S[warp_id][mr1][t4 * 2u] = acc_s[2];
+    smem_S[warp_id][mr1][t4 * 2u + 1u] = acc_s[3];
+    __syncthreads();
+
+    // 3. Early K[kv_block + 1] prefetch into now-free smem_K.
+    if (has_next) {
+      const unsigned int next_start = (kv_block + 1u) * QG8_BC;
+      const unsigned int next_len = min(static_cast<unsigned int>(QG8_BC), seq_len - next_start);
+#pragma unroll
+      for (int idx = static_cast<int>(tid); idx < CHUNKS; idx += QG8_THREADS) {
+        const int r = idx >> 5;
+        const int col = (idx & 31) << 3;
+        if (static_cast<unsigned int>(r) < next_len) {
+          qg8_cp16_ca(&smem_K[r][col], &K_cache[smem_off[1u - ob][r] + col]);
+        } else {
+          *reinterpret_cast<uint4*>(&smem_K[r][col]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      asm volatile("cp.async.commit_group;");
+    }
+
+    // 4. Online softmax across 8 heads x 8 lanes.
+    {
+      const unsigned int h = tid >> 3;
+      const unsigned int kl = tid & 7u;
+      float s0 = smem_S[0][kl][h] + smem_S[1][kl][h];
+      float s1 = smem_S[0][kl + 8u][h] + smem_S[1][kl + 8u][h];
+      s0 = (kl < kv_len) ? (s0 * inv_sqrt_d) : -1e30f;
+      s1 = (kl + 8u < kv_len) ? (s1 * inv_sqrt_d) : -1e30f;
+      float rmax = fmaxf(s0, s1);
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 4));
+      const float m_old = smem_m[h];
+      const float l_old = smem_l[h];
+      const float m_new = fmaxf(m_old, rmax);
+      const float exp_old = (l_old > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+      const float p0 = (kl < kv_len) ? __expf(s0 - m_new) : 0.0f;
+      const float p1 = (kl + 8u < kv_len) ? __expf(s1 - m_new) : 0.0f;
+      smem_P[h][kl] = __float2bfloat16(p0);
+      smem_P[h][kl + 8u] = __float2bfloat16(p1);
+      float rsum = p0 + p1;
+      rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+      rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+      rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 4);
+      if (kl == 0u) {
+        smem_m[h] = m_new;
+        smem_l[h] = l_old * exp_old + rsum;
+        smem_exp_old[h] = exp_old;
+      }
+    }
+
+    if (has_next) {
+      asm volatile("cp.async.wait_group 1;");
+    } else {
+      asm volatile("cp.async.wait_group 0;");
+    }
+    __syncthreads();
+
+    const float eo0 = smem_exp_old[t4 * 2u];
+    const float eo1 = smem_exp_old[t4 * 2u + 1u];
+#pragma unroll
+    for (int mt = 0; mt < QG8_PV_MTILES; ++mt) {
+      acc_o[mt][0] *= eo0;
+      acc_o[mt][1] *= eo1;
+      acc_o[mt][2] *= eo0;
+      acc_o[mt][3] *= eo1;
+    }
+
+    // 5. PV: O^T[256, 8] += V^T[256, 16] @ P^T[16, 8].
+    const unsigned short* sV = reinterpret_cast<const unsigned short*>(smem_V);
+    const unsigned short* sP = reinterpret_cast<const unsigned short*>(smem_P);
+    const unsigned int k0 = t4 * 2u;
+    const unsigned int k1 = k0 + 8u;
+    const unsigned int b0 = *reinterpret_cast<const unsigned int*>(&sP[g * (QG8_BC + 8u) + k0]);
+    const unsigned int b1 = *reinterpret_cast<const unsigned int*>(&sP[g * (QG8_BC + 8u) + k1]);
+#pragma unroll
+    for (int mt = 0; mt < QG8_PV_MTILES; ++mt) {
+      const unsigned int hd0 = pv_m_base + static_cast<unsigned int>(mt) * 16u + g;
+      const unsigned int hd1 = hd0 + 8u;
+      const unsigned int a0 = (static_cast<unsigned int>(sV[(k0 + 1u) * QG8_HDIM_PAD + hd0]) << 16) |
+                              static_cast<unsigned int>(sV[k0 * QG8_HDIM_PAD + hd0]);
+      const unsigned int a1 = (static_cast<unsigned int>(sV[(k0 + 1u) * QG8_HDIM_PAD + hd1]) << 16) |
+                              static_cast<unsigned int>(sV[k0 * QG8_HDIM_PAD + hd1]);
+      const unsigned int a2 = (static_cast<unsigned int>(sV[(k1 + 1u) * QG8_HDIM_PAD + hd0]) << 16) |
+                              static_cast<unsigned int>(sV[k1 * QG8_HDIM_PAD + hd0]);
+      const unsigned int a3 = (static_cast<unsigned int>(sV[(k1 + 1u) * QG8_HDIM_PAD + hd1]) << 16) |
+                              static_cast<unsigned int>(sV[k1 * QG8_HDIM_PAD + hd1]);
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+          : "+f"(acc_o[mt][0]), "+f"(acc_o[mt][1]), "+f"(acc_o[mt][2]), "+f"(acc_o[mt][3])
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+
+    if (has_next) {
+      asm volatile("cp.async.wait_group 0;");
+    }
+    __syncthreads();
+  }
+
+  // Write unnormalized partial O, m, l to `partials` for `qsa_gqa8_splitk_combine_gate_kernel`.
+  if (tid < 8u) {
+    const std::size_t qh = static_cast<std::size_t>(kvh) * 8u + tid;
+    float* dst = partials +
+                 ((static_cast<std::size_t>(row) * num_q_heads + qh) * num_splits + sk) *
+                     kQsaSplitKStride;
+    dst[256] = smem_m[tid];
+    dst[257] = smem_l[tid];
+  }
+  const std::size_t qh0 = static_cast<std::size_t>(kvh) * 8u + t4 * 2u;
+  const std::size_t qh1 = qh0 + 1u;
+  float* dst0 = partials +
+                ((static_cast<std::size_t>(row) * num_q_heads + qh0) * num_splits + sk) *
+                    kQsaSplitKStride;
+  float* dst1 = partials +
+                ((static_cast<std::size_t>(row) * num_q_heads + qh1) * num_splits + sk) *
+                    kQsaSplitKStride;
+#pragma unroll
+  for (int mt = 0; mt < QG8_PV_MTILES; ++mt) {
+    const unsigned int hd0 = pv_m_base + static_cast<unsigned int>(mt) * 16u + g;
+    const unsigned int hd1 = hd0 + 8u;
+    dst0[hd0] = acc_o[mt][0];
+    dst1[hd0] = acc_o[mt][1];
+    dst0[hd1] = acc_o[mt][2];
+    dst1[hd1] = acc_o[mt][3];
+  }
+}
+
+// Combine split-K partials + fuse `O * sigmoid(gate)` in one launch!
+// Grid: (num_q_heads, K, 1), Block: (256, 1, 1).
+__global__ void __launch_bounds__(256, 4) qsa_gqa8_splitk_combine_gate_kernel(
+    const float* __restrict__ partials, const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ O, std::uint32_t num_q_heads, std::uint32_t num_splits) {
+  atlas_pdl_enter();
+  const std::uint32_t qh = blockIdx.x;
+  const std::uint32_t row = blockIdx.y;
+  const std::uint32_t d = threadIdx.x;
+
+  const float* base =
+      partials + (static_cast<std::size_t>(row) * num_q_heads + qh) * num_splits * kQsaSplitKStride;
+  float m_all = -1e30f;
+  for (std::uint32_t s = 0; s < num_splits; ++s) {
+    const float ls = base[static_cast<std::size_t>(s) * kQsaSplitKStride + 257u];
+    if (ls > 0.0f) {
+      m_all = fmaxf(m_all, base[static_cast<std::size_t>(s) * kQsaSplitKStride + 256u]);
+    }
+  }
+  float l_all = 0.0f;
+  float o_val = 0.0f;
+  for (std::uint32_t s = 0; s < num_splits; ++s) {
+    const float ls = base[static_cast<std::size_t>(s) * kQsaSplitKStride + 257u];
+    if (ls > 0.0f) {
+      const float ms = base[static_cast<std::size_t>(s) * kQsaSplitKStride + 256u];
+      const float sc = __expf(ms - m_all);
+      l_all += ls * sc;
+      o_val += base[static_cast<std::size_t>(s) * kQsaSplitKStride + d] * sc;
+    }
+  }
+  const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+  const std::size_t out_off = (static_cast<std::size_t>(row) * num_q_heads + qh) * 256u + d;
+  const float gv = __bfloat162float(gate[out_off]);
+  const float gated = (o_val * inv_l) / (1.0f + expf(-gv));
+  O[out_off] = __float2bfloat16_rn(gated);
+}
+
 // Device-pos active QSA kernels (CUDA-graph-safe for pos >= 2051 up to max_ctx!).
 __global__ void qsa_qprep_rows_devpos_kernel(const __nv_bfloat16* __restrict__ qk,
                                              const __nv_bfloat16* __restrict__ q_norm_w,
@@ -771,6 +1163,7 @@ __global__ void qsa_qprep_rows_devpos_kernel(const __nv_bfloat16* __restrict__ q
                                              std::uint32_t qkw, std::uint32_t n_heads,
                                              std::uint32_t hd, std::uint32_t rot, float theta,
                                              float eps) {
+  atlas_pdl_enter();
   const std::uint32_t r = blockIdx.x;
   const std::uint32_t h = blockIdx.y;
   const std::uint32_t d = threadIdx.x;
@@ -805,6 +1198,7 @@ __global__ void __launch_bounds__(QSA_SD_THREADS) qsa_score_rows_dec_devpos_kern
     float* __restrict__ scores, const std::uint32_t* __restrict__ d_step_pos,
     std::uint32_t score_stride, std::uint32_t ratio, std::uint32_t n_heads, std::uint32_t hd,
     std::uint32_t rows) {
+  atlas_pdl_enter();
   const std::uint32_t first_pos = d_step_pos[0];
   const std::uint32_t n_blocks_max = (first_pos + rows) / ratio;
   const std::uint32_t b0 = blockIdx.x * QSA_SD_THREADS;
@@ -895,6 +1289,7 @@ __global__ void __launch_bounds__(QSA_RADIX_THREADS) qsa_select_topk_radix_rows_
     const float* __restrict__ scores, int* __restrict__ sel, std::uint32_t score_stride,
     std::uint32_t sel_stride, const std::uint32_t* __restrict__ d_step_pos, int block_topk,
     int ratio) {
+  atlas_pdl_enter();
   const std::uint32_t r = blockIdx.x;
   const QsaRowGeo g = qsa_row_geo(d_step_pos[0] + r, ratio, block_topk);
   qsa_radix_select(scores + static_cast<std::size_t>(r) * score_stride,
@@ -1070,13 +1465,15 @@ void launch_qsa_qkv_prep_devpos(const void* qg_in_bf16, const void* k_in_bf16,
   auto s = static_cast<cudaStream_t>(stream);
   dim3 grid(num_tokens, num_q_heads + num_kv_heads, 1u);
   const std::size_t smem = static_cast<std::size_t>(head_dim + 32u) * sizeof(float);
-  qsa_qkv_prep_devpos_kernel<<<grid, head_dim, smem, s>>>(
-      static_cast<const __nv_bfloat16*>(qg_in_bf16), static_cast<const __nv_bfloat16*>(k_in_bf16),
-      static_cast<const __nv_bfloat16*>(v_in_bf16), static_cast<const __nv_bfloat16*>(q_norm_w_bf16),
-      static_cast<const __nv_bfloat16*>(k_norm_w_bf16), static_cast<__nv_bfloat16*>(q_out_bf16),
-      static_cast<__nv_bfloat16*>(gate_out_bf16), static_cast<__nv_bfloat16*>(k_cache_bf16),
-      static_cast<__nv_bfloat16*>(v_cache_bf16), d_step_pos, num_q_heads, num_kv_heads, head_dim,
-      rotary_dim, rope_theta, rms_eps);
+  launch_pdl(qsa_qkv_prep_devpos_kernel, grid, dim3(head_dim, 1u, 1u), smem, s,
+             static_cast<const __nv_bfloat16*>(qg_in_bf16),
+             static_cast<const __nv_bfloat16*>(k_in_bf16),
+             static_cast<const __nv_bfloat16*>(v_in_bf16),
+             static_cast<const __nv_bfloat16*>(q_norm_w_bf16),
+             static_cast<const __nv_bfloat16*>(k_norm_w_bf16),
+             static_cast<__nv_bfloat16*>(q_out_bf16), static_cast<__nv_bfloat16*>(gate_out_bf16),
+             static_cast<__nv_bfloat16*>(k_cache_bf16), static_cast<__nv_bfloat16*>(v_cache_bf16),
+             d_step_pos, num_q_heads, num_kv_heads, head_dim, rotary_dim, rope_theta, rms_eps);
 }
 
 void launch_qsa_indexer_ingest(const void* idx_qk_bf16, const void* idx_k_norm_w_bf16,
@@ -1111,16 +1508,16 @@ void launch_qsa_indexer_ingest_devpos(const void* idx_qk_bf16, const void* idx_k
                                       float rms_eps, bool pool_if_complete, void* stream) {
   if (num_tokens == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
-  qsa_copy_raw_k_devpos_kernel<<<num_tokens, idx_hd, 0, s>>>(
-      static_cast<const __nv_bfloat16*>(idx_qk_bf16),
-      static_cast<__nv_bfloat16*>(raw_k_cache_bf16), d_step_pos, idx_heads, idx_hd);
+  launch_pdl(qsa_copy_raw_k_devpos_kernel, dim3(num_tokens, 1u, 1u), dim3(idx_hd, 1u, 1u), 0u, s,
+             static_cast<const __nv_bfloat16*>(idx_qk_bf16),
+             static_cast<__nv_bfloat16*>(raw_k_cache_bf16), d_step_pos, idx_heads, idx_hd);
   if (pool_if_complete && num_tokens == 1u) {
     const std::size_t smem = static_cast<std::size_t>(idx_hd + 32u) * sizeof(float);
-    qsa_block_pool_devpos_kernel<<<1, idx_hd, smem, s>>>(
-        static_cast<const __nv_bfloat16*>(raw_k_cache_bf16),
-        static_cast<const __nv_bfloat16*>(idx_k_norm_w_bf16),
-        static_cast<__nv_bfloat16*>(block_keys_cache_bf16), d_step_pos, ratio, idx_hd, idx_rot,
-        rope_theta, rms_eps);
+    launch_pdl(qsa_block_pool_devpos_kernel, dim3(1u, 1u, 1u), dim3(idx_hd, 1u, 1u), smem, s,
+               static_cast<const __nv_bfloat16*>(raw_k_cache_bf16),
+               static_cast<const __nv_bfloat16*>(idx_k_norm_w_bf16),
+               static_cast<__nv_bfloat16*>(block_keys_cache_bf16), d_step_pos, ratio, idx_hd,
+               idx_rot, rope_theta, rms_eps);
   }
 }
 
@@ -1142,6 +1539,27 @@ void launch_qsa_indexer_pool_range(const void* idx_k_norm_w_bf16, const void* ra
       rope_theta, rms_eps);
 }
 
+void launch_qsa_indexer_pool_layers(const QsaPoolLayerDesc* layers, std::uint32_t num_layers,
+                                    std::uint32_t first_pos, std::uint32_t accepted_tokens,
+                                    std::uint32_t idx_hd, std::uint32_t idx_rot,
+                                    std::uint32_t ratio, float rope_theta, float rms_eps,
+                                    void* stream) {
+  if (accepted_tokens == 0 || num_layers == 0 || layers == nullptr) return;
+  const std::uint32_t old_blocks = first_pos / ratio;
+  const std::uint32_t new_blocks = (first_pos + accepted_tokens) / ratio;
+  if (new_blocks <= old_blocks) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::size_t smem = static_cast<std::size_t>(idx_hd + 32u) * sizeof(float);
+  for (std::uint32_t base = 0u; base < num_layers; base += QsaPoolBatchArgs::kMaxLayers) {
+    const std::uint32_t cnt =
+        std::min<std::uint32_t>(QsaPoolBatchArgs::kMaxLayers, num_layers - base);
+    QsaPoolBatchArgs args{};
+    for (std::uint32_t i = 0; i < cnt; ++i) args.layers[i] = layers[base + i];
+    qsa_block_pool_batch_kernel<<<dim3(new_blocks - old_blocks, cnt, 1u), idx_hd, smem, s>>>(
+        args, old_blocks, ratio, idx_hd, idx_rot, rope_theta, rms_eps);
+  }
+}
+
 void launch_qsa_attention_and_gate(
     const void* q_bf16, const void* gate_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
     const int* identity_block_table, const void* idx_qk_bf16, const void* idx_q_norm_w_bf16,
@@ -1150,7 +1568,7 @@ void launch_qsa_attention_and_gate(
     std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t idx_heads, std::uint32_t idx_hd, std::uint32_t idx_rot, std::uint32_t ratio,
     std::uint32_t block_topk, std::uint32_t kv_block_size, float rope_theta, float rms_eps,
-    void* stream, std::uint8_t* out_mx_q, std::uint8_t* out_mx_sf) {
+    void* stream, std::uint8_t* out_mx_q, std::uint8_t* out_mx_sf, void* fp8_shadow_scratch) {
   if (num_tokens == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
@@ -1217,17 +1635,17 @@ void launch_qsa_attention_and_gate(
           idx_qk_sp, static_cast<const __nv_bfloat16*>(idx_q_norm_w_bf16), scratch_idx_q_f32,
           sp_pos, qkw, idx_heads, idx_hd, idx_rot, rope_theta, rms_eps);
 
-      // Tensor-Core QSA indexer scoring (`qsa_score_rows_tc`, ~10x faster than scalar F32!).
-      if (idx_heads <= QSC_MAXH && (idx_hd % 16u == 0u)) {
-        const std::uint32_t ldq = idx_hd + QSC_PAD;
+      // Fast Tensor-Core QSA indexer scoring (`qsa_score_rows_tc_fast`: 256 K-blocks/CTA, 8x fewer Q reloads!).
+      if (idx_heads <= 4u && (idx_hd % 16u == 0u)) {
+        const std::uint32_t ldq = idx_hd + QSF_PAD;
         const std::size_t tc_smem =
-            (static_cast<std::size_t>(idx_heads) * QSC_BM * ldq +
-             static_cast<std::size_t>(QSC_BN) * ldq) *
+            (static_cast<std::size_t>(idx_heads) * QSF_BM * ldq +
+             static_cast<std::size_t>(QSF_BN) * ldq) *
                 sizeof(__nv_bfloat16) +
-            static_cast<std::size_t>(idx_heads) * QSC_BM * QSC_BN * sizeof(float);
-        dim3 tc_grid((sparse_rows + QSC_BM - 1u) / QSC_BM,
-                     (max_complete + QSC_BN - 1u) / QSC_BN, 1u);
-        qsa_score_rows_tc<<<tc_grid, 128, tc_smem, s>>>(
+            static_cast<std::size_t>(idx_heads) * QSF_BM * QSF_BN * sizeof(float);
+        dim3 tc_grid((sparse_rows + QSF_BM - 1u) / QSF_BM,
+                     (max_complete + QSF_B_CHUNK - 1u) / QSF_B_CHUNK, 1u);
+        qsa_score_rows_tc_fast<<<tc_grid, 128, tc_smem, s>>>(
             scratch_idx_q_f32, static_cast<const __nv_bfloat16*>(block_keys_cache_bf16),
             scratch_scores_f32, sp_pos, score_stride, ratio, idx_heads, idx_hd, sparse_rows,
             max_complete);
@@ -1245,17 +1663,68 @@ void launch_qsa_attention_and_gate(
             max_complete);
       }
 
-      if (max_complete > 1024u) {
+      // Fast 2-pass 11-bit MSB histogram radix top-k (`qsa_topk_rows_radix`, bit-exact).
+      if (block_topk <= QSR_K) {
+        qsa_topk_rows_radix<<<sparse_rows, 512, 0, s>>>(scratch_scores_f32, scratch_sel_i32, sp_pos,
+                                                        score_stride, ratio, block_topk);
+      } else {
         qsa_topk_rows_radix_kernel<<<sparse_rows, 256, 0, s>>>(
             scratch_scores_f32, scratch_sel_i32, sp_pos, score_stride, ratio, block_topk);
-      } else {
-        qsa_topk_rows<<<sparse_rows, QSA_TOPK_K, 0, s>>>(scratch_scores_f32, scratch_sel_i32,
-                                                         sp_pos, score_stride, ratio, block_topk);
       }
 
-      qsa_prefill_attn_gqa8<<<dim3(sparse_rows, num_kv_heads, 1u), QG8_THREADS, 0, s>>>(
-          Q_sp, Kc, Vc, O_sp, identity_block_table, scratch_sel_i32, sp_pos, block_topk, ratio,
-          kv_block_size, num_q_heads, num_kv_heads, head_dim, inv_sqrt_d);
+      // Prefill-only FP8 E4M3 QSA attention shadow (`nkv=2`, 2x TC throughput, L2-resident KV!).
+      const bool use_fp8_qsa =
+          (fp8_shadow_scratch != nullptr && head_dim == 256u && ratio == 4u && num_kv_heads > 0u &&
+           (num_q_heads % num_kv_heads == 0u) && (num_q_heads / num_kv_heads <= 16u) &&
+           block_topk <= 512u);
+      if (use_fp8_qsa) {
+        const std::uint32_t total_kv = first_pos + num_tokens;
+        const std::uint32_t n_blocks = (total_kv + 3u) / 4u;
+        const std::size_t total_pad = static_cast<std::size_t>(n_blocks) * 4u;
+        const std::size_t k_bytes =
+            (static_cast<std::size_t>(num_kv_heads) * total_pad * 256u + 255u) &
+            ~std::size_t(255u);
+        const std::size_t v_bytes =
+            (static_cast<std::size_t>(num_kv_heads) * n_blocks * 256u * sizeof(std::uint32_t) +
+             255u) &
+            ~std::size_t(255u);
+        const std::size_t sc_bytes =
+            (static_cast<std::size_t>(num_kv_heads) * total_pad * sizeof(float) + 255u) &
+            ~std::size_t(255u);
+        auto* base = static_cast<std::uint8_t*>(fp8_shadow_scratch);
+        auto* k_fp8 = base;
+        auto* v_fp8 = reinterpret_cast<unsigned int*>(base + k_bytes);
+        auto* k_sc = reinterpret_cast<float*>(base + k_bytes + v_bytes);
+        auto* v_sc = reinterpret_cast<float*>(base + k_bytes + v_bytes + sc_bytes);
+
+        static const bool allow_fp8_q6 = []() {
+          const char* e = std::getenv("GLITTER_SPARKQWEN_QSA_FP8_Q6");
+          return (e && std::strcmp(e, "1") == 0);
+        }();
+        qsa_kv_to_fp8_contig_nkv<<<dim3(n_blocks, num_kv_heads, 1u), 128u, 0, s>>>(
+            Kc, Vc, identity_block_table, k_fp8, v_fp8, k_sc, v_sc, total_kv, kv_block_size,
+            num_kv_heads, n_blocks);
+        if (allow_fp8_q6 && num_kv_heads > 1u && sparse_rows >= 6u && block_topk <= 512u &&
+            (num_q_heads / num_kv_heads) <= 8u) {
+          qsa_prefill_attn_fp8_nkv_q6<<<dim3((sparse_rows + 5u) / 6u, num_kv_heads, 1u), 192u, 0,
+                                        s>>>(Q_sp, k_fp8, v_fp8, k_sc, v_sc, scratch_sel_i32, O_sp,
+                                             sp_pos, block_topk, num_q_heads, inv_sqrt_d,
+                                             num_kv_heads, n_blocks, sparse_rows);
+        } else if (num_kv_heads > 1u && sparse_rows >= 2u && (num_q_heads / num_kv_heads) <= 8u) {
+          qsa_prefill_attn_fp8_nkv_q2<<<dim3((sparse_rows + 1u) / 2u, num_kv_heads, 1u), 128u, 0,
+                                        s>>>(Q_sp, k_fp8, v_fp8, k_sc, v_sc, scratch_sel_i32, O_sp,
+                                             sp_pos, block_topk, num_q_heads, inv_sqrt_d,
+                                             num_kv_heads, n_blocks, sparse_rows);
+        } else {
+          qsa_prefill_attn_fp8_nkv<<<dim3(sparse_rows, num_kv_heads, 1u), 128u, 0, s>>>(
+              Q_sp, k_fp8, v_fp8, k_sc, v_sc, scratch_sel_i32, O_sp, sp_pos, block_topk,
+              num_q_heads, inv_sqrt_d, num_kv_heads, n_blocks);
+        }
+      } else {
+        qsa_prefill_attn_gqa8<<<dim3(sparse_rows, num_kv_heads, 1u), QG8_THREADS, 0, s>>>(
+            Q_sp, Kc, Vc, O_sp, identity_block_table, scratch_sel_i32, sp_pos, block_topk, ratio,
+            kv_block_size, num_q_heads, num_kv_heads, head_dim, inv_sqrt_d);
+      }
     }
   }
 
@@ -1287,34 +1756,70 @@ void launch_qsa_attention_and_gate_devpos(
   auto s = static_cast<cudaStream_t>(stream);
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
   const auto* Q = static_cast<const __nv_bfloat16*>(q_bf16);
+  const auto* G = static_cast<const __nv_bfloat16*>(gate_bf16);
   const auto* Kc = static_cast<const __nv_bfloat16*>(k_cache_bf16);
   const auto* Vc = static_cast<const __nv_bfloat16*>(v_cache_bf16);
   auto* O = static_cast<__nv_bfloat16*>(attn_out_bf16);
 
+  static const bool allow_dec_gqa8 = []() {
+    const char* e = std::getenv("GLITTER_SPARKQWEN_QSA_DEC_GQA8");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
+  const bool use_dec_gqa8 = allow_dec_gqa8 && (head_dim == 256u) && (num_kv_heads > 0u) &&
+                            (num_q_heads == num_kv_heads * 8u) && (num_tokens <= 8u) &&
+                            (scratch_scores_f32 != nullptr);
+  const std::uint32_t num_splits = (num_tokens == 1u)   ? 24u
+                                   : (num_tokens == 2u) ? 12u
+                                   : (num_tokens == 3u) ? 8u
+                                   : (num_tokens == 4u) ? 6u
+                                   : (num_tokens <= 6u) ? 4u
+                                                        : 3u;
+
   if (!active_qsa) {
+    if (use_dec_gqa8) {
+      launch_pdl(qsa_gqa8_splitk_devpos_kernel<false>, dim3(num_tokens, num_kv_heads, num_splits),
+                 dim3(QG8_THREADS, 1u, 1u), 0u, s, Q, Kc, Vc, static_cast<const int*>(nullptr), 0u,
+                 d_step_pos, static_cast<int>(ratio), static_cast<int>(block_topk), num_q_heads,
+                 num_kv_heads, inv_sqrt_d, scratch_scores_f32);
+      launch_pdl(qsa_gqa8_splitk_combine_gate_kernel, dim3(num_q_heads, num_tokens, 1u),
+                 dim3(256u, 1u, 1u), 0u, s, scratch_scores_f32, G, O, num_q_heads, num_splits);
+      return;
+    }
     dim3 dgrid(num_q_heads, num_tokens, 1u);
     qsa_dense_causal_attn_devpos_kernel<<<dgrid, 256, 0, s>>>(
         Q, Kc, Vc, O, d_step_pos, num_q_heads, num_kv_heads, head_dim, inv_sqrt_d);
   } else {
     const std::uint32_t qkw = (idx_heads + 1u) * idx_hd;
     const std::size_t qprep_smem = static_cast<std::size_t>(idx_hd + 32u) * sizeof(float);
-    qsa_qprep_rows_devpos_kernel<<<dim3(num_tokens, idx_heads, 1u), idx_hd, qprep_smem, s>>>(
-        static_cast<const __nv_bfloat16*>(idx_qk_bf16),
-        static_cast<const __nv_bfloat16*>(idx_q_norm_w_bf16), scratch_idx_q_f32, d_step_pos, qkw,
-        idx_heads, idx_hd, idx_rot, rope_theta, rms_eps);
+    launch_pdl(qsa_qprep_rows_devpos_kernel, dim3(num_tokens, idx_heads, 1u), dim3(idx_hd, 1u, 1u),
+               qprep_smem, s, static_cast<const __nv_bfloat16*>(idx_qk_bf16),
+               static_cast<const __nv_bfloat16*>(idx_q_norm_w_bf16), scratch_idx_q_f32, d_step_pos,
+               qkw, idx_heads, idx_hd, idx_rot, rope_theta, rms_eps);
 
     const std::uint32_t score_stride = (max_blocks_cap + 31u) & ~31u;
     const std::size_t dec_smem =
         static_cast<std::size_t>(num_tokens) * idx_heads * idx_hd * sizeof(float);
     const std::uint32_t sgrid = (max_blocks_cap + QSA_SD_THREADS - 1u) / QSA_SD_THREADS;
-    qsa_score_rows_dec_devpos_kernel<<<sgrid, QSA_SD_THREADS, dec_smem, s>>>(
-        scratch_idx_q_f32, static_cast<const __nv_bfloat16*>(block_keys_cache_bf16),
-        scratch_scores_f32, d_step_pos, score_stride, ratio, idx_heads, idx_hd, num_tokens);
+    launch_pdl(qsa_score_rows_dec_devpos_kernel, dim3(sgrid, 1u, 1u), dim3(QSA_SD_THREADS, 1u, 1u),
+               dec_smem, s, scratch_idx_q_f32,
+               static_cast<const __nv_bfloat16*>(block_keys_cache_bf16), scratch_scores_f32,
+               d_step_pos, score_stride, ratio, idx_heads, idx_hd, num_tokens);
 
     const std::uint32_t sel_stride = block_topk * ratio + ratio;
-    qsa_select_topk_radix_rows_devpos_kernel<<<num_tokens, QSA_RADIX_THREADS, 0, s>>>(
-        scratch_scores_f32, scratch_sel_i32, score_stride, sel_stride, d_step_pos,
-        static_cast<int>(block_topk), static_cast<int>(ratio));
+    launch_pdl(qsa_select_topk_radix_rows_devpos_kernel, dim3(num_tokens, 1u, 1u),
+               dim3(QSA_RADIX_THREADS, 1u, 1u), 0u, s, scratch_scores_f32, scratch_sel_i32,
+               score_stride, sel_stride, d_step_pos, static_cast<int>(block_topk),
+               static_cast<int>(ratio));
+
+    if (use_dec_gqa8) {
+      launch_pdl(qsa_gqa8_splitk_devpos_kernel<true>, dim3(num_tokens, num_kv_heads, num_splits),
+                 dim3(QG8_THREADS, 1u, 1u), 0u, s, Q, Kc, Vc, scratch_sel_i32, sel_stride,
+                 d_step_pos, static_cast<int>(ratio), static_cast<int>(block_topk), num_q_heads,
+                 num_kv_heads, inv_sqrt_d, scratch_scores_f32);
+      launch_pdl(qsa_gqa8_splitk_combine_gate_kernel, dim3(num_q_heads, num_tokens, 1u),
+                 dim3(256u, 1u, 1u), 0u, s, scratch_scores_f32, G, O, num_q_heads, num_splits);
+      return;
+    }
 
     qsa_sparse_decode_attn_devpos_kernel<<<dim3(num_q_heads, num_tokens, 1u), 256, 0, s>>>(
         Q, Kc, Vc, O, identity_block_table, scratch_sel_i32, sel_stride, d_step_pos,
@@ -1325,8 +1830,7 @@ void launch_qsa_attention_and_gate_devpos(
   const std::uint32_t dim = num_q_heads * head_dim;
   const std::uint64_t total_vec8 = static_cast<std::uint64_t>(num_tokens) * (dim / 8u);
   const std::uint32_t ggrid = static_cast<std::uint32_t>((total_vec8 + 255ull) / 256ull);
-  qsa_sigmoid_gate_inplace_vec8<<<ggrid, 256, 0, s>>>(
-      static_cast<const __nv_bfloat16*>(gate_bf16), O, num_tokens, dim);
+  qsa_sigmoid_gate_inplace_vec8<<<ggrid, 256, 0, s>>>(G, O, num_tokens, dim);
 }
 
 }  // namespace glitter::sparkqwen

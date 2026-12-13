@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,7 +11,10 @@
 
 #include "dflash2_qwen4.hpp"
 #include "glitter/format.hpp"
+#include "glitter/prefix_ckpt_plan.hpp"
 #include "glitter/sparkle.hpp"
+#include "copy_drafter.hpp"
+#include "hot_vocab_qwen4_49k.hpp"
 #include "qwen4_chat.hpp"
 #include "qwen4_ple.hpp"
 #include "qwen4_tokenizer.hpp"
@@ -766,6 +770,74 @@ void test_ple_table_move_and_swap() {
   std::remove(tmp_path.c_str());
 }
 
+void test_prefix_ckpt_warm_and_replay() {
+  // Bare warm call (no explicit boundaries): Slot 0 gets total_p (continuations) and ring gets
+  // total_p - 1 (so an immediate decode call hits total_p - 1 instead of duplicating total_p).
+  std::size_t ring = 2;
+  auto targets = glitter::inkling::plan_prefix_checkpoints(0, 32768, 0, 4, ring, nullptr);
+  bool has_s0_full = false;
+  bool has_ring_m1 = false;
+  for (const auto& [len, slot] : targets) {
+    if (slot == 0 && len == 32768u) has_s0_full = true;
+    if (slot >= 2 && len == 32767u) has_ring_m1 = true;
+  }
+  SQ_CHECK(has_s0_full && has_ring_m1);
+
+  // Decode call (eff_max_tokens > 0) saves total_p in ring slot (which caches TopKEntry[64] for
+  // zero-forward exact prompt replay AND serves as full prefix for multi-turn continuations).
+  auto dec_targets = glitter::inkling::plan_prefix_checkpoints(0, 32768, 128, 4, ring, nullptr);
+  bool has_dec_ring_full = false;
+  for (const auto& [len, slot] : dec_targets) {
+    if (slot >= 2 && len == 32768u) has_dec_ring_full = true;
+  }
+  SQ_CHECK(has_dec_ring_full);
+}
+
+void test_hot_vocab_49k() {
+  std::vector<std::uint32_t> ids;
+  SQ_CHECK(glitter::sparkqwen::decode_qwen4_hot_vocab_49k(248077u, ids));
+  SQ_CHECK(ids.size() == glitter::sparkqwen::kQwen4HotVocab49kLen);
+  SQ_CHECK(ids.front() == 0u);
+  SQ_CHECK(ids.back() == 248076u);
+  for (std::size_t i = 1; i < ids.size(); ++i) {
+    SQ_CHECK(ids[i] > ids[i - 1]);
+  }
+  for (std::uint32_t sp = 248044u; sp <= 248076u; ++sp) {
+    SQ_CHECK(std::binary_search(ids.begin(), ids.end(), sp));
+  }
+  SQ_CHECK(glitter::sparkqwen::decode_qwen4_hot_vocab_49k(248320u, ids));
+  SQ_CHECK(ids.size() == 49152u);
+  SQ_CHECK(!glitter::sparkqwen::decode_qwen4_hot_vocab_49k(151936u, ids));
+  SQ_CHECK(!glitter::sparkqwen::decode_qwen4_hot_vocab_49k(32000u, ids));
+}
+
+void test_dual_sam_copy_drafter() {
+  glitter::sparkqwen::DualSamCopyDrafter cd;
+  // Prompt with two occurrences of {10, 11, 12, 13}: first has longer prefix {9, 10, 11, 12, 13}
+  // followed by {20, 21, 22, 23, 24, 25, 26}, second has shorter prefix {99, 10, 11, 12, 13}
+  // followed by {30, 31, 32, 33, 34, 35, 36}.
+  std::vector<std::uint32_t> prompt = {
+      1, 2, 9, 10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26,
+      50, 99, 10, 11, 12, 13, 30, 31, 32, 33, 34, 35, 36,
+      77, 9, 10, 11, 12,
+  };
+  cd.reset(prompt);
+  cd.push(13u);  // anchor completes 5-token suffix {9, 10, 11, 12, 13}
+  std::uint32_t blk[8]{};
+  const std::uint32_t k = cd.propose(13u, 8u, blk);
+  SQ_CHECK(k == 8u);
+  SQ_CHECK(blk[0] == 13u && blk[1] == 20u && blk[2] == 21u && blk[7] == 26u);
+
+  // Two consecutive zero-accept misses trigger cooldown (next 4 proposes return 0).
+  cd.observe_result(0u);
+  SQ_CHECK(cd.propose(13u, 8u, blk) == 8u);
+  cd.observe_result(0u);
+  for (int i = 0; i < 4; ++i) {
+    SQ_CHECK(cd.propose(13u, 8u, blk) == 0u);
+  }
+  SQ_CHECK(cd.propose(13u, 8u, blk) == 8u);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -777,6 +849,9 @@ int main(int argc, char** argv) {
   test_dflash2_taps_and_conf_policy();
   test_sparkqwen_dynamic_discovery_and_alias(argv[0]);
   test_ple_table_move_and_swap();
+  test_prefix_ckpt_warm_and_replay();
+  test_hot_vocab_49k();
+  test_dual_sam_copy_drafter();
   std::printf("ALL SPARKQWEN UNIT TESTS PASSED\n");
   return 0;
 }

@@ -11,6 +11,7 @@
 #include <sstream>
 #include <unordered_map>
 
+#include "copy_drafter.hpp"
 #include "glitter/format.hpp"
 #include "glitter/prefix_ckpt_plan.hpp"
 #include "glitter/sampling_penalties.hpp"
@@ -42,12 +43,25 @@ struct BumpAlloc {
 };
 
 #if GLITTER_HAS_CUDA
-struct DecodeStepHostPinned {
+struct DecodeStepHeader {
   std::uint32_t tok_ids[Qwen4DFlash2Drafter::kBlockSize];
   std::uint32_t step_pos[2];
   std::uint32_t suppress_tok;
   std::uint32_t gdn_pending_commit;
   std::uint32_t ple_row_ids[Qwen4DFlash2Drafter::kBlockSize * 32u];
+};
+static_assert(offsetof(DecodeStepHeader, tok_ids) == 0u);
+static_assert(offsetof(DecodeStepHeader, step_pos) ==
+              Qwen4DFlash2Drafter::kBlockSize * sizeof(std::uint32_t));
+static_assert(offsetof(DecodeStepHeader, suppress_tok) ==
+              (Qwen4DFlash2Drafter::kBlockSize + 2u) * sizeof(std::uint32_t));
+static_assert(offsetof(DecodeStepHeader, gdn_pending_commit) ==
+              (Qwen4DFlash2Drafter::kBlockSize + 3u) * sizeof(std::uint32_t));
+static_assert(offsetof(DecodeStepHeader, ple_row_ids) ==
+              (Qwen4DFlash2Drafter::kBlockSize + 4u) * sizeof(std::uint32_t));
+
+struct DecodeStepHostPinned {
+  DecodeStepHeader hdr;
   TopKEntry topk_out[Qwen4DFlash2Drafter::kBlockSize * 64u];
 };
 #endif
@@ -118,9 +132,9 @@ std::uint32_t SparkQwenEngine::DFlashConfPolicy::choose_verify_k(
       0.12f, 0.16f, 0.25f, 0.35f, 0.42f, 0.48f, 0.55f, 0.62f, 0.68f, 0.76f, 0.95f};
   static constexpr float kPriorW = 8.0f;
   static constexpr float kPoolW = 8.0f;
-  // Measured GB10 total step time (propose + 40L graphed target verify(K) + QSA ctx scaling)
-  static constexpr float kBaseMs[9] = {0.0f, 17.6f, 24.0f, 25.0f, 26.0f, 27.1f, 28.2f, 29.2f, 30.2f};
-  static constexpr float kCtx12kMs[9] = {0.0f, 1.5f, 1.8f, 2.1f, 2.4f, 2.7f, 3.0f, 3.3f, 3.6f};
+  // Measured GB10 total step time (propose + 40L graphed target verify(K) + TC GQA=8 QSA scaling)
+  static constexpr float kBaseMs[9] = {0.0f, 16.1f, 20.3f, 21.9f, 23.2f, 24.6f, 25.9f, 26.9f, 28.2f};
+  static constexpr float kCtx12kMs[9] = {0.0f, 0.50f, 0.45f, 0.70f, 0.90f, 1.30f, 1.30f, 1.75f, 1.65f};
 
   const std::uint32_t hi = std::clamp(max_k, 2u, Qwen4DFlash2Drafter::kBlockSize);
   ++steps;
@@ -237,6 +251,16 @@ void SparkQwenEngine::free_all() {
     cudaFree(d_hc_up_wt_slab_);
     d_hc_up_wt_slab_ = nullptr;
   }
+  if (d_hc_fp8_slab_) {
+    cudaFree(d_hc_fp8_slab_);
+    d_hc_fp8_slab_ = nullptr;
+  }
+  if (d_lm_head_q2_slab_) {
+    cudaFree(d_lm_head_q2_slab_);
+    d_lm_head_q2_slab_ = nullptr;
+  }
+  d_lm_head_q2_codes_ = nullptr;
+  d_lm_head_q2_scales_ = nullptr;
   if (d_identity_block_table_) {
     cudaFree(d_identity_block_table_);
     d_identity_block_table_ = nullptr;
@@ -248,6 +272,12 @@ void SparkQwenEngine::free_all() {
   ple_bin_path_.clear();
   loaded_ = false;
   use_mxfp8_w8a8_ = false;
+  use_hc_fp8_ = false;
+  use_prefill_hc_mx8_ = false;
+  use_prefill_hc_bf16_hw_ = false;
+  use_qsa_prefill_fp8_ = false;
+  use_gdn_h_bf16_ = false;
+  use_q2_lm_head_ = false;
   cuda_graphs_enabled_ = false;
 }
 
@@ -299,7 +329,8 @@ bool SparkQwenEngine::alloc_bank(KvBank& bank, std::uint32_t max_ctx, std::size_
 
   const std::size_t gdn_h_elems = static_cast<std::size_t>(cfg_.linear_num_value_heads) *
                                   cfg_.linear_head_dim * cfg_.linear_head_dim;
-  const std::size_t gdn_h_bytes = align256(gdn_h_elems * sizeof(float));
+  const std::size_t gdn_h_bytes =
+      align256(gdn_h_elems * (use_gdn_h_bf16_ ? sizeof(std::uint16_t) : sizeof(float)));
   const std::size_t conv_dim =
       2ull * cfg_.linear_num_key_heads * cfg_.linear_head_dim +
       static_cast<std::size_t>(cfg_.linear_num_value_heads) * cfg_.linear_head_dim;
@@ -321,7 +352,7 @@ bool SparkQwenEngine::alloc_bank(KvBank& bank, std::uint32_t max_ctx, std::size_
   bank.d_gdn_h.resize(num_gdn_layers_, nullptr);
   bank.d_gdn_conv.resize(num_gdn_layers_, nullptr);
   for (std::uint32_t g = 0; g < num_gdn_layers_; ++g) {
-    bank.d_gdn_h[g] = reinterpret_cast<float*>(cur);
+    bank.d_gdn_h[g] = static_cast<void*>(cur);
     cur += gdn_h_bytes;
     bank.d_gdn_conv[g] = reinterpret_cast<float*>(cur);
     cur += gdn_conv_bytes;
@@ -366,10 +397,14 @@ bool SparkQwenEngine::alloc_scratch(std::string* err_out) {
   d_gdn_verify_stage_gb_.resize(num_gdn_layers_, nullptr);
 
   auto layout = [&](BumpAlloc& ba) {
+    d_decode_hdr_ = ba.alloc(sizeof(DecodeStepHeader));
+    auto* dh = static_cast<std::uint32_t*>(d_decode_hdr_);
+    d_decode_tok_ids_ = dh;
+    d_step_pos_ = dh ? (dh + Kmax) : nullptr;
+    d_step_suppress_ = dh ? (dh + Kmax + 2u) : nullptr;
+    d_gdn_pending_commit_ = dh ? (dh + Kmax + 3u) : nullptr;
+    d_decode_ple_row_ids_ = dh ? (dh + Kmax + 4u) : nullptr;
     d_tok_ids_ = ba.alloc_t<std::uint32_t>(T);
-    d_step_pos_ = ba.alloc_t<std::uint32_t>(4u);
-    d_step_suppress_ = ba.alloc_t<std::uint32_t>(4u);
-    d_gdn_pending_commit_ = ba.alloc_t<std::uint32_t>(4u);
     d_vis_map_ = ba.alloc_t<std::int32_t>(T);
     d_mrope_t_ = ba.alloc_t<std::uint32_t>(T);
     d_mrope_h_ = ba.alloc_t<std::uint32_t>(T);
@@ -377,8 +412,23 @@ bool SparkQwenEngine::alloc_scratch(std::string* err_out) {
 
     d_embed_bf16_ = ba.alloc(static_cast<std::size_t>(T) * H * 2u);
     d_highway_f32_ = ba.alloc_t<float>(static_cast<std::size_t>(T) * hc_dim);
-    d_hc_normed_f32_ = ba.alloc_t<float>(static_cast<std::size_t>(T) * hc_dim);
-    d_hc_low_f32_ = ba.alloc_t<float>(static_cast<std::size_t>(T) * R);
+    const std::size_t hc_normed_mx_q_bytes = align256(static_cast<std::size_t>(T) * hc_dim);
+    const std::size_t hc_normed_mx_sf_bytes = align256(mxfp8_lt_scale_bytes(T, hc_dim));
+    const std::size_t hc_hw_bf16_bytes = align256(static_cast<std::size_t>(T) * hc_dim * 2u);
+    const std::size_t hc_normed_bytes = std::max<std::size_t>(
+        static_cast<std::size_t>(T) * hc_dim * sizeof(float),
+        hc_normed_mx_q_bytes + hc_normed_mx_sf_bytes + hc_hw_bf16_bytes);
+    d_hc_normed_f32_ = static_cast<float*>(ba.alloc(hc_normed_bytes));
+    auto* hc_nb = reinterpret_cast<std::uint8_t*>(d_hc_normed_f32_);
+    d_hc_normed_mx_q_ = hc_nb;
+    d_hc_normed_mx_sf_ = hc_nb ? (hc_nb + hc_normed_mx_q_bytes) : nullptr;
+    d_highway_bf16_ = hc_nb ? (hc_nb + hc_normed_mx_q_bytes + hc_normed_mx_sf_bytes) : nullptr;
+    const std::size_t hc_low_bytes = std::max<std::size_t>(
+        static_cast<std::size_t>(T) * R * sizeof(float),
+        align256(static_cast<std::size_t>(T) * R * 2u) +
+            align256(static_cast<std::size_t>(T) * R) +
+            static_cast<std::size_t>(T) * sizeof(float));
+    d_hc_low_f32_ = static_cast<float*>(ba.alloc(hc_low_bytes));
     d_hc_up_wt_bf16_ = ba.alloc(static_cast<std::size_t>(hc_dim) * R * 2u);
     d_hc_inj_pre_bf16_ = ba.alloc(static_cast<std::size_t>(T) * cfg_.hc_count * 2u);
     d_hc_inj_f32_ = ba.alloc_t<float>(static_cast<std::size_t>(T) * cfg_.hc_count);
@@ -424,6 +474,12 @@ bool SparkQwenEngine::alloc_scratch(std::string* err_out) {
         ba.alloc_t<float>(static_cast<std::size_t>(T) * 2u * cfg_.linear_num_value_heads);
     d_gdn_beta_f32_ =
         ba.alloc_t<float>(static_cast<std::size_t>(T) * cfg_.linear_num_value_heads);
+    if (use_gdn_h_bf16_) {
+      d_gdn_h_f32_tmp_ = ba.alloc_t<float>(static_cast<std::size_t>(cfg_.linear_num_value_heads) *
+                                           cfg_.linear_head_dim * cfg_.linear_head_dim);
+    } else {
+      d_gdn_h_f32_tmp_ = nullptr;
+    }
     for (std::uint32_t g = 0; g < num_gdn_layers_; ++g) {
       d_gdn_verify_stage_qkv_[g] = ba.alloc(static_cast<std::size_t>(Kmax) * conv_dim * 2u);
       d_gdn_verify_stage_gb_[g] =
@@ -441,12 +497,19 @@ bool SparkQwenEngine::alloc_scratch(std::string* err_out) {
         ba.alloc(static_cast<std::size_t>(T) * (cfg_.index_n_heads + 1u) * cfg_.index_head_dim * 2u);
     d_qsa_idx_q_f32_ =
         ba.alloc_t<float>(static_cast<std::size_t>(T) * cfg_.index_n_heads * cfg_.index_head_dim);
-    d_qsa_scores_f32_ =
-        ba.alloc_t<float>(static_cast<std::size_t>(T) * max_blocks_aligned);
+    const std::size_t splitk_partials_floats =
+        static_cast<std::size_t>(Kmax) * cfg_.num_attention_heads * 8u * (cfg_.attn_head_dim + 4u);
+    d_qsa_scores_f32_ = ba.alloc_t<float>(std::max<std::size_t>(
+        static_cast<std::size_t>(T) * max_blocks_aligned, splitk_partials_floats));
     const std::size_t sel_ints = std::max<std::size_t>(
         static_cast<std::size_t>(T) * block_topk,
         static_cast<std::size_t>(Kmax) * (block_topk * cfg_.index_ratio + cfg_.index_ratio));
     d_qsa_sel_i32_ = ba.alloc_t<int>(sel_ints);
+    if (use_qsa_prefill_fp8_) {
+      d_qsa_fp8_shadow_ = ba.alloc(qsa_fp8_shadow_bytes(cfg_.max_ctx, cfg_.num_key_value_heads));
+    } else {
+      d_qsa_fp8_shadow_ = nullptr;
+    }
 
     // MoE scratch
     d_router_logits_f32_ = ba.alloc_t<float>(static_cast<std::size_t>(T) * cfg_.num_experts);
@@ -475,8 +538,11 @@ bool SparkQwenEngine::alloc_scratch(std::string* err_out) {
     d_dflash_taps_ =
         ba.alloc(static_cast<std::size_t>(T) * Qwen4DFlash2Drafter::kNumTaps * H * 2u);
 
-    // Shared logits `[8, vocab]` BF16 (used by target decode/verify AND DFlash2 propose!) + Top-K
+    // Shared logits `[8, vocab]` BF16 (used by target decode/verify AND DFlash2 propose!) + Q2 + Top-K
     d_logits_bf16_ = ba.alloc(static_cast<std::size_t>(Kmax) * cfg_.vocab_size * 2u);
+    d_q2_row_max_ = ba.alloc_t<int>(16u);
+    d_q2_cand_count_ = ba.alloc_t<std::uint32_t>(32u);
+    d_q2_cand_ids_ = ba.alloc_t<std::uint32_t>(16u * kLmHeadQ2CandStride);
     d_topk_scratch_ = ba.alloc_t<TopKEntry>(static_cast<std::size_t>(Kmax) * 64ull * 64ull);
     d_topk_out_ = ba.alloc_t<TopKEntry>(static_cast<std::size_t>(Kmax) * 64ull);
   };
@@ -502,14 +568,24 @@ bool SparkQwenEngine::alloc_scratch(std::string* err_out) {
   }
   (void)cudaMallocHost(&h_step_pinned_, sizeof(DecodeStepHostPinned));
 
-  // Pre-build per-bank GDN commit descriptor arrays (`launch_gdn_commit_layers` 1-launch commit).
+  // Pre-build per-bank GDN commit & QSA pool descriptor arrays (1-launch batched ops!).
   for (int b = 0; b < kMaxKvBanks; ++b) {
     if (!has_bank(b)) continue;
     auto& bank = banks_[b];
     bank.gdn_commit_descs.clear();
     bank.gdn_commit_descs.reserve(num_gdn_layers_);
+    bank.qsa_pool_descs.clear();
+    bank.qsa_pool_descs.reserve(num_qsa_layers_);
     for (std::uint32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
-      if (layers_[i].is_full_attn) continue;
+      if (layers_[i].is_full_attn) {
+        const std::uint32_t a = layers_[i].sub_idx;
+        QsaPoolLayerDesc qd{};
+        qd.k_norm_w = layers_[i].qsa_idx_k_norm;
+        qd.raw_k_cache = bank.d_idx_raw_k[a];
+        qd.block_keys_cache = bank.d_idx_block_keys[a];
+        bank.qsa_pool_descs.push_back(qd);
+        continue;
+      }
       const std::uint32_t g = layers_[i].sub_idx;
       GdnCommitLayerDesc d{};
       d.h = bank.d_gdn_h[g];
@@ -998,6 +1074,13 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
           unique_nk.push_back(nk);
         }
       }
+      // Also pre-tune Wave 2E mHC prefill down GEMM `(rank, hc_dim)`!
+      if ((hc_dim % 32u == 0u) && (cfg_.hc_lowrank % 32u == 0u)) {
+        const std::pair<std::uint32_t, std::uint32_t> hc_dn_nk{cfg_.hc_lowrank, hc_dim};
+        if (std::find(unique_nk.begin(), unique_nk.end(), hc_dn_nk) == unique_nk.end()) {
+          unique_nk.push_back(hc_dn_nk);
+        }
+      }
       prepare_cublaslt_mxfp8_shapes(unique_nk.data(), unique_nk.size(), cfg_.prefill_chunk,
                                     nullptr);
     } else {
@@ -1019,9 +1102,20 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
     prepare_cublaslt_bf16_shapes(bf16_nk, 3u, f32_nk, 2u, cfg_.prefill_chunk, nullptr);
   }
 
-  // One-time load-time transpose of every layer's mHC `up_t` [rank, hc*H] -> `up_wt` [hc*H, rank]
-  // (~320 MiB total, eliminates all 80 `hc_transpose_bf16` launches & 640 MB DRAM traffic/chunk!).
-  {
+  const char* hc_fp8_env = std::getenv("GLITTER_SPARKQWEN_HC_FP8");
+  const bool want_hc_fp8 =
+      !(hc_fp8_env && std::strcmp(hc_fp8_env, "0") == 0) && (cfg_.hc_count == 4u) &&
+      (H % 32u == 0u) && (cfg_.hc_lowrank % 16u == 0u) && (hc_dim % 128u == 0u);
+  const char* pf_hc_mx8_env = std::getenv("GLITTER_SPARKQWEN_PREFILL_HC_MX8");
+  const bool want_pf_hc_mx8 =
+      use_mxfp8_w8a8_ && !(pf_hc_mx8_env && std::strcmp(pf_hc_mx8_env, "0") == 0) &&
+      (cfg_.hc_count == 4u) && (H == 2048u) && (cfg_.hc_lowrank % 64u == 0u);
+  const char* pf_hc_bf16_env = std::getenv("GLITTER_SPARKQWEN_PREFILL_HC_BF16_HW");
+  const bool want_pf_hc_bf16_hw =
+      want_pf_hc_mx8 && !(pf_hc_bf16_env && std::strcmp(pf_hc_bf16_env, "0") == 0);
+
+  // Only allocate 320 MiB BF16 pre-transposed up_wt slab when Wave 2E MXFP8 prefill is disabled.
+  if (!want_pf_hc_mx8) {
     const std::size_t one_wt = align256(static_cast<std::size_t>(hc_dim) * cfg_.hc_lowrank * 2u);
     const std::size_t total_wt = static_cast<std::size_t>(2u * cfg_.num_hidden_layers) * one_wt;
     if (cudaMalloc(&d_hc_up_wt_slab_, total_wt) == cudaSuccess) {
@@ -1047,6 +1141,14 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
     if (err_out) *err_out = "SparkQwen failed allocating QSA identity block table";
     return false;
   }
+  const char* qsa_pf_fp8_env = std::getenv("GLITTER_SPARKQWEN_QSA_PREFILL_FP8");
+  use_qsa_prefill_fp8_ = !(qsa_pf_fp8_env && std::strcmp(qsa_pf_fp8_env, "0") == 0) &&
+                         (cfg_.attn_head_dim == 256u) && (cfg_.index_ratio == 4u) &&
+                         (cfg_.num_key_value_heads > 0u) &&
+                         (cfg_.num_attention_heads % cfg_.num_key_value_heads == 0u) &&
+                         (cfg_.num_attention_heads / cfg_.num_key_value_heads <= 16u);
+  const char* gdn_bf16_env = std::getenv("GLITTER_SPARKQWEN_GDN_H_BF16");
+  use_gdn_h_bf16_ = !(gdn_bf16_env && std::strcmp(gdn_bf16_env, "0") == 0);
   const char* graph_env = std::getenv("GLITTER_SPARKQWEN_GRAPHS");
   const char* prof_env = std::getenv("GLITTER_SPARKQWEN_PROFILE");
   const bool prof_on = (prof_env && std::strcmp(prof_env, "1") == 0);
@@ -1066,11 +1168,119 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
   // 6. Allocate reusable GPU scratch arena + zero-copy mapped PLE staging + GDN commit descriptors.
   if (!alloc_scratch(err_out)) return false;
 
+#if GLITTER_HAS_CUDA
+  // 6b. One-time load-time quantization of mHC FP8 decode weights (81 sites) & Wave 2E MXFP8/FP8
+  // prefill weights (80 layer sites) into a single contiguous 256B-aligned slab!
+  if (want_hc_fp8 || want_pf_hc_mx8) {
+    const std::size_t r = cfg_.hc_lowrank;
+    const std::size_t sz_dn_fp8 = align256(r * hc_dim);
+    const std::size_t sz_dn_s = align256(r * (hc_dim / 32u) * sizeof(std::uint16_t));
+    const std::size_t sz_up_fp8 = align256(r * hc_dim);
+    const std::size_t sz_up_s = align256((H / 32u) * r * sizeof(float));
+    const std::size_t one_dec = sz_dn_fp8 + sz_dn_s + sz_up_fp8 + sz_up_s;
+
+    const std::size_t sz_dn_mx = align256(r * hc_dim);
+    const std::size_t sz_dn_sf = align256(mxfp8_lt_scale_bytes(cfg_.hc_lowrank, hc_dim));
+    const std::size_t sz_up_wt_fp8 = align256(static_cast<std::size_t>(hc_dim) * r);
+    const std::size_t sz_up_wt_sc = align256(static_cast<std::size_t>(hc_dim) * sizeof(float));
+    const std::size_t one_pf = sz_dn_mx + sz_dn_sf + sz_up_wt_fp8 + sz_up_wt_sc;
+
+    const std::size_t n_dec_sites = want_hc_fp8 ? (2u * cfg_.num_hidden_layers + 1u) : 0u;
+    const std::size_t n_pf_sites = want_pf_hc_mx8 ? (2u * cfg_.num_hidden_layers) : 0u;
+    const std::size_t total_hc_fp8 = n_dec_sites * one_dec + n_pf_sites * one_pf;
+    if (total_hc_fp8 > 0 && cudaMalloc(&d_hc_fp8_slab_, total_hc_fp8) == cudaSuccess) {
+      auto* cur = static_cast<std::uint8_t*>(d_hc_fp8_slab_);
+      auto quant_dec_site = [&](HcWeights& hw) {
+        auto* dn_fp8 = cur;
+        cur += sz_dn_fp8;
+        auto* dn_s = reinterpret_cast<std::uint16_t*>(cur);
+        cur += sz_dn_s;
+        auto* up_fp8 = cur;
+        cur += sz_up_fp8;
+        auto* up_s = reinterpret_cast<float*>(cur);
+        cur += sz_up_s;
+        launch_hc_quant_decode_fp8(hw.down, hw.up_t, dn_fp8, dn_s, up_fp8, up_s, H, cfg_.hc_count,
+                                   cfg_.hc_lowrank, nullptr);
+        hw.fp8.down_fp8 = dn_fp8;
+        hw.fp8.down_s = dn_s;
+        hw.fp8.up_fp8 = up_fp8;
+        hw.fp8.up_s = up_s;
+      };
+      auto quant_pf_site = [&](HcWeights& hw) {
+        auto* dn_mx = cur;
+        cur += sz_dn_mx;
+        auto* dn_sf = cur;
+        cur += sz_dn_sf;
+        auto* up_wt_fp8 = cur;
+        cur += sz_up_wt_fp8;
+        auto* up_wt_sc = reinterpret_cast<float*>(cur);
+        cur += sz_up_wt_sc;
+        launch_hc_quant_prefill_mx8(hw.down, hw.up_t, d_hc_up_wt_bf16_, dn_mx, dn_sf, up_wt_fp8,
+                                    up_wt_sc, H, cfg_.hc_count, cfg_.hc_lowrank, nullptr);
+        hw.fp8.down_mx_w = dn_mx;
+        hw.fp8.down_mx_sf = dn_sf;
+        hw.fp8.up_wt_fp8 = up_wt_fp8;
+        hw.fp8.up_wt_scale = up_wt_sc;
+      };
+      if (want_hc_fp8) {
+        for (std::uint32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
+          quant_dec_site(layers_[i].attn_hc);
+          quant_dec_site(layers_[i].mlp_hc);
+        }
+        quant_dec_site(hc_head_);
+        use_hc_fp8_ = true;
+      }
+      if (want_pf_hc_mx8) {
+        for (std::uint32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
+          quant_pf_site(layers_[i].attn_hc);
+          quant_pf_site(layers_[i].mlp_hc);
+        }
+        use_prefill_hc_mx8_ = true;
+        use_prefill_hc_bf16_hw_ = want_pf_hc_bf16_hw;
+      }
+      cudaDeviceSynchronize();
+    }
+  }
+
+  // 6c. Q2-screened + exact target LM head (~182 MiB, ~0.75 ms flat for M=1..16 vs ~2.05 ms FP8).
+  const bool want_q2_lm_head = []() {
+    const char* env = std::getenv("GLITTER_SPARKQWEN_Q2_LMHEAD");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  if (want_q2_lm_head && d_lm_head_w_ != nullptr && (cfg_.hidden_size % 512u == 0u) &&
+      cfg_.hidden_size <= 2560u) {
+    const std::size_t codes_b = align256(lm_head_q2_codes_bytes(cfg_.vocab_size, cfg_.hidden_size));
+    const std::size_t scales_b =
+        align256(lm_head_q2_scales_bytes(cfg_.vocab_size, cfg_.hidden_size));
+    if (cudaMalloc(&d_lm_head_q2_slab_, codes_b + scales_b) == cudaSuccess) {
+      auto* qb = static_cast<std::uint8_t*>(d_lm_head_q2_slab_);
+      d_lm_head_q2_codes_ = reinterpret_cast<std::uint32_t*>(qb);
+      d_lm_head_q2_scales_ = qb + codes_b;
+      launch_lm_head_q2_quantize(d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
+                                 d_lm_head_q2_codes_, d_lm_head_q2_scales_, cfg_.vocab_size,
+                                 cfg_.hidden_size, nullptr);
+      cudaDeviceSynchronize();
+      use_q2_lm_head_ = true;
+    }
+  }
+#endif
+
   // 7. Optional DFlash2 speculative drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`).
   if (!dflash2_path.empty()) {
     std::string df_err;
     if (!dflash2_.load(dflash2_path, kv_bank_count(), cfg_.vocab_size, &df_err)) {
       std::fprintf(stderr, "[glitter-sparkqwen] WARNING: DFlash2 disabled (%s)\n", df_err.c_str());
+    } else {
+#if GLITTER_HAS_CUDA
+      std::string hot_err;
+      if (!dflash2_.build_hot_lm_head(d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
+                                      cfg_.vocab_size, cfg_.hidden_size, nullptr, &hot_err,
+                                      use_q2_lm_head_)) {
+        std::fprintf(stderr,
+                     "[glitter-sparkqwen] WARNING: DFlash2 hot-49K LM head fallback (%s)\n",
+                     hot_err.c_str());
+      }
+#endif
     }
   }
 
@@ -1080,13 +1290,17 @@ bool SparkQwenEngine::load(const std::string& glit_path, const std::string& toke
     h_ple_gather_.clear();
   }
   loaded_ = true;
+  const char* lm_head_mode = lm_head_is_fp8_ ? (use_q2_lm_head_ ? "fp8+q2" : "fp8")
+                                             : (use_q2_lm_head_ ? "bf16+q2" : "bf16");
   std::fprintf(
       stderr,
       "[glitter-sparkqwen] Loaded Qwen4-35B-A3B (vision=%s, dflash2=%s, w8a8_prefill=%s, "
-      "lm_head=%s, ple=%s, graphs=%s, banks=%d)\n",
+      "hc_fp8=%s, pf_hc=%s, qsa_pf=%s, gdn_h=%s, lm_head=%s, ple=%s, graphs=%s, banks=%d)\n",
       vision_.loaded() ? "on" : "off", dflash2_.loaded() ? "on" : "off",
-      use_mxfp8_w8a8_ ? "on" : "bf16", lm_head_is_fp8_ ? "fp8" : "bf16", ple_mode_str(),
-      cuda_graphs_enabled_ ? "on" : "off", kv_bank_count());
+      use_mxfp8_w8a8_ ? "on" : "bf16", use_hc_fp8_ ? "on" : "bf16",
+      use_prefill_hc_mx8_ ? (use_prefill_hc_bf16_hw_ ? "mx8+bf16hw" : "mx8") : "bf16",
+      use_qsa_prefill_fp8_ ? "fp8" : "bf16", use_gdn_h_bf16_ ? "bf16" : "fp32", lm_head_mode,
+      ple_mode_str(), cuda_graphs_enabled_ ? "on" : "off", kv_bank_count());
   return true;
 }
 
@@ -1097,6 +1311,8 @@ void SparkQwenEngine::reset_cache(void* stream) {
       ck.tokens.clear();
       ck.image_spans.clear();
       ck.rope_delta = 0;
+      ck.has_cached_topk = false;
+      ck.cached_suppress_tok = 0xFFFFFFFFu;
     }
     bank.next_ring_ckpt = 2;
     dflash2_.reset_bank(b);
@@ -1255,6 +1471,9 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
 
   const bool use_w8a8 = use_mxfp8_w8a8_ && (count > 32u) && (H % 32u == 0u);
   const bool use_prefill_seam = (count > 32u) && (hc == 4u) && (H == 2048u);
+  const bool use_prefill_mx8 =
+      use_prefill_hc_mx8_ && use_w8a8 && use_prefill_seam && (R % 64u == 0u);
+  const bool want_bf16_hw = use_prefill_mx8 && use_prefill_hc_bf16_hw_;
 
   static const bool profile_prefill_env = []() {
     const char* pe = std::getenv("GLITTER_SPARKQWEN_PROFILE");
@@ -1360,8 +1579,14 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
                                       h_ple_gather_.data());
   }
 
-  // 2. 40 Transformer layers with fused prefill mHC seams + native W8A8 MXFP8 GEMMs.
+  static const bool allow_last_layer_crop = []() {
+    const char* e = std::getenv("GLITTER_SPARKQWEN_LAST_LAYER_CROP");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
+  // 2. 40 Transformer layers with fused prefill mHC seams + Wave 2E MXFP8/FP8 + W8A8 GEMMs.
   bool attn_staged = false;
+  bool hw_is_bf16 = false;
+  bool cropped_last_row = false;
   for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
     if (l == cfg_.ple_layer_id && ple_table_.ready()) {
       pf_beg();
@@ -1398,14 +1623,17 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
     }
 
     const auto& L = layers_[l];
+    void* hw_ptr = hw_is_bf16 ? d_highway_bf16_ : static_cast<void*>(d_highway_f32_);
 
     // 2a. Attention mHC pre-collapse (+ fused MXFP8 quantize directly in W8A8 prefill!).
     pf_beg();
-    launch_hc_pre_collapse(d_highway_f32_, L.attn_hc.hc_norm, L.attn_hc.down, L.attn_hc.up_t,
+    launch_hc_pre_collapse(hw_ptr, L.attn_hc.hc_norm, L.attn_hc.down, L.attn_hc.up_t,
                            L.attn_hc.inject, d_hidden_bf16_, d_hc_inj_f32_, d_hc_normed_f32_,
                            d_hc_low_f32_, d_hc_up_wt_bf16_, d_hc_inj_pre_bf16_, count, H, hc, R,
                            cfg_.rms_norm_eps, stream, attn_staged, use_w8a8 ? d_act_mx_q_ : nullptr,
-                           use_w8a8 ? d_act_mx_sf_ : nullptr, L.attn_hc.up_wt);
+                           use_w8a8 ? d_act_mx_sf_ : nullptr, L.attn_hc.up_wt, &L.attn_hc.fp8,
+                           hw_is_bf16, use_prefill_mx8 ? d_hc_normed_mx_q_ : nullptr,
+                           use_prefill_mx8 ? d_hc_normed_mx_sf_ : nullptr);
 
     // DFlash2 5-tap capture: next-layer `attn_hc` pre-collapse at layers [20, 24, 28, 32, 36].
     if (capture_taps) {
@@ -1437,7 +1665,7 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
       pf_end(kPfGdnP);
       if (count == 1u) {
         pf_beg();
-        launch_gdn_decode_fused(bank.d_gdn_h[L.sub_idx], bank.d_gdn_conv[L.sub_idx],
+        launch_gdn_decode_fused(bank.d_gdn_h[L.sub_idx], use_gdn_h_bf16_, bank.d_gdn_conv[L.sub_idx],
                                 d_gdn_qkv_bf16_, L.gdn_conv1d, d_hidden_bf16_, L.gdn_ba_w,
                                 L.gdn_a_log, L.gdn_dt_bias, d_gdn_gate_f32_, d_gdn_beta_f32_,
                                 d_gdn_z_bf16_, L.gdn_norm, d_gdn_out_bf16_,
@@ -1450,13 +1678,13 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
       } else {
         const bool fuse_gdn_mx = use_w8a8 && L.gdn_out.is_mxfp8() && (L.gdn_out.s_lt != nullptr);
         pf_beg();
-        launch_gdn_prefill(bank.d_gdn_h[L.sub_idx], bank.d_gdn_conv[L.sub_idx], d_gdn_qkv_bf16_,
-                           d_gdn_qkv_conv_bf16_, L.gdn_conv1d, d_hidden_bf16_, L.gdn_ba_w,
-                           d_gdn_ba_raw_f32_, L.gdn_a_log, L.gdn_dt_bias, d_gdn_gate_f32_,
-                           d_gdn_beta_f32_, d_gdn_z_bf16_, L.gdn_norm, d_gdn_raw_out_bf16_,
-                           d_gdn_out_bf16_, count, cfg_.linear_num_key_heads,
-                           cfg_.linear_num_value_heads, H, cfg_.linear_head_dim,
-                           cfg_.linear_conv_kernel, cfg_.rms_norm_eps, stream,
+        launch_gdn_prefill(bank.d_gdn_h[L.sub_idx], use_gdn_h_bf16_, d_gdn_h_f32_tmp_,
+                           bank.d_gdn_conv[L.sub_idx], d_gdn_qkv_bf16_, d_gdn_qkv_conv_bf16_,
+                           L.gdn_conv1d, d_hidden_bf16_, L.gdn_ba_w, d_gdn_ba_raw_f32_,
+                           L.gdn_a_log, L.gdn_dt_bias, d_gdn_gate_f32_, d_gdn_beta_f32_,
+                           d_gdn_z_bf16_, L.gdn_norm, d_gdn_raw_out_bf16_, d_gdn_out_bf16_, count,
+                           cfg_.linear_num_key_heads, cfg_.linear_num_value_heads, H,
+                           cfg_.linear_head_dim, cfg_.linear_conv_kernel, cfg_.rms_norm_eps, stream,
                            fuse_gdn_mx ? d_act_mx_q_ : nullptr,
                            fuse_gdn_mx ? d_act_mx_sf_ : nullptr);
         pf_end(kPfGdnC);
@@ -1499,6 +1727,93 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
                                 cfg_.index_head_dim, cfg_.index_rotary_dim, cfg_.index_ratio,
                                 cfg_.rope_theta, cfg_.rms_norm_eps, stream);
 
+      // Last-layer prefill crop (after llama.cpp #33734, MIT): once layer 39's QSA KV cache and
+      // indexer cache are written for all `count` tokens, non-final chunks skip attention/o/mHC/MoE
+      // entirely, and the final chunk only computes row `count - 1` (needed for next-token logits)!
+      const bool last_layer_crop = allow_last_layer_crop && (l + 1u == cfg_.num_hidden_layers) &&
+                                   (count > 1u) &&
+                                   (Qwen4DFlash2Drafter::tap_slot_for_next_layer(l) < 0);
+      if (last_layer_crop) {
+        if (!compute_logits) {
+          pf_end(kPfQsaC);
+          break;
+        }
+        const std::uint32_t last = count - 1u;
+        const auto* q_last = static_cast<const unsigned char*>(d_qsa_q_bf16_) +
+                             static_cast<std::size_t>(last) * q_dim * 2u;
+        const auto* g_last = static_cast<const unsigned char*>(d_qsa_gate_bf16_) +
+                             static_cast<std::size_t>(last) * q_dim * 2u;
+        const auto* iqk_last = static_cast<const unsigned char*>(d_qsa_idx_qk_bf16_) +
+                               static_cast<std::size_t>(last) * idx_qk_dim * 2u;
+        launch_qsa_attention_and_gate(
+            q_last, g_last, bank.d_k_cache[a], bank.d_v_cache[a], d_identity_block_table_,
+            iqk_last, L.qsa_idx_q_norm, bank.d_idx_block_keys[a], d_qsa_idx_q_f32_,
+            d_qsa_scores_f32_, d_qsa_sel_i32_, d_qsa_attn_bf16_, 1u, start_pos + last,
+            cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
+            cfg_.index_n_heads, cfg_.index_head_dim, cfg_.index_rotary_dim, cfg_.index_ratio,
+            block_topk, kKvBlockSize, cfg_.rope_theta, cfg_.rms_norm_eps, stream);
+        pf_end(kPfQsaC);
+
+        pf_beg();
+        run_linear(L.qsa_o, d_qsa_attn_bf16_, d_block_out_bf16_, 1u, H, q_dim, stream);
+        pf_end(kPfQsaP);
+
+        pf_beg();
+        if (hw_is_bf16) {
+          const void* last_bf16 = static_cast<const unsigned char*>(d_highway_bf16_) +
+                                  static_cast<std::size_t>(last) * hc_dim * 2u;
+          launch_hc_bf16_to_f32(last_bf16, d_highway_f32_, hc_dim, stream);
+          hw_is_bf16 = false;
+        } else {
+          cudaMemcpyAsync(d_highway_f32_, d_highway_f32_ + static_cast<std::size_t>(last) * hc_dim,
+                          static_cast<std::size_t>(hc_dim) * sizeof(float),
+                          cudaMemcpyDeviceToDevice, cu);
+        }
+        cudaMemcpyAsync(d_hc_inj_f32_, d_hc_inj_f32_ + static_cast<std::size_t>(last) * hc,
+                        static_cast<std::size_t>(hc) * sizeof(float), cudaMemcpyDeviceToDevice, cu);
+        launch_hc_post_stage_vec(d_block_out_bf16_, d_highway_f32_, d_hc_inj_f32_, L.mlp_hc.hc_norm,
+                                 d_hc_normed_f32_, 1u, H, hc, cfg_.rms_norm_eps, stream);
+        launch_hc_pre_collapse(d_highway_f32_, L.mlp_hc.hc_norm, L.mlp_hc.down, L.mlp_hc.up_t,
+                               L.mlp_hc.inject, d_hidden_bf16_, d_hc_inj_f32_, d_hc_normed_f32_,
+                               d_hc_low_f32_, d_hc_up_wt_bf16_, d_hc_inj_pre_bf16_, 1u, H, hc, R,
+                               cfg_.rms_norm_eps, stream, /*already_staged=*/true, nullptr, nullptr,
+                               nullptr, &L.mlp_hc.fp8);
+        pf_end(kPfHcM);
+
+        pf_beg();
+        launch_bf16_linear_f32(d_hidden_bf16_, L.moe_router, d_router_logits_f32_, 1u,
+                               cfg_.num_experts, H, stream);
+        launch_qwen4_router_softmax_topk(d_router_logits_f32_, d_topk_ids_u32_, d_topk_weights_f32_,
+                                         1u, cfg_.num_experts, cfg_.num_experts_per_tok, stream);
+        pf_end(kPfRtr);
+
+        pf_beg();
+        if (L.sh_gate.is_mxfp8() && L.sh_up.is_mxfp8()) {
+          launch_mxfp8_swiglu_sep(d_hidden_bf16_, static_cast<const std::uint8_t*>(L.sh_gate.w),
+                                  static_cast<const std::uint8_t*>(L.sh_gate.s),
+                                  static_cast<const std::uint8_t*>(L.sh_up.w),
+                                  static_cast<const std::uint8_t*>(L.sh_up.s), d_sh_gate_bf16_, 1u,
+                                  sh_i, H, stream);
+        } else {
+          run_linear(L.sh_gate, d_hidden_bf16_, d_sh_gate_bf16_, 1u, sh_i, H, stream);
+          run_linear(L.sh_up, d_hidden_bf16_, d_sh_up_bf16_, 1u, sh_i, H, stream);
+          launch_silu_mul_bf16(d_sh_gate_bf16_, d_sh_up_bf16_, d_sh_gate_bf16_, sh_i, stream);
+        }
+        run_linear(L.sh_down, d_sh_gate_bf16_, d_sh_out_bf16_, 1u, H, sh_i, stream);
+        pf_end(kPfSh);
+
+        pf_beg();
+        launch_qwen4_moe_routed_and_blend(
+            d_hidden_bf16_, L.moe_routed, d_topk_ids_u32_, d_topk_weights_f32_, d_sh_out_bf16_,
+            L.sh_gate_w, d_block_out_bf16_, d_moe_ws_u32_, d_moe_act_buf_, d_moe_routed_bf16_,
+            d_moe_a_nvfp4_, d_moe_offsets_i32_, d_moe_sorted_tok_i32_, d_moe_tok_to_perm_i32_, 1u,
+            H, cfg_.moe_intermediate_size, cfg_.num_experts, cfg_.num_experts_per_tok, stream,
+            d_highway_f32_, d_hc_inj_f32_, hc);
+        pf_end(kPfMoe);
+        cropped_last_row = true;
+        break;
+      }
+
       const bool fuse_qsa_mx = use_w8a8 && L.qsa_o.is_mxfp8() && (L.qsa_o.s_lt != nullptr);
       launch_qsa_attention_and_gate(
           d_qsa_q_bf16_, d_qsa_gate_bf16_, bank.d_k_cache[a], bank.d_v_cache[a],
@@ -1507,7 +1822,8 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
           cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
           cfg_.index_n_heads, cfg_.index_head_dim, cfg_.index_rotary_dim, cfg_.index_ratio,
           block_topk, kKvBlockSize, cfg_.rope_theta, cfg_.rms_norm_eps, stream,
-          fuse_qsa_mx ? d_act_mx_q_ : nullptr, fuse_qsa_mx ? d_act_mx_sf_ : nullptr);
+          fuse_qsa_mx ? d_act_mx_q_ : nullptr, fuse_qsa_mx ? d_act_mx_sf_ : nullptr,
+          use_qsa_prefill_fp8_ ? d_qsa_fp8_shadow_ : nullptr);
       pf_end(kPfQsaC);
 
       pf_beg();
@@ -1519,7 +1835,13 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
     // 2c-2d. Fused Attention mHC post + MLP mHC stage + inject seam!
     pf_beg();
     bool mlp_staged = false;
-    if (use_prefill_seam) {
+    if (use_prefill_mx8) {
+      launch_hc_post_stage_inject_mx8(d_block_out_bf16_, hw_ptr, hw_is_bf16, d_hc_inj_f32_,
+                                      L.mlp_hc.hc_norm, L.mlp_hc.inject, d_hc_normed_mx_q_,
+                                      d_hc_normed_mx_sf_, d_hc_inj_f32_, count, H, hc,
+                                      cfg_.rms_norm_eps, stream);
+      mlp_staged = true;
+    } else if (use_prefill_seam) {
       launch_hc_post_stage_inject_bf16(d_block_out_bf16_, d_highway_f32_, d_hc_inj_f32_,
                                        L.mlp_hc.hc_norm, L.mlp_hc.inject, d_hc_normed_f32_,
                                        d_hc_inj_f32_, count, H, hc, cfg_.rms_norm_eps, stream);
@@ -1528,11 +1850,13 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
       launch_hc_post(d_block_out_bf16_, d_highway_f32_, d_hc_inj_f32_, count, H, hc, stream);
     }
 
-    launch_hc_pre_collapse(d_highway_f32_, L.mlp_hc.hc_norm, L.mlp_hc.down, L.mlp_hc.up_t,
+    launch_hc_pre_collapse(hw_ptr, L.mlp_hc.hc_norm, L.mlp_hc.down, L.mlp_hc.up_t,
                            L.mlp_hc.inject, d_hidden_bf16_, d_hc_inj_f32_, d_hc_normed_f32_,
                            d_hc_low_f32_, d_hc_up_wt_bf16_, d_hc_inj_pre_bf16_, count, H, hc, R,
                            cfg_.rms_norm_eps, stream, mlp_staged, use_w8a8 ? d_act_mx_q_ : nullptr,
-                           use_w8a8 ? d_act_mx_sf_ : nullptr, L.mlp_hc.up_wt);
+                           use_w8a8 ? d_act_mx_sf_ : nullptr, L.mlp_hc.up_wt, &L.mlp_hc.fp8,
+                           hw_is_bf16, use_prefill_mx8 ? d_hc_normed_mx_q_ : nullptr,
+                           use_prefill_mx8 ? d_hc_normed_mx_sf_ : nullptr);
     pf_end(kPfHcM);
 
     // 2e. MoE: router + MXFP8 shared expert + NVFP4 routed experts + blend.
@@ -1581,14 +1905,32 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
     // 2f. MLP mHC post-inject (fusing directly into next layer's attn_hc seam when eligible!).
     pf_beg();
     const bool next_is_ple = (l + 1u == cfg_.ple_layer_id && ple_table_.ready());
+    const bool switch_to_bf16_hw_here = want_bf16_hw && !hw_is_bf16 && (l >= cfg_.ple_layer_id);
     if (fuse_tc3_post) {
       attn_staged = false;
-    } else if (use_prefill_seam && (l + 1u < cfg_.num_hidden_layers) && !next_is_ple) {
+    } else if (switch_to_bf16_hw_here) {
+      launch_hc_post(d_block_out_bf16_, d_highway_f32_, d_hc_inj_f32_, count, H, hc, stream);
+      launch_hc_f32_to_bf16(d_highway_f32_, d_highway_bf16_, count * hc_dim, stream);
+      hw_is_bf16 = true;
+      attn_staged = false;
+    } else if (use_prefill_mx8 && (l + 1u < cfg_.num_hidden_layers) && !next_is_ple) {
+      const auto& NL = layers_[l + 1u];
+      launch_hc_post_stage_inject_mx8(d_block_out_bf16_, hw_ptr, hw_is_bf16, d_hc_inj_f32_,
+                                      NL.attn_hc.hc_norm, NL.attn_hc.inject, d_hc_normed_mx_q_,
+                                      d_hc_normed_mx_sf_, d_hc_inj_f32_, count, H, hc,
+                                      cfg_.rms_norm_eps, stream);
+      attn_staged = true;
+    } else if (use_prefill_seam && !use_prefill_mx8 && (l + 1u < cfg_.num_hidden_layers) &&
+               !next_is_ple) {
       const auto& NL = layers_[l + 1u];
       launch_hc_post_stage_inject_bf16(d_block_out_bf16_, d_highway_f32_, d_hc_inj_f32_,
                                        NL.attn_hc.hc_norm, NL.attn_hc.inject, d_hc_normed_f32_,
                                        d_hc_inj_f32_, count, H, hc, cfg_.rms_norm_eps, stream);
       attn_staged = true;
+    } else if (hw_is_bf16) {
+      launch_hc_post_bf16_hw(d_block_out_bf16_, d_highway_bf16_, d_hc_inj_f32_, count, H, hc,
+                             stream);
+      attn_staged = false;
     } else {
       launch_hc_post(d_block_out_bf16_, d_highway_f32_, d_hc_inj_f32_, count, H, hc, stream);
       attn_staged = false;
@@ -1599,13 +1941,30 @@ bool SparkQwenEngine::forward_chunk(const std::uint32_t* tok_ids, std::uint32_t 
   // 3. Final model-level hyper_connection_mixer (hc_head) + lm_head on the LAST token only!
   if (compute_logits) {
     pf_beg();
-    const float* last_stream =
-        d_highway_f32_ + static_cast<std::size_t>(count - 1u) * hc_dim;
+    const float* last_stream = nullptr;
+    if (cropped_last_row) {
+      last_stream = d_highway_f32_;
+    } else if (hw_is_bf16) {
+      const void* last_bf16 = static_cast<const unsigned char*>(d_highway_bf16_) +
+                              static_cast<std::size_t>(count - 1u) * hc_dim * 2u;
+      launch_hc_bf16_to_f32(last_bf16, d_highway_f32_, hc_dim, stream);
+      last_stream = d_highway_f32_;
+    } else {
+      last_stream = d_highway_f32_ + static_cast<std::size_t>(count - 1u) * hc_dim;
+    }
     launch_hc_pre_collapse(last_stream, hc_head_.hc_norm, hc_head_.down, hc_head_.up_t, nullptr,
                            d_hidden_bf16_, nullptr, d_hc_normed_f32_, d_hc_low_f32_,
-                           d_hc_up_wt_bf16_, nullptr, 1u, H, hc, R, cfg_.rms_norm_eps, stream);
-    launch_lm_head(d_hidden_bf16_, d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
-                   d_logits_bf16_, 1u, cfg_.vocab_size, H, stream);
+                           d_hc_up_wt_bf16_, nullptr, 1u, H, hc, R, cfg_.rms_norm_eps, stream,
+                           false, nullptr, nullptr, nullptr, &hc_head_.fp8);
+    if (use_q2_lm_head_) {
+      launch_lm_head_q2_exact(d_hidden_bf16_, d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
+                              d_lm_head_q2_codes_, d_lm_head_q2_scales_, d_q2_row_max_,
+                              d_q2_cand_count_, d_q2_cand_ids_, d_logits_bf16_, 1u,
+                              cfg_.vocab_size, H, stream);
+    } else {
+      launch_lm_head(d_hidden_bf16_, d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
+                     d_logits_bf16_, 1u, cfg_.vocab_size, H, stream);
+    }
     launch_gpu_topk(d_logits_bf16_, d_topk_scratch_, d_topk_out_, cfg_.vocab_size, 64u,
                     suppress_tok, stream);
     pf_end(kPfTail);
@@ -1699,13 +2058,15 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
 
   // 1. Gather embeddings + expand into [K, hc, H] FP32 highway.
   prof_begin();
-  launch_embed_gather(d_tok_ids_, d_embed_w_, d_embed_bf16_, K, H, cfg_.vocab_size, stream);
+  launch_embed_gather(d_decode_tok_ids_, d_embed_w_, d_embed_bf16_, K, H, cfg_.vocab_size, stream);
   launch_hc_expand(d_embed_bf16_, d_highway_f32_, K, H, hc, stream);
   prof_end(kProfEmbed);
 
   // 2. All 40 layers (fixed pointers & grids -> 100% CUDA-graph capturable!).
+  bool attn_staged = false;
   for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
     if (l == cfg_.ple_layer_id && ple_table_.ready()) {
+      attn_staged = false;
       prof_begin();
       if (verify_mode && bank.ple_conv_bytes > 0) {
         // Backup 288 KiB PLE conv state inside graph (~1 us) for exact partial-accept rollback!
@@ -1718,7 +2079,7 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
                                        stream);
       } else {
         launch_ple_gather_resident_bf16(
-            d_ple_row_ids_, static_cast<const std::uint8_t*>(ple_table_.resident_dev_ptr()),
+            d_decode_ple_row_ids_, static_cast<const std::uint8_t*>(ple_table_.resident_dev_ptr()),
             d_ple_emb_bf16_, ple_table_.weight_scale(), K, ple_geom_.num_heads(),
             ple_geom_.head_dim(), ple_table_.total_rows(), stream);
       }
@@ -1743,12 +2104,13 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
 
     const auto& L = layers_[l];
 
-    // 2a. Tensor-Core Attention mHC pre-collapse (reads down_w & up_w ONCE across all K rows!).
+    // 2a. Tensor-Core Attention mHC pre-collapse (reads FP8 down_w & up_w ONCE across all K rows!).
     prof_begin();
     launch_hc_pre_collapse(d_highway_f32_, L.attn_hc.hc_norm, L.attn_hc.down, L.attn_hc.up_t,
                            L.attn_hc.inject, d_hidden_bf16_, d_hc_inj_f32_, d_hc_normed_f32_,
                            d_hc_low_f32_, d_hc_up_wt_bf16_, d_hc_inj_pre_bf16_, K, H, hc, R,
-                           cfg_.rms_norm_eps, stream);
+                           cfg_.rms_norm_eps, stream, /*already_staged=*/attn_staged, nullptr,
+                           nullptr, nullptr, &L.attn_hc.fp8);
 
     if (capture_taps) {
       const int tap_slot = Qwen4DFlash2Drafter::tap_slot_for_next_layer(l);
@@ -1791,15 +2153,16 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
       prof_end(kProfGdnProj);
       prof_begin();
       if (!verify_mode && K == 1u) {
-        launch_gdn_decode_fused(bank.d_gdn_h[g], bank.d_gdn_conv[g], d_gdn_qkv_bf16_, L.gdn_conv1d,
-                                d_hidden_bf16_, L.gdn_ba_w, L.gdn_a_log, L.gdn_dt_bias,
-                                d_gdn_gate_f32_, d_gdn_beta_f32_, d_gdn_z_bf16_, L.gdn_norm,
-                                d_gdn_out_bf16_, cfg_.linear_num_key_heads,
-                                cfg_.linear_num_value_heads, H, cfg_.linear_head_dim, 1e-6f,
-                                cfg_.rms_norm_eps, stream);
+        launch_gdn_decode_fused(bank.d_gdn_h[g], use_gdn_h_bf16_, bank.d_gdn_conv[g],
+                                d_gdn_qkv_bf16_, L.gdn_conv1d, d_hidden_bf16_, L.gdn_ba_w,
+                                L.gdn_a_log, L.gdn_dt_bias, d_gdn_gate_f32_, d_gdn_beta_f32_,
+                                d_gdn_z_bf16_, L.gdn_norm, d_gdn_out_bf16_,
+                                cfg_.linear_num_key_heads, cfg_.linear_num_value_heads, H,
+                                cfg_.linear_head_dim, 1e-6f, cfg_.rms_norm_eps, stream);
       } else {
-        launch_gdn_verify_defer(bank.d_gdn_h[g], bank.d_gdn_conv[g], d_gdn_verify_stage_qkv_[g],
-                                d_gdn_verify_stage_gb_[g], d_gdn_qkv_conv_bf16_,
+        launch_gdn_verify_defer(bank.d_gdn_h[g], use_gdn_h_bf16_, bank.d_gdn_conv[g],
+                                d_gdn_verify_stage_qkv_[g], d_gdn_verify_stage_gb_[g],
+                                d_gdn_qkv_conv_bf16_,
                                 use_strided_verify ? nullptr : d_gdn_qkv_bf16_,
                                 use_strided_verify ? nullptr : d_gdn_z_bf16_, L.gdn_conv1d,
                                 d_hidden_bf16_, L.gdn_ba_w, L.gdn_a_log, L.gdn_dt_bias,
@@ -1815,7 +2178,19 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
     } else {
       const std::uint32_t a = L.sub_idx;
       prof_begin();
-      if (L.qsa_q.is_mxfp8() && L.qsa_k.is_mxfp8() && L.qsa_v.is_mxfp8()) {
+      if (L.qsa_q.is_mxfp8() && L.qsa_k.is_mxfp8() && L.qsa_v.is_mxfp8() &&
+          L.qsa_idx_qk.is_mxfp8()) {
+        launch_mxfp8_linear_quad(
+            d_hidden_bf16_, static_cast<const std::uint8_t*>(L.qsa_q.w),
+            static_cast<const std::uint8_t*>(L.qsa_q.s), d_qsa_qg_bf16_, 2u * q_dim,
+            static_cast<const std::uint8_t*>(L.qsa_k.w),
+            static_cast<const std::uint8_t*>(L.qsa_k.s), d_qsa_k_bf16_, kv_dim,
+            static_cast<const std::uint8_t*>(L.qsa_v.w),
+            static_cast<const std::uint8_t*>(L.qsa_v.s), d_qsa_v_bf16_, kv_dim,
+            static_cast<const std::uint8_t*>(L.qsa_idx_qk.w),
+            static_cast<const std::uint8_t*>(L.qsa_idx_qk.s), d_qsa_idx_qk_bf16_, idx_qk_dim, K, H,
+            stream);
+      } else if (L.qsa_q.is_mxfp8() && L.qsa_k.is_mxfp8() && L.qsa_v.is_mxfp8()) {
         launch_mxfp8_linear_multi(
             d_hidden_bf16_, static_cast<const std::uint8_t*>(L.qsa_q.w),
             static_cast<const std::uint8_t*>(L.qsa_q.s), d_qsa_qg_bf16_, 2u * q_dim,
@@ -1823,12 +2198,13 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
             static_cast<const std::uint8_t*>(L.qsa_k.s), d_qsa_k_bf16_, kv_dim,
             static_cast<const std::uint8_t*>(L.qsa_v.w),
             static_cast<const std::uint8_t*>(L.qsa_v.s), d_qsa_v_bf16_, kv_dim, K, H, stream);
+        run_linear(L.qsa_idx_qk, d_hidden_bf16_, d_qsa_idx_qk_bf16_, K, idx_qk_dim, H, stream);
       } else {
         run_linear(L.qsa_q, d_hidden_bf16_, d_qsa_qg_bf16_, K, 2u * q_dim, H, stream);
         run_linear(L.qsa_k, d_hidden_bf16_, d_qsa_k_bf16_, K, kv_dim, H, stream);
         run_linear(L.qsa_v, d_hidden_bf16_, d_qsa_v_bf16_, K, kv_dim, H, stream);
+        run_linear(L.qsa_idx_qk, d_hidden_bf16_, d_qsa_idx_qk_bf16_, K, idx_qk_dim, H, stream);
       }
-      run_linear(L.qsa_idx_qk, d_hidden_bf16_, d_qsa_idx_qk_bf16_, K, idx_qk_dim, H, stream);
       prof_end(kProfQsaProj);
       prof_begin();
       launch_qsa_qkv_prep_devpos(d_qsa_qg_bf16_, d_qsa_k_bf16_, d_qsa_v_bf16_, L.qsa_q_norm,
@@ -1864,7 +2240,8 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
     launch_hc_pre_collapse(d_highway_f32_, L.mlp_hc.hc_norm, L.mlp_hc.down, L.mlp_hc.up_t,
                            L.mlp_hc.inject, d_hidden_bf16_, d_hc_inj_f32_, d_hc_normed_f32_,
                            d_hc_low_f32_, d_hc_up_wt_bf16_, d_hc_inj_pre_bf16_, K, H, hc, R,
-                           cfg_.rms_norm_eps, stream, /*already_staged=*/true);
+                           cfg_.rms_norm_eps, stream, /*already_staged=*/true, nullptr, nullptr,
+                           nullptr, &L.mlp_hc.fp8);
     prof_end(kProfHcSeamMlp);
 
     // 2e. MoE: router + fused 2-proj shared expert + TC3 routed + fused blend+hc_post!
@@ -1877,28 +2254,35 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
 
     prof_begin();
     if (L.sh_gate.is_mxfp8() && L.sh_up.is_mxfp8()) {
-      launch_mxfp8_linear_multi(
-          d_hidden_bf16_, static_cast<const std::uint8_t*>(L.sh_gate.w),
-          static_cast<const std::uint8_t*>(L.sh_gate.s), d_sh_gate_bf16_, sh_i,
-          static_cast<const std::uint8_t*>(L.sh_up.w),
-          static_cast<const std::uint8_t*>(L.sh_up.s), d_sh_up_bf16_, sh_i, nullptr, nullptr,
-          nullptr, 0u, K, H, stream);
+      launch_mxfp8_swiglu_sep(d_hidden_bf16_, static_cast<const std::uint8_t*>(L.sh_gate.w),
+                              static_cast<const std::uint8_t*>(L.sh_gate.s),
+                              static_cast<const std::uint8_t*>(L.sh_up.w),
+                              static_cast<const std::uint8_t*>(L.sh_up.s), d_sh_gate_bf16_, K,
+                              sh_i, H, stream);
     } else {
       run_linear(L.sh_gate, d_hidden_bf16_, d_sh_gate_bf16_, K, sh_i, H, stream);
       run_linear(L.sh_up, d_hidden_bf16_, d_sh_up_bf16_, K, sh_i, H, stream);
+      launch_silu_mul_bf16(d_sh_gate_bf16_, d_sh_up_bf16_, d_sh_gate_bf16_, K * sh_i, stream);
     }
-    launch_silu_mul_bf16(d_sh_gate_bf16_, d_sh_up_bf16_, d_sh_gate_bf16_, K * sh_i, stream);
     run_linear(L.sh_down, d_sh_gate_bf16_, d_sh_out_bf16_, K, H, sh_i, stream);
     prof_end(kProfMoeShared);
 
-    // Fused TC3 slot-reduce + shared-expert blend + MLP mHC post-inject into highway!
+    // Fused TC3 slot-reduce + shared-expert blend + MLP mHC post-inject + next-layer mHC stage!
     prof_begin();
+    const bool next_is_ple = (l + 1u == cfg_.ple_layer_id && ple_table_.ready());
+    const float* next_norm_w =
+        (l + 1u < cfg_.num_hidden_layers)
+            ? (next_is_ple ? nullptr : layers_[l + 1u].attn_hc.hc_norm)
+            : hc_head_.hc_norm;
+    const bool fuse_next_stage = (next_norm_w != nullptr) && (hc <= 4u);
     launch_qwen4_moe_routed_and_blend(
         d_hidden_bf16_, L.moe_routed, d_topk_ids_u32_, d_topk_weights_f32_, d_sh_out_bf16_,
         L.sh_gate_w, d_block_out_bf16_, d_moe_ws_u32_, d_moe_act_buf_, d_moe_routed_bf16_,
         d_moe_a_nvfp4_, d_moe_offsets_i32_, d_moe_sorted_tok_i32_, d_moe_tok_to_perm_i32_, K, H,
         cfg_.moe_intermediate_size, cfg_.num_experts, cfg_.num_experts_per_tok, stream,
-        d_highway_f32_, d_hc_inj_f32_, hc);
+        d_highway_f32_, d_hc_inj_f32_, hc, fuse_next_stage ? next_norm_w : nullptr,
+        fuse_next_stage ? d_hc_normed_f32_ : nullptr, cfg_.rms_norm_eps);
+    attn_staged = fuse_next_stage;
     prof_end(kProfMoeRouted);
   }
 
@@ -1906,11 +2290,19 @@ void SparkQwenEngine::emit_decode_or_verify_body(int bank_idx, std::uint32_t K, 
   prof_begin();
   launch_hc_pre_collapse(d_highway_f32_, hc_head_.hc_norm, hc_head_.down, hc_head_.up_t, nullptr,
                          d_hidden_bf16_, nullptr, d_hc_normed_f32_, d_hc_low_f32_, d_hc_up_wt_bf16_,
-                         nullptr, K, H, hc, R, cfg_.rms_norm_eps, stream);
+                         nullptr, K, H, hc, R, cfg_.rms_norm_eps, stream,
+                         /*already_staged=*/attn_staged, nullptr, nullptr, nullptr, &hc_head_.fp8);
   prof_end(kProfHcHead);
   prof_begin();
-  launch_lm_head(d_hidden_bf16_, d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
-                 d_logits_bf16_, K, cfg_.vocab_size, H, stream);
+  if (use_q2_lm_head_) {
+    launch_lm_head_q2_exact(d_hidden_bf16_, d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
+                            d_lm_head_q2_codes_, d_lm_head_q2_scales_, d_q2_row_max_,
+                            d_q2_cand_count_, d_q2_cand_ids_, d_logits_bf16_, K, cfg_.vocab_size, H,
+                            stream);
+  } else {
+    launch_lm_head(d_hidden_bf16_, d_lm_head_w_, d_lm_head_row_scale_, lm_head_is_fp8_,
+                   d_logits_bf16_, K, cfg_.vocab_size, H, stream);
+  }
   prof_end(kProfLmHead);
   prof_begin();
   launch_gpu_topk_multi_devsuppress(d_logits_bf16_, d_topk_scratch_, d_topk_out_, K,
@@ -1969,41 +2361,35 @@ bool SparkQwenEngine::decode_or_verify_fast(
 
   DecodeStepHostPinned stack_pin{};
   auto* hp = h_step_pinned_ ? static_cast<DecodeStepHostPinned*>(h_step_pinned_) : &stack_pin;
-  for (std::uint32_t i = 0; i < K; ++i) hp->tok_ids[i] = tok_ids[i];
-  hp->step_pos[0] = kv_pos;
-  hp->step_pos[1] = rope_pos;
-  hp->suppress_tok = suppress_tok;
-  hp->gdn_pending_commit = gdn_pending_commit;
+  for (std::uint32_t i = 0; i < K; ++i) hp->hdr.tok_ids[i] = tok_ids[i];
+  hp->hdr.step_pos[0] = kv_pos;
+  hp->hdr.step_pos[1] = rope_pos;
+  hp->hdr.suppress_tok = suppress_tok;
+  hp->hdr.gdn_pending_commit = gdn_pending_commit;
 
   // Populate PLE rows (zero-allocation host hash; GPU-resident gather or zero-copy mapped fallback).
+  std::size_t hdr_bytes = offsetof(DecodeStepHeader, ple_row_ids);
   if (ple_table_.ready()) {
     const std::size_t n_ids = static_cast<std::size_t>(K) * ple_geom_.num_heads();
-    ple_geom_.compute_chunk_row_ids_into(ple_carry, 2u, tok_ids, K, hp->ple_row_ids);
+    ple_geom_.compute_chunk_row_ids_into(ple_carry, 2u, tok_ids, K, hp->hdr.ple_row_ids);
     if (ple_table_.mode() == Qwen4PleTable::Mode::Mmap) {
       if (h_ple_mapped_ && d_ple_mapped_) {
-        (void)ple_table_.gather_mmap_rows(hp->ple_row_ids, K, ple_geom_.num_heads(), h_ple_mapped_);
+        (void)ple_table_.gather_mmap_rows(hp->hdr.ple_row_ids, K, ple_geom_.num_heads(),
+                                          h_ple_mapped_);
       } else {
         const std::size_t need = static_cast<std::size_t>(K) * H;
         if (h_ple_gather_.size() < need) h_ple_gather_.resize(need);
-        (void)ple_table_.gather_mmap_rows(hp->ple_row_ids, K, ple_geom_.num_heads(),
+        (void)ple_table_.gather_mmap_rows(hp->hdr.ple_row_ids, K, ple_geom_.num_heads(),
                                           h_ple_gather_.data());
         cudaMemcpyAsync(d_ple_fp8_, h_ple_gather_.data(), need, cudaMemcpyHostToDevice, cu);
       }
     } else {
-      cudaMemcpyAsync(d_ple_row_ids_, hp->ple_row_ids, n_ids * sizeof(std::uint32_t),
-                      cudaMemcpyHostToDevice, cu);
+      hdr_bytes += n_ids * sizeof(std::uint32_t);
     }
   }
 
-  // Upload tiny step parameters asynchronously before graph launch.
-  cudaMemcpyAsync(d_tok_ids_, hp->tok_ids, K * sizeof(std::uint32_t), cudaMemcpyHostToDevice, cu);
-  cudaMemcpyAsync(d_step_pos_, hp->step_pos, 2u * sizeof(std::uint32_t), cudaMemcpyHostToDevice, cu);
-  cudaMemcpyAsync(d_step_suppress_, &hp->suppress_tok, sizeof(std::uint32_t),
-                  cudaMemcpyHostToDevice, cu);
-  if (verify_mode || K > 1u) {
-    cudaMemcpyAsync(d_gdn_pending_commit_, &hp->gdn_pending_commit, sizeof(std::uint32_t),
-                    cudaMemcpyHostToDevice, cu);
-  }
+  // Single packed H2D copy for tok_ids + step_pos + suppress_tok + gdn_pending_commit + ple_row_ids!
+  cudaMemcpyAsync(d_decode_hdr_, &hp->hdr, hdr_bytes, cudaMemcpyHostToDevice, cu);
 
   // Capture / replay full 40-layer CUDA Graph for `(active_bank_, regime, K)`!
   const bool can_graph = cuda_graphs_enabled_ && (cu != nullptr) &&
@@ -2309,6 +2695,10 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
     }
   };
 
+  Qwen4ToolChoiceState tc_state(params.tool_choice_mode, params.forced_tool_name, tok_,
+                                prefilled_think_open, params.skip_thinking);
+  const std::uint32_t init_suppress = tc_state.step_suppress_token(prefilled_think_open);
+
 #if GLITTER_HAS_CUDA
   auto cu = static_cast<cudaStream_t>(stream);
   const std::size_t num_ckpts = bank.prefix_ckpts.size();
@@ -2316,8 +2706,12 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
   std::size_t best_len = 0;
   for (int c = 0; c < static_cast<int>(num_ckpts); ++c) {
     const auto& ck = bank.prefix_ckpts[c];
-    const bool len_ok =
-        (eff_max_tokens == 0) ? (ck.tokens.size() <= total_p) : (ck.tokens.size() < total_p);
+    const bool exact_logits_hit =
+        (eff_max_tokens > 0 && ck.tokens.size() == total_p && ck.has_cached_topk &&
+         ck.cached_suppress_tok == init_suppress);
+    const bool len_ok = (eff_max_tokens == 0)
+                            ? (ck.tokens.size() <= total_p)
+                            : (ck.tokens.size() < total_p || exact_logits_hit);
     if (ck.d_snapshot && !ck.tokens.empty() && len_ok && ck.tokens.size() > best_len &&
         std::equal(ck.tokens.begin(), ck.tokens.end(), prompt_ids.begin()) &&
         image_spans_match(ck)) {
@@ -2325,12 +2719,17 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
       best_len = ck.tokens.size();
     }
   }
+  int exact_hit_ck = -1;
   if (best_ck >= 0) {
     cudaMemcpyAsync(bank.d_recurrent_region, bank.prefix_ckpts[best_ck].d_snapshot,
                     bank.recurrent_region_bytes, cudaMemcpyDeviceToDevice, cu);
     pos = static_cast<std::uint32_t>(best_len);
     out.cached_tokens = pos;
     dflash2_.rewind_bank(active_bank_, pos);
+    if (eff_max_tokens > 0 && pos == total_p && bank.prefix_ckpts[best_ck].has_cached_topk &&
+        bank.prefix_ckpts[best_ck].cached_suppress_tok == init_suppress) {
+      exact_hit_ck = best_ck;
+    }
   } else {
     cudaMemsetAsync(bank.d_recurrent_region, 0, bank.recurrent_region_bytes, cu);
     dflash2_.reset_bank(active_bank_);
@@ -2339,20 +2738,20 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
     if (bank.prefix_ckpts[c].tokens.size() > pos) {
       bank.prefix_ckpts[c].tokens.clear();
       bank.prefix_ckpts[c].image_spans.clear();
+      bank.prefix_ckpts[c].has_cached_topk = false;
     }
   }
 
   auto ckpt_targets = inkling::plan_prefix_checkpoints(pos, total_p, eff_max_tokens, num_ckpts,
                                                        bank.next_ring_ckpt, save_ckpt_lens);
   std::size_t next_ck_idx = 0;
+  std::vector<std::size_t> saved_end_slots;
 #else
   (void)save_ckpt_lens;
   (void)image_spans_match;
   (void)save_ckpt_image_spans;
 #endif
 
-  Qwen4ToolChoiceState tc_state(params.tool_choice_mode, params.forced_tool_name, tok_,
-                                prefilled_think_open, params.skip_thinking);
   const std::uint32_t eff_chunk =
       (params.prefill_chunk_override > 0 && params.prefill_chunk_override < cfg_.prefill_chunk)
           ? params.prefill_chunk_override
@@ -2381,6 +2780,7 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
           cudaMemcpyAsync(ck.d_snapshot, bank.d_recurrent_region, bank.recurrent_region_bytes,
                           cudaMemcpyDeviceToDevice, cu);
           ck.tokens.assign(prompt_ids.begin(), prompt_ids.begin() + pos);
+          ck.has_cached_topk = false;
           save_ckpt_image_spans(ck, pos);
         }
       }
@@ -2402,7 +2802,6 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
     const bool is_last = (end_pos == total_p);
     std::uint32_t carry[2];
     const std::size_t carry_len = get_ple_carry(pos, carry);
-    const std::uint32_t init_suppress = tc_state.step_suppress_token(prefilled_think_open);
 
     // Only capture DFlash2 5-layer taps for chunks intersecting the final 2048-token sliding window!
     const bool need_taps =
@@ -2440,7 +2839,11 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
         cudaMemcpyAsync(bank.prefix_ckpts[slot].d_snapshot, bank.d_recurrent_region,
                         bank.recurrent_region_bytes, cudaMemcpyDeviceToDevice, cu);
         bank.prefix_ckpts[slot].tokens.assign(prompt_ids.begin(), prompt_ids.begin() + pos);
+        bank.prefix_ckpts[slot].has_cached_topk = false;
         save_ckpt_image_spans(bank.prefix_ckpts[slot], pos);
+        if (pos == total_p && eff_max_tokens > 0) {
+          saved_end_slots.push_back(slot);
+        }
       }
       ++next_ck_idx;
     }
@@ -2637,11 +3040,25 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
     return out_tok == draft_tok;
   };
 
+  static const bool allow_copy_drafts = []() {
+    const char* e = std::getenv("GLITTER_SPARKQWEN_COPY_DRAFTS");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
+  const bool enable_copy_drafts =
+      allow_copy_drafts && use_dflash2 && (params.dflash2_verify_rows == 0u);
+  DualSamCopyDrafter copy_drafter;
+  if (enable_copy_drafts) {
+    copy_drafter.reset(prompt_ids);
+  }
+
   bool interrupted = false;
   auto commit_token = [&](std::uint32_t tok_id, bool /*forced*/) -> bool {
     if (tok_id == tok_.im_end_id() || tok_id == cfg_.eos_token_id || tok_id == tok_.eot_id()) {
       out.finish_reason = "stop";
       return false;
+    }
+    if (enable_copy_drafts) {
+      copy_drafter.push(tok_id);
     }
     const std::string piece = tok_.decode_token(tok_id);
     out.generated_ids.push_back(tok_id);
@@ -2660,14 +3077,25 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
     return out.generated_ids.size() < eff_max_tokens;
   };
 
-  // Read prefill's final-token Top-K from GPU.
+  // Read prefill's final-token Top-K from GPU (or reuse cached Top-K on exact prompt replay!).
   std::vector<std::pair<float, std::uint32_t>> topk;
   topk.reserve(64);
 #if GLITTER_HAS_CUDA
   {
     TopKEntry h_pf_topk[64];
-    cudaMemcpyAsync(h_pf_topk, d_topk_out_, sizeof(h_pf_topk), cudaMemcpyDeviceToHost, cu);
-    cudaStreamSynchronize(cu);
+    if (exact_hit_ck >= 0) {
+      std::memcpy(h_pf_topk, bank.prefix_ckpts[exact_hit_ck].cached_topk, sizeof(h_pf_topk));
+    } else {
+      cudaMemcpyAsync(h_pf_topk, d_topk_out_, sizeof(h_pf_topk), cudaMemcpyDeviceToHost, cu);
+      cudaStreamSynchronize(cu);
+      for (std::size_t slot : saved_end_slots) {
+        if (slot < bank.prefix_ckpts.size() && bank.prefix_ckpts[slot].tokens.size() == total_p) {
+          std::memcpy(bank.prefix_ckpts[slot].cached_topk, h_pf_topk, sizeof(h_pf_topk));
+          bank.prefix_ckpts[slot].cached_suppress_tok = init_suppress;
+          bank.prefix_ckpts[slot].has_cached_topk = true;
+        }
+      }
+    }
     for (int i = 0; i < 64; ++i) {
       if (h_pf_topk[i].idx < cfg_.vocab_size) topk.emplace_back(h_pf_topk[i].val, h_pf_topk[i].idx);
     }
@@ -2700,9 +3128,9 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
     auto flush_gdn_pending = [&]() {
 #if GLITTER_HAS_CUDA
       if (gdn_pending_commit > 0u) {
-        launch_gdn_commit_layers(bank.gdn_commit_descs.data(), num_gdn_layers_, gdn_pending_commit,
-                                 cfg_.linear_num_key_heads, cfg_.linear_num_value_heads,
-                                 cfg_.linear_head_dim, 1e-6f, stream);
+        launch_gdn_commit_layers(bank.gdn_commit_descs.data(), use_gdn_h_bf16_, num_gdn_layers_,
+                                 gdn_pending_commit, cfg_.linear_num_key_heads,
+                                 cfg_.linear_num_value_heads, cfg_.linear_head_dim, 1e-6f, stream);
         gdn_pending_commit = 0u;
       }
 #endif
@@ -2741,18 +3169,36 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
       if (can_spec) {
 #if GLITTER_HAS_CUDA
         const auto t_p0 = std::chrono::steady_clock::now();
-        if (!dflash2_.propose(active_bank_, anchor, pos, d_embed_w_, d_lm_head_w_,
-                              d_lm_head_row_scale_, lm_head_is_fp8_, d_logits_bf16_, draft_block,
-                              draft_conf, stream, err_out)) {
-          flush_gdn_pending();
-          return false;
-        }
         const std::uint32_t max_k_step =
             std::min<std::uint32_t>(max_k_fit, std::min<std::uint32_t>(
                                                    Qwen4DFlash2Drafter::kBlockSize, rem_tokens));
-        const std::uint32_t verify_k =
-            (fixed_verify_k > 0u) ? fixed_verify_k
-                                  : conf_policy_.choose_verify_k(draft_conf, max_k_step, pos);
+        std::uint32_t verify_k = 0u;
+        bool used_copy_draft = false;
+        if (enable_copy_drafts) {
+          verify_k = copy_drafter.propose(anchor, max_k_step, draft_block);
+          used_copy_draft = (verify_k >= 2u);
+        }
+        if (!used_copy_draft) {
+          Qwen4DFlash2Drafter::Q2LmHeadView q2_view{};
+          const Qwen4DFlash2Drafter::Q2LmHeadView* q2_ptr = nullptr;
+          if (use_q2_lm_head_) {
+            q2_view.codes = d_lm_head_q2_codes_;
+            q2_view.scales = d_lm_head_q2_scales_;
+            q2_view.row_max = d_q2_row_max_;
+            q2_view.cand_count = d_q2_cand_count_;
+            q2_view.cand_ids = d_q2_cand_ids_;
+            q2_ptr = &q2_view;
+          }
+          if (!dflash2_.propose(active_bank_, anchor, pos, d_embed_w_, d_lm_head_w_,
+                                d_lm_head_row_scale_, lm_head_is_fp8_, d_logits_bf16_, draft_block,
+                                draft_conf, stream, err_out, q2_ptr)) {
+            flush_gdn_pending();
+            return false;
+          }
+          verify_k = (fixed_verify_k > 0u)
+                         ? fixed_verify_k
+                         : conf_policy_.choose_verify_k(draft_conf, max_k_step, pos);
+        }
         const auto t_p1 = std::chrono::steady_clock::now();
 
         // Fuse prior step's GDN commit (`gdn_pending_commit`) directly inside verify registers!
@@ -2811,17 +3257,14 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
                                         cfg_.ple_conv_dilation, stream);
         }
 
-        // 3. Pool any newly completed 4-token QSA indexer blocks across the 10 QSA layers.
-        if ((pos + accepted_rows) / cfg_.index_ratio > pos / cfg_.index_ratio) {
-          for (std::uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
-            if (!layers_[l].is_full_attn) continue;
-            const std::uint32_t a = layers_[l].sub_idx;
-            launch_qsa_indexer_pool_range(layers_[l].qsa_idx_k_norm, bank.d_idx_raw_k[a],
-                                          bank.d_idx_block_keys[a], pos, accepted_rows,
-                                          cfg_.index_head_dim, cfg_.index_rotary_dim,
-                                          cfg_.index_ratio, cfg_.rope_theta, cfg_.rms_norm_eps,
-                                          stream);
-          }
+        // 3. Pool any newly completed 4-token QSA indexer blocks across all 10 QSA layers in 1 launch.
+        if ((pos + accepted_rows) / cfg_.index_ratio > pos / cfg_.index_ratio &&
+            !bank.qsa_pool_descs.empty()) {
+          launch_qsa_indexer_pool_layers(bank.qsa_pool_descs.data(),
+                                         static_cast<std::uint32_t>(bank.qsa_pool_descs.size()),
+                                         pos, accepted_rows, cfg_.index_head_dim,
+                                         cfg_.index_rotary_dim, cfg_.index_ratio, cfg_.rope_theta,
+                                         cfg_.rms_norm_eps, stream);
         }
 
         // 4. Advance PLE carry window across `accepted_rows` committed tokens.
@@ -2841,7 +3284,11 @@ bool SparkQwenEngine::generate_tokens_impl(const std::vector<std::uint32_t>& pro
         out.dflash2_overhead_ms += std::chrono::duration<double, std::milli>(t_o1 - t_v1).count();
 
         if (!interrupted) {
-          conf_policy_.record(draft_conf, verify_k - 1u, accepted_rows - 1u);
+          if (used_copy_draft) {
+            copy_drafter.observe_result(accepted_rows - 1u);
+          } else {
+            conf_policy_.record(draft_conf, verify_k - 1u, accepted_rows - 1u);
+          }
         }
         pos += accepted_rows;
         anchor = next_anchor;

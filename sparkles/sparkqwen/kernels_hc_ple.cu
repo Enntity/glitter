@@ -2,6 +2,7 @@
 #include "kernels_sparkqwen.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -20,6 +21,7 @@
 #include "kernels/hyper_connection.cu"
 #include "kernels/ple.cu"
 #include "kernels/qwen4exp_hc_mma.cu"
+#include "kernels/qwen4exp_hc_fp8_mma.cu"
 
 namespace glitter::sparkqwen {
 namespace {
@@ -255,6 +257,7 @@ __global__ void topk_multi_pass1_fast_kernel(const __nv_bfloat16* __restrict__ l
                                              std::uint32_t vocab_size, std::uint32_t k,
                                              std::uint32_t host_suppress_tok,
                                              const std::uint32_t* __restrict__ d_suppress_tok) {
+  atlas_pdl_enter();
   const std::uint32_t blk = blockIdx.x;
   const std::uint32_t row = blockIdx.y;
   const std::uint32_t suppress_tok =
@@ -367,6 +370,7 @@ __global__ void topk_multi_pass1_fast_kernel(const __nv_bfloat16* __restrict__ l
 __global__ void topk_multi_pass2_fast_kernel(const TopKEntry* __restrict__ block_in,
                                              TopKEntry* __restrict__ out, std::uint32_t per_row_in,
                                              std::uint32_t k) {
+  atlas_pdl_enter();
   const std::uint32_t row = blockIdx.x;
   const TopKEntry* row_in = block_in + static_cast<std::size_t>(row) * per_row_in;
   TopKEntry* row_out = out + static_cast<std::size_t>(row) * k;
@@ -530,10 +534,20 @@ void launch_hc_post_stage_vec(const void* block_out_bf16, float* streams_f32,
   const std::uint32_t hc_dim = hc_mult * hidden_size;
   if (hc_mult <= QHC_MAX_MULT && (hidden_size % 4u == 0u) &&
       (hc_dim % (4u * HC_V_STAGE_SPLIT) == 0u)) {
-    launch_pdl(hc_post_stage_vec, dim3(num_tokens, HC_V_STAGE_SPLIT, 1u),
-               dim3(QHC_WBLOCK, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(block_out_bf16),
-               streams_f32, inj_in_f32, next_hc_norm_w_f32, next_normed_f32, hidden_size, hc_mult,
-               eps);
+    if (num_tokens <= 2u) {
+      launch_pdl(hc_post_stage_vec, dim3(num_tokens, HC_V_STAGE_SPLIT, 1u),
+                 dim3(QHC_WBLOCK, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(block_out_bf16),
+                 streams_f32, inj_in_f32, next_hc_norm_w_f32, next_normed_f32, hidden_size, hc_mult,
+                 eps);
+    } else if (num_tokens <= 12u) {
+      hc_post_stage_vec_4blk<<<dim3(num_tokens, 4u, 1u), dim3(QHC_WBLOCK, 1u, 1u), 0u, s>>>(
+          static_cast<const __nv_bfloat16*>(block_out_bf16), streams_f32, inj_in_f32,
+          next_hc_norm_w_f32, next_normed_f32, hidden_size, hc_mult, eps);
+    } else {
+      launch_pdl(hc_post_stage_vec_1blk, dim3(num_tokens, 1u, 1u), dim3(QHC_WBLOCK, 1u, 1u), 0u, s,
+                 static_cast<const __nv_bfloat16*>(block_out_bf16), streams_f32, inj_in_f32,
+                 next_hc_norm_w_f32, next_normed_f32, hidden_size, hc_mult, eps);
+    }
     return;
   }
   launch_hc_post(block_out_bf16, streams_f32, inj_in_f32, num_tokens, hidden_size, hc_mult, stream);
@@ -550,21 +564,103 @@ void launch_hc_transpose_bf16(const void* up_w_transposed_bf16, void* up_wt_bf16
       static_cast<__nv_bfloat16*>(up_wt_bf16), rank, hc_dim);
 }
 
-void launch_hc_pre_collapse(const float* streams_f32, const float* hc_norm_w_f32,
+void launch_hc_quant_decode_fp8(const void* down_w_bf16, const void* up_w_transposed_bf16,
+                                std::uint8_t* down_fp8, std::uint16_t* down_s,
+                                std::uint8_t* up_fp8, float* up_s, std::uint32_t hidden_size,
+                                std::uint32_t hc_mult, std::uint32_t rank, void* stream) {
+  if (hidden_size == 0 || hc_mult != 4u || rank == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t hc_dim = hc_mult * hidden_size;
+  hc_quant_down_blk32_fp8<<<dim3(rank, hc_dim >> 5, 1u), 32u, 0, s>>>(
+      static_cast<const __nv_bfloat16*>(down_w_bf16), down_fp8, down_s, rank, hc_dim);
+  hc_quant_up_blk32x4_fp8<<<dim3(rank, hidden_size >> 5, 1u), 128u, 0, s>>>(
+      static_cast<const __nv_bfloat16*>(up_w_transposed_bf16), up_fp8, up_s, rank, hidden_size);
+}
+
+void launch_hc_quant_prefill_mx8(const void* down_w_bf16, const void* up_w_transposed_bf16,
+                                 void* tmp_up_wt_bf16, std::uint8_t* down_mx_w,
+                                 std::uint8_t* down_mx_sf, std::uint8_t* up_wt_fp8,
+                                 float* up_wt_scale, std::uint32_t hidden_size,
+                                 std::uint32_t hc_mult, std::uint32_t rank, void* stream) {
+  if (hidden_size == 0 || hc_mult == 0 || rank == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t hc_dim = hc_mult * hidden_size;
+  launch_mxfp8_quant_act_bf16(down_w_bf16, down_mx_w, down_mx_sf, rank, hc_dim, stream);
+  launch_hc_transpose_bf16(up_w_transposed_bf16, tmp_up_wt_bf16, rank, hc_dim, stream);
+  hc_quant_up_row_fp8<<<hc_dim, 32u, 0, s>>>(static_cast<const __nv_bfloat16*>(tmp_up_wt_bf16),
+                                             up_wt_fp8, up_wt_scale, hc_dim, rank);
+}
+
+void launch_hc_f32_to_bf16(const float* src_f32, void* dst_bf16, std::uint32_t num_elems,
+                           void* stream) {
+  if (num_elems == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t n_vec4 = num_elems / 4u;
+  hc_f32_to_bf16<<<(n_vec4 + 255u) / 256u, 256u, 0, s>>>(
+      src_f32, static_cast<__nv_bfloat16*>(dst_bf16), n_vec4);
+}
+
+void launch_hc_bf16_to_f32(const void* src_bf16, float* dst_f32, std::uint32_t num_elems,
+                           void* stream) {
+  if (num_elems == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t n_vec4 = num_elems / 4u;
+  hc_bf16_to_f32<<<(n_vec4 + 255u) / 256u, 256u, 0, s>>>(
+      static_cast<const __nv_bfloat16*>(src_bf16), dst_f32, n_vec4);
+}
+
+void launch_hc_post_bf16_hw(const void* block_out_bf16, void* streams_bf16, const float* inj_f32,
+                            std::uint32_t num_tokens, std::uint32_t hidden_size,
+                            std::uint32_t hc_mult, void* stream) {
+  if (num_tokens == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  hc_post_bf16_hw_h2048<<<num_tokens, 256u, 0, s>>>(
+      static_cast<const __nv_bfloat16*>(block_out_bf16),
+      static_cast<const __nv_bfloat16*>(streams_bf16), inj_f32,
+      static_cast<__nv_bfloat16*>(streams_bf16), hidden_size, hc_mult);
+}
+
+void launch_hc_post_stage_inject_mx8(const void* block_out_bf16, void* streams_ptr,
+                                     bool streams_is_bf16, const float* inj_in_f32,
+                                     const float* next_hc_norm_w_f32,
+                                     const void* next_inject_w_bf16, std::uint8_t* normed_q,
+                                     std::uint8_t* normed_sf, float* next_inj_out_f32,
+                                     std::uint32_t num_tokens, std::uint32_t hidden_size,
+                                     std::uint32_t hc_mult, float eps, void* stream) {
+  if (num_tokens == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  if (streams_is_bf16) {
+    hc_post_stage_inject_bf16_hw_h2048_mx<<<num_tokens, 256u, 0, s>>>(
+        static_cast<const __nv_bfloat16*>(block_out_bf16),
+        static_cast<__nv_bfloat16*>(streams_ptr), inj_in_f32, next_hc_norm_w_f32,
+        static_cast<const __nv_bfloat16*>(next_inject_w_bf16), normed_q, normed_sf,
+        next_inj_out_f32, hidden_size, hc_mult, eps);
+  } else {
+    hc_post_stage_inject_f32_h2048_mx<<<num_tokens, 256u, 0, s>>>(
+        static_cast<const __nv_bfloat16*>(block_out_bf16), static_cast<float*>(streams_ptr),
+        inj_in_f32, next_hc_norm_w_f32, static_cast<const __nv_bfloat16*>(next_inject_w_bf16),
+        normed_q, normed_sf, next_inj_out_f32, hidden_size, hc_mult, eps);
+  }
+}
+
+void launch_hc_pre_collapse(const void* streams_ptr, const float* hc_norm_w_f32,
                             const void* down_w_bf16, const void* up_w_transposed_bf16,
                             const void* inject_w_bf16, void* y_out_bf16, float* inj_out_f32,
                             float* hc_normed_f32, float* hc_low_f32, void* hc_up_wt_bf16,
                             void* hc_inj_pre_bf16, std::uint32_t num_tokens,
                             std::uint32_t hidden_size, std::uint32_t hc_mult, std::uint32_t rank,
                             float eps, void* stream, bool already_staged, std::uint8_t* y_mx_q,
-                            std::uint8_t* y_mx_sf, const void* pretransposed_up_wt_bf16) {
+                            std::uint8_t* y_mx_sf, const void* pretransposed_up_wt_bf16,
+                            const HcFp8Views* fp8, bool streams_is_bf16, std::uint8_t* normed_q,
+                            std::uint8_t* normed_sf) {
   if (num_tokens == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
+  const auto* streams_f32 = static_cast<const float*>(streams_ptr);
   const std::uint32_t hc_dim = hc_mult * hidden_size;
   const float inv_hc = 1.0f / static_cast<float>(hc_mult);
 
-  // Fast decode/verify Tensor-Core mHC collapse (`hc_pre_stage_vec` + `hc_mma_down` + `hc_mma_finish`)!
-  const bool mma_fits = (num_tokens <= HCM_MAX_T) && (hc_mult == 4u) &&
+  // Fast decode/verify Tensor-Core mHC collapse (`hc_pre_stage_vec` + `hc_mma_down[_fp8]` + `hc_mma_finish[_fp8]`)!
+  const bool mma_fits = !streams_is_bf16 && (num_tokens <= HCM_MAX_T) && (hc_mult == 4u) &&
                         ((hc_dim % (32u * HCM_DN_CL * HCM_DN_WK * HCM_DN_U)) == 0u) &&
                         ((rank % (16u * HCM_FN_WK * HCM_FN_U)) == 0u) &&
                         ((hidden_size % HCM_FN_DW) == 0u) &&
@@ -579,20 +675,52 @@ void launch_hc_pre_collapse(const float* streams_f32, const float* hc_norm_w_f32
     const std::uint32_t rows = rank + (has_inj ? hc_mult : 0u);
     const std::uint32_t m16_tiles = (rows + 15u) / 16u;
     const std::uint32_t dn_gx = (m16_tiles + HCM_DN_WM - 1u) / HCM_DN_WM;
-    launch_pdl(hc_mma_down, dim3(dn_gx, HCM_DN_CL, 1u),
-               dim3(32u * HCM_DN_WM * HCM_DN_WK, 1u, 1u), 0u, s, hc_normed_f32,
-               static_cast<const __nv_bfloat16*>(down_w_bf16),
-               has_inj ? static_cast<const __nv_bfloat16*>(inject_w_bf16) : nullptr, hc_low_f32,
-               has_inj ? inj_out_f32 : nullptr, hidden_size, hc_mult, rank, num_tokens);
     const std::size_t fin_smem = hc_mma_finish_smem_bytes(rank, num_tokens);
-    launch_pdl(hc_mma_finish, dim3(hidden_size / HCM_FN_DW, 1u, 1u),
-               dim3(128u * HCM_FN_WK, 1u, 1u), fin_smem, s, hc_normed_f32, hc_low_f32,
-               static_cast<const __nv_bfloat16*>(up_w_transposed_bf16),
-               static_cast<__nv_bfloat16*>(y_out_bf16), hidden_size, rank, num_tokens);
+    const bool use_fp8_mma = (fp8 != nullptr && fp8->down_fp8 != nullptr && fp8->down_s != nullptr &&
+                              fp8->up_fp8 != nullptr && fp8->up_s != nullptr);
+    static const bool allow_fin_cl3 = []() {
+      const char* e = std::getenv("GLITTER_SPARKQWEN_HC_FIN_CL3");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
+    if (use_fp8_mma) {
+      launch_pdl(hc_mma_down_fp8, dim3(dn_gx, HCM_DN_CL, 1u),
+                 dim3(32u * HCM_DN_WM * HCM_DN_WK, 1u, 1u), 0u, s, hc_normed_f32, fp8->down_fp8,
+                 fp8->down_s, has_inj ? static_cast<const __nv_bfloat16*>(inject_w_bf16) : nullptr,
+                 hc_low_f32, has_inj ? inj_out_f32 : nullptr, hidden_size, hc_mult, rank,
+                 num_tokens);
+      if (allow_fin_cl3 && hidden_size == 2048u && rank >= 48u) {
+        const std::uint32_t nt = (num_tokens + 7u) / 8u;
+        const std::uint32_t nks_max = ((rank / 16u) + 2u) / 3u;
+        const std::size_t cl3_smem = std::max<std::size_t>(
+            static_cast<std::size_t>(nks_max) * nt * 32u * 16u,
+            static_cast<std::size_t>(4u) * nt * 8u * HCM_FN_DW * 4u);
+        // Plain launch (NO PDL): launching a 3-CTA cluster kernel under PDL incurs a +24.8 us
+        // hardware stall per collapse on GB10 (Wave 5E-1 finding: ~2 ms/step across 81 collapses).
+        hc_mma_finish_fp8_cl3<<<dim3(hidden_size / HCM_FN_DW, 3u, 1u), dim3(128u, 1u, 1u), cl3_smem,
+                                s>>>(hc_normed_f32, hc_low_f32, fp8->up_fp8, fp8->up_s,
+                                     static_cast<__nv_bfloat16*>(y_out_bf16), hidden_size, rank,
+                                     num_tokens);
+      } else {
+        launch_pdl(hc_mma_finish_fp8, dim3(hidden_size / HCM_FN_DW, 1u, 1u),
+                   dim3(128u * HCM_FN_WK, 1u, 1u), fin_smem, s, hc_normed_f32, hc_low_f32,
+                   fp8->up_fp8, fp8->up_s, static_cast<__nv_bfloat16*>(y_out_bf16), hidden_size,
+                   rank, num_tokens);
+      }
+    } else {
+      launch_pdl(hc_mma_down, dim3(dn_gx, HCM_DN_CL, 1u),
+                 dim3(32u * HCM_DN_WM * HCM_DN_WK, 1u, 1u), 0u, s, hc_normed_f32,
+                 static_cast<const __nv_bfloat16*>(down_w_bf16),
+                 has_inj ? static_cast<const __nv_bfloat16*>(inject_w_bf16) : nullptr, hc_low_f32,
+                 has_inj ? inj_out_f32 : nullptr, hidden_size, hc_mult, rank, num_tokens);
+      launch_pdl(hc_mma_finish, dim3(hidden_size / HCM_FN_DW, 1u, 1u),
+                 dim3(128u * HCM_FN_WK, 1u, 1u), fin_smem, s, hc_normed_f32, hc_low_f32,
+                 static_cast<const __nv_bfloat16*>(up_w_transposed_bf16),
+                 static_cast<__nv_bfloat16*>(y_out_bf16), hidden_size, rank, num_tokens);
+    }
     return;
   }
 
-  if (num_tokens <= HC_MT_MAX && hc_mult == 4u && y_mx_q == nullptr) {
+  if (!streams_is_bf16 && num_tokens <= HC_MT_MAX && hc_mult == 4u && y_mx_q == nullptr) {
     // Fallback FP32 token-fused split collapse for small/non-2048 shapes (e.g. unit tests).
     if (!already_staged) {
       hc_pre_stage<<<num_tokens, 256, 0, s>>>(streams_f32, hc_norm_w_f32, hc_normed_f32, hidden_size,
@@ -610,7 +738,55 @@ void launch_hc_pre_collapse(const float* streams_f32, const float* hc_norm_w_f32
     return;
   }
 
-  // Prefill tensor-core GEMM collapse path.
+  // Wave 2E MXFP8/FP8 prefill collapse path (200 TFLOPS W8A8 down + FP8 up_mix + MXFP8 normed).
+  const bool use_mx8_pf =
+      (fp8 != nullptr && fp8->down_mx_w != nullptr && fp8->down_mx_sf != nullptr &&
+       fp8->up_wt_fp8 != nullptr && fp8->up_wt_scale != nullptr && normed_q != nullptr &&
+       normed_sf != nullptr && hidden_size == 2048u && hc_mult == 4u &&
+       (hidden_size % HUM_BD == 0u) && (rank % HUM8_BK == 0u));
+  if (use_mx8_pf) {
+    if (!already_staged) {
+      if (streams_is_bf16) {
+        hc_pre_stage_bf16_hw_h2048_mx<<<num_tokens, 256u, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(streams_ptr), hc_norm_w_f32,
+            static_cast<const __nv_bfloat16*>(inject_w_bf16), normed_q, normed_sf, inj_out_f32,
+            hidden_size, hc_mult, eps);
+      } else {
+        hc_pre_stage_f32_h2048_mx<<<num_tokens, 256u, 0, s>>>(
+            streams_f32, hc_norm_w_f32, static_cast<const __nv_bfloat16*>(inject_w_bf16), normed_q,
+            normed_sf, inj_out_f32, hidden_size, hc_mult, eps);
+      }
+    }
+    auto* low_bytes = reinterpret_cast<std::uint8_t*>(hc_low_f32);
+    auto* low_bf16 = reinterpret_cast<__nv_bfloat16*>(low_bytes);
+    const std::size_t off_fp8 =
+        (static_cast<std::size_t>(num_tokens) * rank * 2u + 255u) & ~std::size_t(255u);
+    auto* low_fp8 = low_bytes + off_fp8;
+    const std::size_t off_sc =
+        (off_fp8 + static_cast<std::size_t>(num_tokens) * rank + 255u) & ~std::size_t(255u);
+    auto* low_scale = reinterpret_cast<float*>(low_bytes + off_sc);
+
+    if (launch_mxfp8_w8a8_gemm(normed_q, normed_sf, fp8->down_mx_w, fp8->down_mx_sf, low_bf16,
+                               num_tokens, rank, hc_dim, stream)) {
+      hc_silu_scale_fp8<<<num_tokens, 32u, 0, s>>>(low_bf16, low_fp8, low_scale, num_tokens, rank,
+                                                   inv_hc);
+      dim3 grid(hidden_size / HUM_BD, (num_tokens + HUM_BM - 1u) / HUM_BM, 1u);
+      if (y_mx_q != nullptr && y_mx_sf != nullptr && (hidden_size % 32u == 0u)) {
+        const std::uint32_t inner_pad = ((hidden_size / 32u) + 3u) & ~3u;
+        hc_up_mix_fp8_nt_mx<<<grid, 256u, 0, s>>>(
+            low_fp8, low_scale, fp8->up_wt_fp8, fp8->up_wt_scale, normed_q, normed_sf,
+            static_cast<__nv_bfloat16*>(y_out_bf16), y_mx_q, y_mx_sf, num_tokens, hidden_size, rank,
+            inv_hc, inner_pad);
+      } else {
+        hc_up_mix_fp8_nt<<<grid, 256u, 0, s>>>(
+            low_fp8, low_scale, fp8->up_wt_fp8, fp8->up_wt_scale, normed_q, normed_sf,
+            static_cast<__nv_bfloat16*>(y_out_bf16), num_tokens, hidden_size, rank, inv_hc);
+      }
+      return;
+    }
+  }
+
+  // Prefill BF16 tensor-core GEMM collapse fallback.
   auto* normed_bf16 = reinterpret_cast<__nv_bfloat16*>(hc_normed_f32);
   auto* low_bf16 = reinterpret_cast<__nv_bfloat16*>(hc_low_f32);
   if (!already_staged) {
@@ -762,11 +938,11 @@ void launch_gpu_topk(const void* logits_bf16, TopKEntry* block_scratch, TopKEntr
   if (vocab_size == 0 || k == 0) return;
   k = std::min<std::uint32_t>(k, static_cast<std::uint32_t>(kTopKMax));
   auto s = static_cast<cudaStream_t>(stream);
-  topk_multi_pass1_fast_kernel<<<dim3(kTopKBlocks, 1u, 1u), 256, 0, s>>>(
-      static_cast<const __nv_bfloat16*>(logits_bf16), block_scratch, vocab_size, k, suppress_tok,
-      nullptr);
-  topk_multi_pass2_fast_kernel<<<1u, 256, 0, s>>>(
-      block_scratch, topk_out, static_cast<std::uint32_t>(kTopKBlocks) * k, k);
+  launch_pdl(topk_multi_pass1_fast_kernel, dim3(kTopKBlocks, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+             static_cast<const __nv_bfloat16*>(logits_bf16), block_scratch, vocab_size, k,
+             suppress_tok, static_cast<const std::uint32_t*>(nullptr));
+  launch_pdl(topk_multi_pass2_fast_kernel, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+             block_scratch, topk_out, static_cast<std::uint32_t>(kTopKBlocks) * k, k);
 }
 
 void launch_gpu_topk_multi_devsuppress(const void* logits_bf16, TopKEntry* block_scratch,
@@ -776,11 +952,11 @@ void launch_gpu_topk_multi_devsuppress(const void* logits_bf16, TopKEntry* block
   if (num_rows == 0 || vocab_size == 0 || k == 0) return;
   k = std::min<std::uint32_t>(k, static_cast<std::uint32_t>(kTopKMax));
   auto s = static_cast<cudaStream_t>(stream);
-  topk_multi_pass1_fast_kernel<<<dim3(kTopKBlocks, num_rows, 1u), 256, 0, s>>>(
-      static_cast<const __nv_bfloat16*>(logits_bf16), block_scratch, vocab_size, k, 0xFFFFFFFFu,
-      d_suppress_tok);
-  topk_multi_pass2_fast_kernel<<<num_rows, 256, 0, s>>>(
-      block_scratch, topk_out, static_cast<std::uint32_t>(kTopKBlocks) * k, k);
+  launch_pdl(topk_multi_pass1_fast_kernel, dim3(kTopKBlocks, num_rows, 1u), dim3(256u, 1u, 1u), 0u,
+             s, static_cast<const __nv_bfloat16*>(logits_bf16), block_scratch, vocab_size, k,
+             0xFFFFFFFFu, d_suppress_tok);
+  launch_pdl(topk_multi_pass2_fast_kernel, dim3(num_rows, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+             block_scratch, topk_out, static_cast<std::uint32_t>(kTopKBlocks) * k, k);
 }
 
 }  // namespace glitter::sparkqwen

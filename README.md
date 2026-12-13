@@ -49,6 +49,7 @@ All five production models co-resident in **one Glitter process** (`~60.9 GiB` G
 | `flashhead` | SoulX-FlashHead 1.3B SM121 NVFP4 DiT + W2V2/VAE TRT | `1.09 GiB` | **`430–492 ms / 24f`** (`49–56 fps`) |
 | `parakeet` | NVIDIA Parakeet Unified EN 0.6B (TRT FP16 + C++ RNNT) | `0.00 GiB` (`1.3 GiB` priv) | **`88–99 ms`** / `8.45 s` WAV (`~90× RT`) |
 | `sparkscore` | SparkScore `d3-ultra` 27B NVFP4 (48 GDN + 16 `prefix_bidir`) | `18.11 GiB` | **`174 ms`** warm (3-question `systemone`) |
+| `sparkqwen` | Qwen4-35B-A3B NVFP4/MXFP8 + DFlash2 + ViT (default `single-box` mind) | `21.23 GiB` | **`62.3 tok/s`** K=1 / **`86–150 tok/s`** DFlash2, **`6,201–6,215 tok/s`** prefill, **`0.01–0.05 ms`** exact replay |
 | `inkling` | Inkling 2 Mini 26.4B/3.4B Looped MoE NVFP4 (`64K` BF16 KV) | `14.33 GiB` | **`42–44.3 tok/s`**, tool calls + SSE, **`0` A/V underruns** |
 
 ## Measured GB10 (SM 12.1) SparkLive Benchmarks
@@ -171,7 +172,7 @@ An avatar made by hand (voice references loaded with the voice pack, a motion ba
   - `sparkles/parakeet/` — NVIDIA Parakeet Unified EN 0.6B STT (FastConformer TRT FP16 + native C++ log-Mel + 2L LSTM/Joint greedy RNNT)
   - `sparkles/sparkscore/` — SparkScore `d3-ultra` 27B NVFP4 (64L Qwen3.5 48 GDN + 16 `prefix_bidir` + calibrated FP32 readout; no TensorRT)
   - `sparkles/inkling/` — Inkling 2 Mini Spark NVFP4 (24L→48 looped 128E top-8 MoE, 40 SWA + 8 Global no-RoPE, 64K pure BF16 KV, Hard-RT yield hook; no TensorRT)
-  - `sparkles/sparkqwen/` — Qwen4-35B-A3B SM121 NVFP4/MXFP8 MoE + ViT multimodal LLM with DFlash2 speculative decoding and incremental SSE XML tool calls
+  - `sparkles/sparkqwen/` — Qwen4-35B-A3B SM121 NVFP4/MXFP8 MoE + ViT multimodal LLM (default `sparklive-single-box` mind): TC GQA=8 Split-K QSA decode, FP8/MXFP8 mHC + MLP→Attn staging fusion, BF16 GDN state, Q2-screened exact 248K LM head, exact-FP8 hot-49K DFlash2 + Dual-SAM copy drafter, exact prompt-tail replay, and incremental SSE XML tool calls
   - `sparkles/flux2/` & `sparkles/wan_motion/` — On-demand cold-start portrait & idle-clip generator Sparkles for Avatar Studio
   - `sparkles/qwen/` — Pure CUDA Qwen2.5/Qwen3 SM121 LLM & Embedder/Scorer (zero TRT, zero cuBLAS)
   - `sparkles/ltx23/` — the LTX-2.x live video engine beside FlashHead (scenes, gesture and idle-clip forging that returns to the portrait); builds the `ltx23` plugin for LTX-2.3 weights

@@ -31,7 +31,7 @@ struct Qwen4MoeRoutedLayerPtrs {
 };
 
 struct GdnCommitLayerDesc {
-  float* h{nullptr};                   // [nv, 128, 128] FP32
+  void* h{nullptr};                    // [nv, 128, 128] FP32 or BF16
   float* conv{nullptr};                // [conv_dim, 4] FP32
   const void* stage_qkv{nullptr};      // [kmax, conv_dim] BF16
   const float* stage_gb{nullptr};      // [kmax, 2 * nv] FP32
@@ -61,11 +61,58 @@ void launch_hc_expand(const void* hidden_bf16, float* streams_f32, std::uint32_t
 /// cuBLASLt tiled UE8M0 scales of `y_out` in the same fused `hc_up_mix_bf16_nt_mx` pass!
 /// If `already_staged == true`, skips `hc_pre_stage_bf16` and `inject_w` GEMM (already populated
 /// by `launch_hc_post_stage_inject_bf16` from the preceding sublayer seam!).
+/// Load-time quantized FP8 / MXFP8 mHC views for a single mHC site (`attn_hc`, `mlp_hc`, `hc_head`).
+struct HcFp8Views {
+  // Decode/verify block-scaled FP8 (`qwen4exp_hc_fp8_mma.cu`)
+  const std::uint8_t* down_fp8{nullptr};     // [rank, 4*H] swizzled E4M3
+  const std::uint16_t* down_s{nullptr};      // [rank, 4*H/32] swizzled FP16 (x16)
+  const std::uint8_t* up_fp8{nullptr};       // [rank, 4*H] warp-coalesced E4M3
+  const float* up_s{nullptr};                // [H/32, rank] FP32 (x256)
+  // Prefill Wave 2E MXFP8/FP8 (`hc_post_stage_inject.cu` + `hc_up_mix_fp8_nt[_mx]`)
+  const std::uint8_t* down_mx_w{nullptr};    // [rank, 4*H] E4M3
+  const std::uint8_t* down_mx_sf{nullptr};   // cuBLASLt tiled UE8M0
+  const std::uint8_t* up_wt_fp8{nullptr};    // [4*H, rank] E4M3
+  const float* up_wt_scale{nullptr};         // [4*H] FP32
+};
+
 /// One-time load-time transpose of `[rank, hc*H]` BF16 -> `[hc*H, rank]` BF16 (`up_wt`).
 void launch_hc_transpose_bf16(const void* up_w_transposed_bf16, void* up_wt_bf16,
                               std::uint32_t rank, std::uint32_t hc_dim, void* stream);
 
-void launch_hc_pre_collapse(const float* streams_f32, const float* hc_norm_w_f32,
+/// One-time load-time block-scaled FP8 quantization for mHC decode/verify (`qwen4exp_hc_fp8_mma.cu`).
+void launch_hc_quant_decode_fp8(const void* down_w_bf16, const void* up_w_transposed_bf16,
+                                std::uint8_t* down_fp8, std::uint16_t* down_s,
+                                std::uint8_t* up_fp8, float* up_s, std::uint32_t hidden_size,
+                                std::uint32_t hc_mult, std::uint32_t rank, void* stream);
+
+/// One-time load-time MXFP8/FP8 quantization for Wave 2E mHC prefill (`down_mx` + `up_wt_fp8`).
+void launch_hc_quant_prefill_mx8(const void* down_w_bf16, const void* up_w_transposed_bf16,
+                                 void* tmp_up_wt_bf16, std::uint8_t* down_mx_w,
+                                 std::uint8_t* down_mx_sf, std::uint8_t* up_wt_fp8,
+                                 float* up_wt_scale, std::uint32_t hidden_size,
+                                 std::uint32_t hc_mult, std::uint32_t rank, void* stream);
+
+void launch_hc_f32_to_bf16(const float* src_f32, void* dst_bf16, std::uint32_t num_elems,
+                           void* stream);
+
+void launch_hc_bf16_to_f32(const void* src_bf16, float* dst_f32, std::uint32_t num_elems,
+                           void* stream);
+
+void launch_hc_post_bf16_hw(const void* block_out_bf16, void* streams_bf16, const float* inj_f32,
+                            std::uint32_t num_tokens, std::uint32_t hidden_size,
+                            std::uint32_t hc_mult, void* stream);
+
+/// Fused Wave 2E prefill mHC seam (`hc_post` + `hc_pre_stage` + exact BF16 `hc_inject` -> MXFP8 normed).
+/// Supports either FP32 or BF16 highway (`streams_is_bf16`) for `H == 2048, hc == 4`.
+void launch_hc_post_stage_inject_mx8(const void* block_out_bf16, void* streams_ptr,
+                                     bool streams_is_bf16, const float* inj_in_f32,
+                                     const float* next_hc_norm_w_f32,
+                                     const void* next_inject_w_bf16, std::uint8_t* normed_q,
+                                     std::uint8_t* normed_sf, float* next_inj_out_f32,
+                                     std::uint32_t num_tokens, std::uint32_t hidden_size,
+                                     std::uint32_t hc_mult, float eps, void* stream);
+
+void launch_hc_pre_collapse(const void* streams_ptr, const float* hc_norm_w_f32,
                             const void* down_w_bf16, const void* up_w_transposed_bf16,
                             const void* inject_w_bf16, void* y_out_bf16, float* inj_out_f32,
                             float* hc_normed_f32, float* hc_low_f32, void* hc_up_wt_bf16,
@@ -73,7 +120,9 @@ void launch_hc_pre_collapse(const float* streams_f32, const float* hc_norm_w_f32
                             std::uint32_t hidden_size, std::uint32_t hc_mult, std::uint32_t rank,
                             float eps, void* stream, bool already_staged = false,
                             std::uint8_t* y_mx_q = nullptr, std::uint8_t* y_mx_sf = nullptr,
-                            const void* pretransposed_up_wt_bf16 = nullptr);
+                            const void* pretransposed_up_wt_bf16 = nullptr,
+                            const HcFp8Views* fp8 = nullptr, bool streams_is_bf16 = false,
+                            std::uint8_t* normed_q = nullptr, std::uint8_t* normed_sf = nullptr);
 
 void launch_hc_post(const void* block_out_bf16, float* streams_f32, const float* inj_f32,
                     std::uint32_t num_tokens, std::uint32_t hidden_size, std::uint32_t hc_mult,
@@ -211,6 +260,23 @@ void launch_mxfp8_linear_multi(const void* a_bf16, const std::uint8_t* w0, const
                                const std::uint8_t* w2, const std::uint8_t* s2, void* c2,
                                std::uint32_t N2, std::uint32_t M, std::uint32_t K, void* stream);
 
+/// Fused 4-projection Tensor-Core MXFP8 GEMV (`M <= 32`) sharing input `A[M, K]` in 1 launch
+/// (used on all 10 QSA layers to fuse `qsa_q`, `qsa_k`, `qsa_v`, and `qsa_idx_qk`).
+void launch_mxfp8_linear_quad(const void* a_bf16, const std::uint8_t* w0, const std::uint8_t* s0,
+                              void* c0, std::uint32_t N0, const std::uint8_t* w1,
+                              const std::uint8_t* s1, void* c1, std::uint32_t N1,
+                              const std::uint8_t* w2, const std::uint8_t* s2, void* c2,
+                              std::uint32_t N2, const std::uint8_t* w3, const std::uint8_t* s3,
+                              void* c3, std::uint32_t N3, std::uint32_t M, std::uint32_t K,
+                              void* stream);
+
+/// Fused MXFP8 gate + up + SwiGLU (`SiLU(A @ W_gate^T) * (A @ W_up^T)`) in ONE launch (`M <= 32`)
+/// for separate `W_gate` / `W_up` MXFP8 weights (eliminates 40 `silu_mul_bf16` launches/step!).
+void launch_mxfp8_swiglu_sep(const void* a_bf16, const std::uint8_t* w_gate,
+                             const std::uint8_t* s_gate, const std::uint8_t* w_up,
+                             const std::uint8_t* s_up, void* out_bf16, std::uint32_t M,
+                             std::uint32_t N, std::uint32_t K, void* stream);
+
 /// Fused 2-projection Tensor-Core MXFP8 GEMV (`M <= 32`) writing `c0` and `c1` with shared row
 /// stride `out_stride` (e.g. GDN `qkv` at offset 0 and `z` at offset `conv_dim` in `[M, conv+val]`,
 /// eliminating all 30 `gdn_pack_qkvz_kernel` launches & copies during DFlash2 verify!).
@@ -225,9 +291,36 @@ void launch_lm_head(const void* a_bf16, const void* w_ptr, const float* row_scal
                     void* logits_bf16, std::uint32_t M, std::uint32_t vocab_size,
                     std::uint32_t hidden_size, void* stream);
 
+/// Q2-screened + exact target LM head (`lm_head_q2_exact.cu`, `M <= 16`, `K % 512 == 0`, `K <= 2560`).
+inline constexpr std::uint32_t kLmHeadQ2CandStride = 2048u;
+
+inline std::size_t lm_head_q2_codes_bytes(std::uint32_t vocab_size,
+                                          std::uint32_t hidden_size) noexcept {
+  const std::size_t ntiles = (static_cast<std::size_t>(vocab_size) + 15u) >> 4;
+  const std::size_t G = static_cast<std::size_t>(hidden_size) >> 5;
+  return ntiles * G * 32u * sizeof(std::uint32_t);
+}
+
+inline std::size_t lm_head_q2_scales_bytes(std::uint32_t vocab_size,
+                                           std::uint32_t hidden_size) noexcept {
+  const std::size_t ntiles = (static_cast<std::size_t>(vocab_size) + 15u) >> 4;
+  const std::size_t G = static_cast<std::size_t>(hidden_size) >> 5;
+  return ntiles * G * 16u * sizeof(std::uint32_t);  // half2 = 4 bytes
+}
+
+void launch_lm_head_q2_quantize(const void* w_ptr, const float* row_scale_f32, bool is_fp8,
+                                std::uint32_t* codes_u32, void* scales_h2, std::uint32_t vocab_size,
+                                std::uint32_t hidden_size, void* stream);
+
+void launch_lm_head_q2_exact(const void* a_bf16, const void* w_ptr, const float* row_scale_f32,
+                             bool is_fp8, const std::uint32_t* q2_codes, const void* q2_scales_h2,
+                             int* row_max_i32, std::uint32_t* cand_count_u32,
+                             std::uint32_t* cand_ids_u32, void* logits_bf16, std::uint32_t M,
+                             std::uint32_t vocab_size, std::uint32_t hidden_size, void* stream);
+
 // ── Gated DeltaNet (`kernels_gdn.cu`) ─────────────────────────────────────────
 
-void launch_gdn_decode_fused(float* h_state, float* conv_state, const void* qkv_bf16,
+void launch_gdn_decode_fused(void* h_state, bool h_is_bf16, float* conv_state, const void* qkv_bf16,
                              const void* conv_w_bf16, const void* ba_in_bf16,
                              const void* ba_w_bf16, const float* a_log_f32,
                              const float* dt_bias_f32, float* gate_scratch, float* beta_scratch,
@@ -238,7 +331,7 @@ void launch_gdn_decode_fused(float* h_state, float* conv_state, const void* qkv_
 
 /// Deferred multi-row GDN verify (`K = 1..8`) without mutating live `h_state` / `conv_state`.
 /// Stages `stage_qkv` and `stage_gb` so `launch_gdn_commit_layers` replays exact accepted prefix.
-void launch_gdn_verify_defer(float* h_state, float* conv_state, void* stage_qkv_bf16,
+void launch_gdn_verify_defer(void* h_state, bool h_is_bf16, float* conv_state, void* stage_qkv_bf16,
                              float* stage_gb_f32, void* scratch_qkvz_bf16, const void* qkv_bf16,
                              const void* z_gate_bf16, const void* conv_w_bf16,
                              const void* ba_in_bf16, const void* ba_w_bf16, const float* a_log_f32,
@@ -250,22 +343,25 @@ void launch_gdn_verify_defer(float* h_state, float* conv_state, void* stage_qkv_
                              const std::uint32_t* d_fuse_commit_n = nullptr);
 
 /// Single-launch commit across all 30 GDN layers for `accepted_tokens` (`1..8`) from verify stage.
-void launch_gdn_commit_layers(const GdnCommitLayerDesc* layers, std::uint32_t num_layers,
-                              std::uint32_t accepted_tokens, std::uint32_t num_k_heads,
-                              std::uint32_t num_v_heads, std::uint32_t head_dim, float l2_eps,
-                              void* stream);
+void launch_gdn_commit_layers(const GdnCommitLayerDesc* layers, bool h_is_bf16,
+                              std::uint32_t num_layers, std::uint32_t accepted_tokens,
+                              std::uint32_t num_k_heads, std::uint32_t num_v_heads,
+                              std::uint32_t head_dim, float l2_eps, void* stream);
 
 /// Multi-token GDN prefill (`T >= 1`). When `out_mx_q != nullptr`, fuses sigmoid-gated RMSNorm
 /// directly into cuBLASLt MXFP8 `(out_mx_q, out_mx_sf)` (skipping BF16 round-trip for `gdn_out`).
-void launch_gdn_prefill(float* h_state, float* conv_state, const void* qkv_in_bf16,
-                        void* qkv_conv_bf16, const void* conv_w_bf16, const void* ba_in_bf16,
-                        const void* ba_w_bf16, float* ba_raw_f32, const float* a_log_f32,
-                        const float* dt_bias_f32, float* gate_f32, float* beta_f32,
-                        const void* z_gate_bf16, const void* norm_w_bf16, void* gdn_raw_out_bf16,
-                        void* out_bf16, std::uint32_t num_tokens, std::uint32_t num_k_heads,
-                        std::uint32_t num_v_heads, std::uint32_t hidden_size,
-                        std::uint32_t head_dim, std::uint32_t conv_k, float norm_eps, void* stream,
-                        std::uint8_t* out_mx_q = nullptr, std::uint8_t* out_mx_sf = nullptr);
+/// When `h_is_bf16 == true`, widens `h_state` into `h_f32_tmp` for exact FP32 chunked TC prefill
+/// and narrows back to BF16 after the chunk.
+void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* conv_state,
+                        const void* qkv_in_bf16, void* qkv_conv_bf16, const void* conv_w_bf16,
+                        const void* ba_in_bf16, const void* ba_w_bf16, float* ba_raw_f32,
+                        const float* a_log_f32, const float* dt_bias_f32, float* gate_f32,
+                        float* beta_f32, const void* z_gate_bf16, const void* norm_w_bf16,
+                        void* gdn_raw_out_bf16, void* out_bf16, std::uint32_t num_tokens,
+                        std::uint32_t num_k_heads, std::uint32_t num_v_heads,
+                        std::uint32_t hidden_size, std::uint32_t head_dim, std::uint32_t conv_k,
+                        float norm_eps, void* stream, std::uint8_t* out_mx_q = nullptr,
+                        std::uint8_t* out_mx_sf = nullptr);
 
 // ── QSA Full Attention (`kernels_qsa.cu`) ─────────────────────────────────────
 
@@ -318,9 +414,39 @@ void launch_qsa_indexer_pool_range(const void* idx_k_norm_w_bf16, const void* ra
                                    std::uint32_t idx_rot, std::uint32_t ratio, float rope_theta,
                                    float rms_eps, void* stream);
 
+struct QsaPoolLayerDesc {
+  const void* k_norm_w{nullptr};
+  const void* raw_k_cache{nullptr};
+  void* block_keys_cache{nullptr};
+};
+
+/// Batched single-launch pooling of newly completed 4-token blocks across all QSA layers.
+void launch_qsa_indexer_pool_layers(const QsaPoolLayerDesc* layers, std::uint32_t num_layers,
+                                    std::uint32_t first_pos, std::uint32_t accepted_tokens,
+                                    std::uint32_t idx_hd, std::uint32_t idx_rot,
+                                    std::uint32_t ratio, float rope_theta, float rms_eps,
+                                    void* stream);
+
+/// Required scratch bytes for the shared prefill-only FP8 QSA KV shadow buffer.
+inline std::size_t qsa_fp8_shadow_bytes(std::uint32_t max_ctx, std::uint32_t num_kv_heads) noexcept {
+  const std::size_t n_blocks = (static_cast<std::size_t>(max_ctx) + 3u) / 4u;
+  const std::size_t total_pad = n_blocks * 4u;
+  const std::size_t k_bytes = (static_cast<std::size_t>(num_kv_heads) * total_pad * 256u + 255u) &
+                              ~std::size_t(255u);
+  const std::size_t v_bytes =
+      (static_cast<std::size_t>(num_kv_heads) * n_blocks * 256u * sizeof(std::uint32_t) + 255u) &
+      ~std::size_t(255u);
+  const std::size_t sc_bytes =
+      (static_cast<std::size_t>(num_kv_heads) * total_pad * sizeof(float) + 255u) &
+      ~std::size_t(255u);
+  return k_bytes + v_bytes + 2u * sc_bytes;
+}
+
 /// Run QSA full attention for `[first_pos, first_pos + num_tokens)`.
 /// When `out_mx_q != nullptr` (W8A8 prefill), fuses `attn_out * sigmoid(gate)` directly into
 /// MXFP8 `(out_mx_q, out_mx_sf)` instead of writing BF16 `attn_out`.
+/// When `fp8_shadow_scratch != nullptr`, uses prefill-only FP8 E4M3 QSA attention (`nkv=2`) for
+/// sparse rows while keeping the decode KV cache 100% pure BF16.
 void launch_qsa_attention_and_gate(
     const void* q_bf16, const void* gate_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
     const int* identity_block_table, const void* idx_qk_bf16, const void* idx_q_norm_w_bf16,
@@ -329,7 +455,8 @@ void launch_qsa_attention_and_gate(
     std::uint32_t num_q_heads, std::uint32_t num_kv_heads, std::uint32_t head_dim,
     std::uint32_t idx_heads, std::uint32_t idx_hd, std::uint32_t idx_rot, std::uint32_t ratio,
     std::uint32_t block_topk, std::uint32_t kv_block_size, float rope_theta, float rms_eps,
-    void* stream, std::uint8_t* out_mx_q = nullptr, std::uint8_t* out_mx_sf = nullptr);
+    void* stream, std::uint8_t* out_mx_q = nullptr, std::uint8_t* out_mx_sf = nullptr,
+    void* fp8_shadow_scratch = nullptr);
 
 /// CUDA-graph-safe QSA decode/verify attention (`num_tokens = 1..8`) reading `kv_pos = d_step_pos[0]`
 /// and `rope_pos = d_step_pos[1]`, supporting BOTH inert (`!active_qsa`) and active (`active_qsa`).
@@ -354,7 +481,7 @@ void launch_silu_mul_bf16(const void* gate_bf16, const void* up_bf16, void* out_
                           std::uint32_t num_elems, void* stream);
 
 /// Routed NVFP4 MoE + gated shared-expert blend (+ optional fused `hc_post` into `streams_f32`
-/// when `hc_streams_f32 != nullptr && hc_inj_f32 != nullptr` on the `T <= 128` TC3 path!).
+/// and optional fused next-layer `hc_pre_stage` into `next_hc_normed_f32` on the `T <= 128` TC3 path!).
 void launch_qwen4_moe_routed_and_blend(
     const void* x_bf16, const Qwen4MoeRoutedLayerPtrs& ptrs, const std::uint32_t* topk_ids_u32,
     const float* topk_weights_f32, const void* shared_out_bf16, const void* shared_gate_w_bf16,
@@ -363,6 +490,8 @@ void launch_qwen4_moe_routed_and_blend(
     int* scratch_sorted_tok_i32, int* scratch_tok_to_perm_i32, std::uint32_t num_tokens,
     std::uint32_t hidden_size, std::uint32_t moe_inter, std::uint32_t num_experts,
     std::uint32_t top_k, void* stream, float* hc_streams_f32 = nullptr,
-    const float* hc_inj_f32 = nullptr, std::uint32_t hc_mult = 4u);
+    const float* hc_inj_f32 = nullptr, std::uint32_t hc_mult = 4u,
+    const float* next_hc_norm_w_f32 = nullptr, float* next_hc_normed_f32 = nullptr,
+    float rms_eps = 1e-6f);
 
 }  // namespace glitter::sparkqwen

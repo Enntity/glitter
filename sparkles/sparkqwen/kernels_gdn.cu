@@ -325,9 +325,32 @@ __global__ void gdn_prefill_gated_rms_sigmoid_kernel(
   }
 }
 
+__global__ void gdn_h_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src,
+                                         float* __restrict__ dst, std::uint32_t n_vec4) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_vec4) return;
+  const uint2 v = reinterpret_cast<const uint2*>(src)[i];
+  const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+  const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+  reinterpret_cast<float4*>(dst)[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+__global__ void gdn_h_f32_to_bf16_kernel(const float* __restrict__ src,
+                                         __nv_bfloat16* __restrict__ dst, std::uint32_t n_vec4) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_vec4) return;
+  const float4 v = reinterpret_cast<const float4*>(src)[i];
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+  uint2 out;
+  out.x = *reinterpret_cast<const unsigned int*>(&b0);
+  out.y = *reinterpret_cast<const unsigned int*>(&b1);
+  reinterpret_cast<uint2*>(dst)[i] = out;
+}
+
 }  // namespace
 
-void launch_gdn_decode_fused(float* h_state, float* conv_state, const void* qkv_bf16,
+void launch_gdn_decode_fused(void* h_state, bool h_is_bf16, float* conv_state, const void* qkv_bf16,
                              const void* conv_w_bf16, const void* ba_in_bf16,
                              const void* ba_w_bf16, const float* a_log_f32,
                              const float* dt_bias_f32, float* gate_scratch, float* beta_scratch,
@@ -336,18 +359,32 @@ void launch_gdn_decode_fused(float* h_state, float* conv_state, const void* qkv_
                              std::uint32_t hidden_size, std::uint32_t head_dim, float l2_eps,
                              float norm_eps, void* stream) {
   auto s = static_cast<cudaStream_t>(stream);
-  launch_pdl(qwen4exp_gdn_decode_fused, dim3(num_v_heads, 1u, 1u), dim3(QDF_D, 1u, 1u), 0u, s,
-             h_state, conv_state, static_cast<const __nv_bfloat16*>(qkv_bf16),
-             static_cast<const __nv_bfloat16*>(conv_w_bf16),
-             static_cast<const __nv_bfloat16*>(ba_in_bf16),
-             static_cast<const __nv_bfloat16*>(ba_w_bf16), a_log_f32, dt_bias_f32, gate_scratch,
-             beta_scratch, static_cast<const __nv_bfloat16*>(z_gate_bf16),
-             static_cast<const __nv_bfloat16*>(norm_w_bf16),
-             static_cast<__nv_bfloat16*>(out_bf16), num_k_heads, num_v_heads, hidden_size, head_dim,
-             l2_eps, norm_eps);
+  if (h_is_bf16) {
+    launch_pdl(qwen4exp_gdn_decode_fused_bf16, dim3(num_v_heads, 1u, 1u), dim3(QDF_D, 1u, 1u), 0u,
+               s, static_cast<__nv_bfloat16*>(h_state), conv_state,
+               static_cast<const __nv_bfloat16*>(qkv_bf16),
+               static_cast<const __nv_bfloat16*>(conv_w_bf16),
+               static_cast<const __nv_bfloat16*>(ba_in_bf16),
+               static_cast<const __nv_bfloat16*>(ba_w_bf16), a_log_f32, dt_bias_f32, gate_scratch,
+               beta_scratch, static_cast<const __nv_bfloat16*>(z_gate_bf16),
+               static_cast<const __nv_bfloat16*>(norm_w_bf16),
+               static_cast<__nv_bfloat16*>(out_bf16), num_k_heads, num_v_heads, hidden_size,
+               head_dim, l2_eps, norm_eps);
+  } else {
+    launch_pdl(qwen4exp_gdn_decode_fused, dim3(num_v_heads, 1u, 1u), dim3(QDF_D, 1u, 1u), 0u, s,
+               static_cast<float*>(h_state), conv_state,
+               static_cast<const __nv_bfloat16*>(qkv_bf16),
+               static_cast<const __nv_bfloat16*>(conv_w_bf16),
+               static_cast<const __nv_bfloat16*>(ba_in_bf16),
+               static_cast<const __nv_bfloat16*>(ba_w_bf16), a_log_f32, dt_bias_f32, gate_scratch,
+               beta_scratch, static_cast<const __nv_bfloat16*>(z_gate_bf16),
+               static_cast<const __nv_bfloat16*>(norm_w_bf16),
+               static_cast<__nv_bfloat16*>(out_bf16), num_k_heads, num_v_heads, hidden_size,
+               head_dim, l2_eps, norm_eps);
+  }
 }
 
-void launch_gdn_verify_defer(float* h_state, float* conv_state, void* stage_qkv_bf16,
+void launch_gdn_verify_defer(void* h_state, bool h_is_bf16, float* conv_state, void* stage_qkv_bf16,
                              float* stage_gb_f32, void* scratch_qkvz_bf16, const void* qkv_bf16,
                              const void* z_gate_bf16, const void* conv_w_bf16,
                              const void* ba_in_bf16, const void* ba_w_bf16, const float* a_log_f32,
@@ -395,16 +432,25 @@ void launch_gdn_verify_defer(float* h_state, float* conv_state, void* stage_qkv_
   rows.seq[0].row0 = 0u;
   rows.seq[0].k = num_rows;
   rows.seq[0].fuse_n = d_fuse_commit_n;
-  qwen4exp_gdn_verify_defer_rows<<<dim3(num_v_heads, 1u, 1u), QDF_D, 0, s>>>(
-      rows, qkvz_packed, static_cast<const __nv_bfloat16*>(conv_w_bf16), gates_f32,
-      static_cast<const __nv_bfloat16*>(norm_w_bf16), static_cast<__nv_bfloat16*>(out_bf16),
-      num_k_heads, num_v_heads, head_dim, qkvz_stride, l2_eps, norm_eps);
+  if (h_is_bf16) {
+    launch_pdl(qwen4exp_gdn_verify_defer_rows_bf16, dim3(num_v_heads, 1u, 1u), dim3(QDF_D, 1u, 1u),
+               0u, s, rows, qkvz_packed, static_cast<const __nv_bfloat16*>(conv_w_bf16), gates_f32,
+               static_cast<const __nv_bfloat16*>(norm_w_bf16),
+               static_cast<__nv_bfloat16*>(out_bf16), num_k_heads, num_v_heads, head_dim,
+               qkvz_stride, l2_eps, norm_eps);
+  } else {
+    launch_pdl(qwen4exp_gdn_verify_defer_rows, dim3(num_v_heads, 1u, 1u), dim3(QDF_D, 1u, 1u), 0u,
+               s, rows, qkvz_packed, static_cast<const __nv_bfloat16*>(conv_w_bf16), gates_f32,
+               static_cast<const __nv_bfloat16*>(norm_w_bf16),
+               static_cast<__nv_bfloat16*>(out_bf16), num_k_heads, num_v_heads, head_dim,
+               qkvz_stride, l2_eps, norm_eps);
+  }
 }
 
-void launch_gdn_commit_layers(const GdnCommitLayerDesc* layers, std::uint32_t num_layers,
-                              std::uint32_t accepted_tokens, std::uint32_t num_k_heads,
-                              std::uint32_t num_v_heads, std::uint32_t head_dim, float l2_eps,
-                              void* stream) {
+void launch_gdn_commit_layers(const GdnCommitLayerDesc* layers, bool h_is_bf16,
+                              std::uint32_t num_layers, std::uint32_t accepted_tokens,
+                              std::uint32_t num_k_heads, std::uint32_t num_v_heads,
+                              std::uint32_t head_dim, float l2_eps, void* stream) {
   if (num_layers == 0 || accepted_tokens == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
   std::uint32_t done = 0u;
@@ -421,21 +467,27 @@ void launch_gdn_commit_layers(const GdnCommitLayerDesc* layers, std::uint32_t nu
       arg.layer[i].stage_gb = layers[done + i].stage_gb;
       arg.layer[i].conv_w = static_cast<const __nv_bfloat16*>(layers[done + i].conv_w);
     }
-    qwen4exp_gdn_commit_layers<<<dim3(num_v_heads, batch, 1u), QDF_D, 0, s>>>(
-        arg, accepted_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
+    if (h_is_bf16) {
+      launch_pdl(qwen4exp_gdn_commit_layers_bf16, dim3(num_v_heads, batch, 1u), dim3(QDF_D, 1u, 1u),
+                 0u, s, arg, accepted_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
+    } else {
+      launch_pdl(qwen4exp_gdn_commit_layers, dim3(num_v_heads, batch, 1u), dim3(QDF_D, 1u, 1u), 0u,
+                 s, arg, accepted_tokens, num_k_heads, num_v_heads, head_dim, l2_eps);
+    }
     done += batch;
   }
 }
 
-void launch_gdn_prefill(float* h_state, float* conv_state, const void* qkv_in_bf16,
-                        void* qkv_conv_bf16, const void* conv_w_bf16, const void* ba_in_bf16,
-                        const void* ba_w_bf16, float* ba_raw_f32, const float* a_log_f32,
-                        const float* dt_bias_f32, float* gate_f32, float* beta_f32,
-                        const void* z_gate_bf16, const void* norm_w_bf16, void* gdn_raw_out_bf16,
-                        void* out_bf16, std::uint32_t num_tokens, std::uint32_t num_k_heads,
-                        std::uint32_t num_v_heads, std::uint32_t hidden_size,
-                        std::uint32_t head_dim, std::uint32_t /*conv_k*/, float norm_eps,
-                        void* stream, std::uint8_t* out_mx_q, std::uint8_t* out_mx_sf) {
+void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* conv_state,
+                        const void* qkv_in_bf16, void* qkv_conv_bf16, const void* conv_w_bf16,
+                        const void* ba_in_bf16, const void* ba_w_bf16, float* ba_raw_f32,
+                        const float* a_log_f32, const float* dt_bias_f32, float* gate_f32,
+                        float* beta_f32, const void* z_gate_bf16, const void* norm_w_bf16,
+                        void* gdn_raw_out_bf16, void* out_bf16, std::uint32_t num_tokens,
+                        std::uint32_t num_k_heads, std::uint32_t num_v_heads,
+                        std::uint32_t hidden_size, std::uint32_t head_dim, std::uint32_t /*conv_k*/,
+                        float norm_eps, void* stream, std::uint8_t* out_mx_q,
+                        std::uint8_t* out_mx_sf) {
   if (num_tokens == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
   const std::uint32_t key_dim = num_k_heads * head_dim;
@@ -462,12 +514,25 @@ void launch_gdn_prefill(float* h_state, float* conv_state, const void* qkv_in_bf
       ba_raw_f32, a_log_f32, dt_bias_f32, gate_f32, beta_f32, num_tokens, num_k_heads, num_v_heads);
 
   ensure_gdn_smem_attr();
+  const std::uint32_t h_vec4 = (num_v_heads * head_dim * head_dim) / 4u;
+  float* h_work = static_cast<float*>(h_state);
+  if (h_is_bf16 && h_f32_tmp != nullptr) {
+    gdn_h_bf16_to_f32_kernel<<<(h_vec4 + 255u) / 256u, 256u, 0, s>>>(
+        static_cast<const __nv_bfloat16*>(h_state), h_f32_tmp, h_vec4);
+    h_work = h_f32_tmp;
+  }
+
   const auto* qkv_c = static_cast<const __nv_bfloat16*>(qkv_conv_bf16);
   dim3 gdn_grid(head_dim / 64u, num_v_heads, 1u);
   gdn_chunk_tc_prefill<<<gdn_grid, 256, gdn_chunk_tc::SMEM, s>>>(
-      h_state, qkv_c, qkv_c + key_dim, qkv_c + 2u * key_dim, gate_f32, beta_f32,
+      h_work, qkv_c, qkv_c + key_dim, qkv_c + 2u * key_dim, gate_f32, beta_f32,
       static_cast<__nv_bfloat16*>(gdn_raw_out_bf16), 1u, num_tokens, num_k_heads, num_v_heads,
       conv_dim, conv_dim, num_v_heads, 0u, nullptr, 0u, nullptr);
+
+  if (h_is_bf16 && h_f32_tmp != nullptr) {
+    gdn_h_f32_to_bf16_kernel<<<(h_vec4 + 255u) / 256u, 256u, 0, s>>>(
+        h_f32_tmp, static_cast<__nv_bfloat16*>(h_state), h_vec4);
+  }
 
   if (out_mx_q != nullptr && out_mx_sf != nullptr && head_dim == 128u) {
     launch_gdn_gated_rms_sigmoid_mx_impl(gdn_raw_out_bf16, z_gate_bf16, norm_w_bf16, out_mx_q,

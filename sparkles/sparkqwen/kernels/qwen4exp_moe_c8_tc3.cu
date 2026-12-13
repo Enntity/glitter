@@ -39,6 +39,7 @@
 // remote), units at C8_WS_UNITS, rows at C8_WS_ROWS, the G-done counters
 // at TC3_WS_DONE.
 
+#include "atlas_pdl.cuh"
 #include "qwen4exp_moe_c8.cuh"
 #include "qwen4exp_moe_tc.cuh"
 
@@ -141,11 +142,19 @@ struct Tc3Smem {
     unsigned item[2];
 };
 
+__device__ __forceinline__ uint4 tc3_ld_ca16(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.ca.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ void tc3_load(Tc3Frag& f, const unsigned char* b, const unsigned char* s) {
 #pragma unroll
     for (unsigned sb = 0; sb < TC3_SB; sb++) {
-        f.w[sb] = __ldcs((const uint4*)(b + 64 * sb));
-        f.e[sb] = __ldcs((const unsigned short*)(s + 8 * sb));
+        f.w[sb] = tc3_ld_ca16(b + 64 * sb);
+        f.e[sb] = __ldg((const unsigned short*)(s + 8 * sb));
     }
 }
 
@@ -359,5 +368,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4exp_moe_c8_tc3(TC3_ARG
     tc3_body<true>(TC3_PASS);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) qwen4exp_moe_c8_tc3_nc(TC3_ARGS) {
+    atlas_pdl_enter();
     tc3_body<false>(TC3_PASS);
 }

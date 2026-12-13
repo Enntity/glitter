@@ -39,9 +39,31 @@ __device__ __forceinline__ unsigned int w4_swz(unsigned int r, unsigned int j) {
     return W4_CHUNKS == 4 ? (j ^ ((r >> 1) & 3u)) : (j ^ ((r >> 2) & 1u));
 }
 
-__device__ __forceinline__ void w4_cp16(void* dst, const void* src, bool pred) {
-    const unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(d), "l"(src), "r"(pred ? 16u : 0u));
+__device__ __forceinline__ unsigned long long w4_pol_ef() {
+    unsigned long long p = 0ull;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
+    return p;
+}
+__device__ __forceinline__ unsigned long long w4_pol_el() {
+    unsigned long long p = 0ull;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+#endif
+    return p;
+}
+__device__ __forceinline__ void w4_cp16(void* dst, const void* src, bool pred, unsigned long long pol) {
+    unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("{ .reg .u32 t; mov.u32 t, %%tid.x; shr.u32 t, t, 20; add.u32 %0, %0, t; }"
+                 : "+r"(d));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+                 :: "r"(d), "l"(src), "r"(pred ? 16u : 0u), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(d), "l"(src), "r"(pred ? 16u : 0u));
+#endif
 }
 template <unsigned int N = W4_SROW>
 __device__ __forceinline__ void w4_cps(void* dst, const void* src, bool pred) {
@@ -112,6 +134,8 @@ __device__ __forceinline__ void w4_tile(
     static_assert(!MX8 || W4_BK == 128, "MX8: 64-byte stages");
     const unsigned int steps = K / (MX8 ? W4_ROW : W4_BK);   // a stage: W4_ROW bytes of a row
     const unsigned int kh = MX8 ? K : K / 2, ks = MX8 ? K / 32 : K / 16;   // bytes a row
+    const unsigned long long pol_ef = w4_pol_ef();
+    const unsigned long long pol_el = w4_pol_el();
 
     auto issue = [&](unsigned int s, unsigned int buf) {
         if (s < steps) {
@@ -121,13 +145,13 @@ __device__ __forceinline__ void w4_tile(
                 const unsigned int r = i / W4_CHUNKS, j = i % W4_CHUNKS;
                 const bool valid = r < rows_left;
                 const unsigned char* src = A + (size_t)(valid ? sm.tok[r] : 0) * kh + kb + 16 * j;
-                w4_cp16(&sm.a[buf][r][16 * w4_swz(r, j)], src, valid);
+                w4_cp16(&sm.a[buf][r][16 * w4_swz(r, j)], src, valid, pol_ef);
             }
             #pragma unroll
             for (unsigned int i = tid; i < 128 * W4_CHUNKS; i += 256) {
                 const unsigned int col = i / W4_CHUNKS, j = i % W4_CHUNKS;
                 const unsigned char* src = (col < 64 ? B0 + (size_t)(n0 + col) * kh : B1 + (size_t)(n1 + col - 64) * kh);
-                w4_cp16(&sm.b[buf][col][16 * w4_swz(col, j)], src + kb + 16 * j, true);
+                w4_cp16(&sm.b[buf][col][16 * w4_swz(col, j)], src + kb + 16 * j, true, pol_el);
             }
             // MX8: stages s and s + 1's scales (2 + 2 bytes) into pair buffer s / 2
             const unsigned int sb = MX8 ? (s / 2) % W4_STAGES : buf, so = MX8 ? (s / 2) * 4 : s * W4_SROW;
@@ -154,6 +178,7 @@ __device__ __forceinline__ void w4_tile(
         asm volatile("cp.async.wait_group %0;" ::"n"(W4_STAGES - 1));
         __syncthreads();
         const unsigned int sb = MX8 ? (s / 2) % W4_STAGES : buf;
+        if (wm * 64 < rows_left) {
         #pragma unroll
         for (unsigned int kk = 0; kk < W4_BK / 64; ++kk) {
             const unsigned int j0 = 2 * kk, j1 = j0 + 1;
@@ -175,6 +200,7 @@ __device__ __forceinline__ void w4_tile(
             }
             #pragma unroll
             for (unsigned int mt = 0; mt < 4; ++mt) {
+                if (wm * 64 + mt * 16 >= rows_left) break;
                 const unsigned int ra = wm * 64 + mt * 16 + q;
                 // A: rows 0-7 / 8-15 of the m16 tile, chunks j0 then j1 (lanes 8m ..: rows
                 // 8 (m % 2) .., chunk m / 2) -> a0 (q, j0), a1 (q + 8, j0), a2 (q, j1), a3 (q + 8, j1)
@@ -190,6 +216,7 @@ __device__ __forceinline__ void w4_tile(
                     else w4_mma(acc[mt * 4 + j], a0, a1, a2, a3, b[j][0], b[j][1], sfa, sfb[j]);
                 }
             }
+        }
         }
         __syncthreads();   // every warp done with `buf` before it is refilled
     }

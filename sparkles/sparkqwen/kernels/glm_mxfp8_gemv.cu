@@ -83,6 +83,31 @@ struct MxChunk {
 // B128: s0p is the f32 scale of the CTA's 128-row block at K block 0 (one
 // row of the [N/128, K/128] grid); chunk ch's scale is its (ch / 2)-th word,
 // read by every lane into t.s0 (as bits).
+// L1-allocating 16-byte global weight load with L2::256B prefetch (on GB10,
+// .ca achieves ~238 GB/s vs ~192 GB/s for L1-bypassing loads).
+__device__ __forceinline__ uint4 mx_ld_w16(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.ca.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+// Branchless exact E4M3x2 -> BF16x2 via hardware `cvt.rn.f16x2.e4m3x2` + FP32->BF16x2
+// (zero SMEM LUT, zero bank conflicts, zero integer branch overhead in inner MMA loop).
+__device__ __forceinline__ unsigned int mx_e4m3x2_to_bf16x2(
+    unsigned int two, __nv_bfloat162 sc, bool apply_scale
+) {
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(two), __NV_E4M3);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+    __nv_bfloat162 v = __floats2bfloat162_rn(f.x, f.y);
+    if (apply_scale) {
+        v = __hmul2(v, sc);
+    }
+    return *reinterpret_cast<const unsigned int*>(&v);
+}
+
 template <int NT, bool B128 = false>
 __device__ __forceinline__ void mx_load(
     MxChunk<NT>& t, const unsigned char* w0p, const unsigned char* w1p,
@@ -99,21 +124,21 @@ __device__ __forceinline__ void mx_load(
     if constexpr (B128) {
         (void)sstep;
         (void)s1p;
-        if (v0) t.w0 = *(const uint4*)(w0p + wo);
-        if (v1) t.w1 = *(const uint4*)(w1p + wo);
-        t.s0 = reinterpret_cast<const unsigned int*>(s0p)[ch >> 1];
+        if (v0) t.w0 = mx_ld_w16(w0p + wo);
+        if (v1) t.w1 = mx_ld_w16(w1p + wo);
+        t.s0 = __ldg(reinterpret_cast<const unsigned int*>(s0p) + (ch >> 1));
     } else {
         const unsigned long long so = (unsigned long long)ch * sstep;
-        if (v0) { t.w0 = *(const uint4*)(w0p + wo); t.s0 = s0p[so]; }
-        if (v1) { t.w1 = *(const uint4*)(w1p + wo); t.s1 = s1p[so]; }
+        if (v0) { t.w0 = mx_ld_w16(w0p + wo); t.s0 = __ldg(s0p + so); }
+        if (v1) { t.w1 = mx_ld_w16(w1p + wo); t.s1 = __ldg(s1p + so); }
     }
     #pragma unroll
     for (int i = 0; i < NT; i++) {
         const unsigned int row = 8u * i + g;
         if (row < M) {
             const uint4* xp = (const uint4*)(A + (unsigned long long)row * lda + kb);
-            t.x[i][0] = xp[0];
-            t.x[i][1] = xp[1];
+            t.x[i][0] = __ldg(xp);
+            t.x[i][1] = __ldg(xp + 1);
         }
     }
 }
@@ -181,17 +206,11 @@ __device__ __forceinline__ void mxfp8_gemv_tc_cta(
     unsigned int lda,
     unsigned int out_stride,
     unsigned int cta,
-    unsigned int ldw = 0u
+    unsigned int ldw = 0u,
+    const unsigned char* __restrict__ W_up = nullptr,
+    const unsigned char* __restrict__ S_up = nullptr
 ) {
-    // E4M3 byte -> BF16 bits (exact).
-    __shared__ unsigned short s_e4m3[256];
     __shared__ float s_red[MX_WARPS][MX_WARP][NT * 4];
-    for (unsigned int i = threadIdx.x; i < 256; i += blockDim.x) {
-        __nv_fp8_e4m3 f;
-        *reinterpret_cast<unsigned char*>(&f) = (unsigned char)i;
-        s_e4m3[i] = __bfloat16_as_ushort(__float2bfloat16((float)f));
-    }
-    __syncthreads();
 
     const unsigned int warp = threadIdx.x / MX_WARP;
     const unsigned int lane = threadIdx.x % MX_WARP;
@@ -222,9 +241,11 @@ __device__ __forceinline__ void mxfp8_gemv_tc_cta(
         // K-slice of a wider weight (0: K).
         const unsigned long long rs = (B128 && ldw != 0u) ? ldw : K;
         w0p = W + (unsigned long long)(v0 ? r0 : 0u) * rs + 16u * c;
-        w1p = W + (unsigned long long)(v1 ? r1 : 0u) * rs + 16u * c;
+        w1p = (W_up != nullptr ? W_up : W) +
+              (unsigned long long)(v1 ? (W_up != nullptr ? r0 : r1) : 0u) * rs + 16u * c;
         s0p = S + (unsigned long long)(v0 ? r0 : 0u) * blocks + (c >> 1);
-        s1p = S + (unsigned long long)(v1 ? r1 : 0u) * blocks + (c >> 1);
+        s1p = (S_up != nullptr ? S_up : S) +
+              (unsigned long long)(v1 ? (S_up != nullptr ? r0 : r1) : 0u) * blocks + (c >> 1);
         wstep = 64u;
         sstep = 2u;
     }
@@ -251,18 +272,9 @@ __device__ __forceinline__ void mxfp8_gemv_tc_cta(
                               next * 64u + 16u * c, v0, v1);
         const unsigned int wb0[4] = {cur.w0.x, cur.w0.y, cur.w0.z, cur.w0.w};
         const unsigned int wb1[4] = {cur.w1.x, cur.w1.y, cur.w1.z, cur.w1.w};
-        // E4M3 bytes -> a BF16 pair, times the E8M0 scale (MX) or as is (B128).
+        // E4M3 pairs -> BF16 pairs via hardware cvt.rn.f16x2.e4m3x2 (zero SMEM LUT),
+        // times the E8M0 scale (MX) or as is (B128).
         const __nv_bfloat162 sc0 = mx_scale(cur.s0), sc1 = mx_scale(cur.s1);
-        auto pair = [&](unsigned int lo, unsigned int hi, __nv_bfloat162 sc) {
-            __nv_bfloat162 v = __halves2bfloat162(__ushort_as_bfloat16(s_e4m3[lo]),
-                                                  __ushort_as_bfloat16(s_e4m3[hi]));
-            if constexpr (!B128) {
-                v = __hmul2(v, sc);
-            } else {
-                (void)sc;
-            }
-            return *reinterpret_cast<unsigned int*>(&v);
-        };
         // The B128 chunk partials (unused by the MX tiers).
         [[maybe_unused]] float part[NT][4];
         if constexpr (B128) {
@@ -274,10 +286,10 @@ __device__ __forceinline__ void mxfp8_gemv_tc_cta(
             // Values 4j..4j+3 of each row's 16-value run = bytes 4j..4j+3 = word j.
             const unsigned int x0 = wb0[j], x1 = wb1[j];
             const unsigned int a[4] = {
-                pair(x0 & 0xFFu, (x0 >> 8) & 0xFFu, sc0),
-                pair(x1 & 0xFFu, (x1 >> 8) & 0xFFu, sc1),
-                pair((x0 >> 16) & 0xFFu, x0 >> 24, sc0),
-                pair((x1 >> 16) & 0xFFu, x1 >> 24, sc1),
+                mx_e4m3x2_to_bf16x2(x0 & 0xFFFFu, sc0, !B128),
+                mx_e4m3x2_to_bf16x2(x1 & 0xFFFFu, sc1, !B128),
+                mx_e4m3x2_to_bf16x2(x0 >> 16, sc0, !B128),
+                mx_e4m3x2_to_bf16x2(x1 >> 16, sc1, !B128),
             };
             #pragma unroll
             for (int i = 0; i < NT; i++) {

@@ -127,11 +127,11 @@ __device__ __forceinline__ void hcm_split(float x0, float x1, unsigned& hi, unsi
 template <unsigned W>
 __device__ __forceinline__ void hcm_ldw(const __nv_bfloat16* p, unsigned (&w)[W]) {
     if constexpr (W == 1) {
-        asm("ld.global.nc.L1::no_allocate" HCM_LDW_HINT ".u32 %0, [%1];" : "=r"(w[0]) : "l"(p));
+        asm("ld.global.ca" HCM_LDW_HINT ".u32 %0, [%1];" : "=r"(w[0]) : "l"(p));
     } else if constexpr (W == 2) {
-        asm("ld.global.nc.L1::no_allocate" HCM_LDW_HINT ".v2.u32 {%0, %1}, [%2];" : "=r"(w[0]), "=r"(w[1]) : "l"(p));
+        asm("ld.global.ca" HCM_LDW_HINT ".v2.u32 {%0, %1}, [%2];" : "=r"(w[0]), "=r"(w[1]) : "l"(p));
     } else {
-        asm("ld.global.nc.L1::no_allocate" HCM_LDW_HINT ".v4.u32 {%0, %1, %2, %3}, [%4];"
+        asm("ld.global.ca" HCM_LDW_HINT ".v4.u32 {%0, %1, %2, %3}, [%4];"
             : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "l"(p));
     }
 }

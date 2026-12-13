@@ -1093,7 +1093,7 @@ static_assert(HUM_BD % 32 == 0, "HUM_BD must be a whole number of MXFP8 blocks")
 
 __device__ __forceinline__ void hum_cp16(void* smem_ptr, const void* gmem_ptr) {
     const unsigned int sp = (unsigned int)__cvta_generic_to_shared(smem_ptr);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sp), "l"(gmem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(sp), "l"(gmem_ptr));
 }
 
 // MX: the epilogue also (or, with y_out null, only) writes `y` as MXFP8 for
@@ -1118,8 +1118,14 @@ __device__ __forceinline__ void hc_up_mix_body(
     unsigned char* __restrict__ y_sf,          // MX: tiled UE8M0 scales
     const unsigned int sf_inner_pad            // MX: round_up(H / 32, 4)
 ) {
-    __shared__ __align__(16) __nv_bfloat16 smem_A[HUM_STAGES][HUM_BM][HUM_STRIDE];
-    __shared__ __align__(16) __nv_bfloat16 smem_B[HUM_STAGES][HUM_BN][HUM_STRIDE];
+    __shared__ __align__(16) union {
+        struct {
+            __nv_bfloat16 A[HUM_STAGES][HUM_BM][HUM_STRIDE];
+            __nv_bfloat16 B[HUM_STAGES][HUM_BN][HUM_STRIDE];
+        } ab;
+        __nv_bfloat16 n[HUM_BM][HUM_HC][HUM_BD];
+    } sm;
+    static_assert(sizeof(sm.n) <= sizeof(sm.ab), "normed staging must fit in smem_A + smem_B");
 
     const unsigned int H = hidden_size;
     const unsigned int hc_dim = HUM_HC * H;
@@ -1134,24 +1140,6 @@ __device__ __forceinline__ void hc_up_mix_body(
     #pragma unroll
     for (int i = 0; i < HUM_NT; ++i) { acc[i][0] = 0.0f; acc[i][1] = 0.0f; acc[i][2] = 0.0f; acc[i][3] = 0.0f; }
 
-    // The epilogue's `normed` words, issued now (`ld.global.nc` in asm
-    // volatile, so the compiler cannot sink them to their use).
-    unsigned int nwr[2][HUM_BD / 8][HUM_HC];
-    #pragma unroll
-    for (unsigned int half = 0; half < 2; ++half) {
-        const unsigned int row = m0 + warp * 16 + g + half * 8;
-        const __nv_bfloat16* nrow = normed + (size_t)(row < T ? row : 0) * hc_dim;
-        #pragma unroll
-        for (unsigned int q = 0; q < HUM_BD / 8; ++q) {
-            #pragma unroll
-            for (unsigned int s = 0; s < HUM_HC; ++s) {
-                asm volatile("ld.global.nc.u32 %0, [%1];"
-                             : "=r"(nwr[half][q][s])
-                             : "l"(nrow + s * H + d0 + q * 8 + t4 * 2));
-            }
-        }
-    }
-
     const unsigned int n_steps = rank / HUM_BK;
     auto prefetch = [&](unsigned int step, unsigned int stage) {
         const unsigned int k0 = step * HUM_BK;
@@ -1160,7 +1148,7 @@ __device__ __forceinline__ void hc_up_mix_body(
         for (unsigned int c = threadIdx.x; c < HUM_BM * HUM_BK / 8; c += 256) {
             const unsigned int row = c / (HUM_BK / 8);
             const unsigned int col = (c % (HUM_BK / 8)) * 8;
-            __nv_bfloat16* dst = &smem_A[stage][row][col];
+            __nv_bfloat16* dst = &sm.ab.A[stage][row][col];
             if (m0 + row < T) {
                 hum_cp16(dst, low + (size_t)(m0 + row) * rank + k0 + col);
             } else {
@@ -1174,7 +1162,7 @@ __device__ __forceinline__ void hc_up_mix_body(
             const unsigned int kc = (c % (HUM_BK / 8)) * 8;
             const unsigned int s = nrow / HUM_BD;
             const unsigned int dn = nrow % HUM_BD;
-            hum_cp16(&smem_B[stage][nrow][kc], up_wt + (size_t)(s * H + d0 + dn) * rank + k0 + kc);
+            hum_cp16(&sm.ab.B[stage][nrow][kc], up_wt + (size_t)(s * H + d0 + dn) * rank + k0 + kc);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -1194,8 +1182,8 @@ __device__ __forceinline__ void hc_up_mix_body(
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
         __syncthreads();
-        const unsigned short* sA = reinterpret_cast<const unsigned short*>(&smem_A[cur][0][0]);
-        const unsigned short* sB = reinterpret_cast<const unsigned short*>(&smem_B[cur][0][0]);
+        const unsigned short* sA = reinterpret_cast<const unsigned short*>(&sm.ab.A[cur][0][0]);
+        const unsigned short* sB = reinterpret_cast<const unsigned short*>(&sm.ab.B[cur][0][0]);
         #pragma unroll
         for (unsigned int ks = 0; ks < HUM_BK / 16; ++ks) {
             const unsigned int kk = ks * 16 + t4 * 2;
@@ -1220,10 +1208,26 @@ __device__ __forceinline__ void hc_up_mix_body(
         __syncthreads();
     }
 
+    // Coalesced 16-byte cp.async.ca load of `normed` [BM, 4, BD] BF16 into now-free smem.
+    constexpr unsigned int N_CHUNKS_PER_S = HUM_BD / 8;
+    constexpr unsigned int N_CHUNKS_PER_ROW = HUM_HC * N_CHUNKS_PER_S;
+    #pragma unroll
+    for (unsigned int c = threadIdx.x; c < HUM_BM * N_CHUNKS_PER_ROW; c += 256) {
+        const unsigned int lr = c / N_CHUNKS_PER_ROW;
+        const unsigned int rem = c % N_CHUNKS_PER_ROW;
+        const unsigned int s = rem / N_CHUNKS_PER_S;
+        const unsigned int col = (rem % N_CHUNKS_PER_S) * 8;
+        const unsigned int row = (m0 + lr < T) ? (m0 + lr) : 0u;
+        hum_cp16(&sm.n[lr][s][col], normed + (size_t)row * hc_dim + (size_t)s * H + d0 + col);
+    }
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
     // ── epilogue: y = mean_s sigmoid(bf16(up)) * normed, s = 0..3 in order ──
     #pragma unroll
     for (unsigned int half = 0; half < 2; ++half) {
-        const unsigned int row = m0 + warp * 16 + g + half * 8;
+        const unsigned int lr = warp * 16 + g + half * 8;
+        const unsigned int row = m0 + lr;
         // MX: rows past T still run (on row 0's `normed`, zero `low`) so the
         // whole warp reaches the quad shuffles; only their stores are skipped.
         if (!MX && row >= T) continue;
@@ -1237,7 +1241,7 @@ __device__ __forceinline__ void hc_up_mix_body(
                 const unsigned int nt = s * (HUM_BD / 8) + q;
                 const float u0 = __bfloat162float(__float2bfloat16(acc[nt][half * 2 + 0]));
                 const float u1 = __bfloat162float(__float2bfloat16(acc[nt][half * 2 + 1]));
-                const unsigned int nw = nwr[half][q][s];
+                const unsigned int nw = *reinterpret_cast<const unsigned int*>(&sm.n[lr][s][q * 8 + t4 * 2]);
                 mixed0 += qhc_sigmoid(u0) * (float)__ushort_as_bfloat16((unsigned short)(nw & 0xFFFFu));
                 mixed1 += qhc_sigmoid(u1) * (float)__ushort_as_bfloat16((unsigned short)(nw >> 16));
             }
@@ -1332,6 +1336,271 @@ extern "C" __global__ void __launch_bounds__(256, HUM_MINB) hc_up_mix_bf16_nt_mx
 ) {
     hc_up_mix_body<true>(low, up_wt, normed, inj_pre, y_out, inj_out, T, hidden_size, rank,
                          inv_hc, y_q, y_sf, sf_inner_pad);
+}
+
+// Wave 2E: FP8 E4M3 tensor-core hc_up_mix (`mma.sync.m16n8k32.f32.e4m3.e4m3.f32`).
+// Doubles tensor-core throughput (200 vs 100 TFLOPS on SM120/SM121), halves up_wt weight
+// traffic, and halves normed DRAM read (MXFP8 E4M3 + UE8M0 scale per 32 cols).
+#define HUM8_BK 64
+#define HUM8_STAGES 2
+#define HUM8_STRIDE 80
+
+template <bool MX>
+__device__ __forceinline__ void hc_up_mix_fp8_body(
+    const unsigned char* __restrict__ low_fp8,   // [T, rank] E4M3
+    const float* __restrict__ low_scale,         // [T] FP32
+    const unsigned char* __restrict__ up_t_fp8,  // [hc*H, rank] E4M3
+    const float* __restrict__ up_t_scale,        // [hc*H] FP32
+    const unsigned char* __restrict__ normed_q,  // [T, hc*H] E4M3
+    const unsigned char* __restrict__ normed_sf, // tiled UE8M0 scales (inner_pad = hc*H/32)
+    __nv_bfloat16* __restrict__ y_out,           // [T, H] (MX: may be null)
+    const unsigned int T,
+    const unsigned int hidden_size,
+    const unsigned int rank,
+    const float inv_hc,
+    unsigned char* __restrict__ y_q,             // MX: E4M3 [T, H]
+    unsigned char* __restrict__ y_sf,            // MX: tiled UE8M0 scales
+    const unsigned int sf_inner_pad              // MX: round_up(H / 32, 4)
+) {
+    __shared__ __align__(16) unsigned char smem_A[HUM8_STAGES][HUM_BM][HUM8_STRIDE];
+    __shared__ __align__(16) unsigned char smem_B[HUM8_STAGES][HUM_BN][HUM8_STRIDE];
+
+    const unsigned int H = hidden_size;
+    const unsigned int hc_dim = HUM_HC * H;
+    const unsigned int norm_sf_pad = hc_dim >> 5;
+    const unsigned int d0 = blockIdx.x * HUM_BD;
+    const unsigned int m0 = blockIdx.y * HUM_BM;
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int g = lane >> 2;
+    const unsigned int t4 = lane & 3u;
+
+    float acc[HUM_NT][4];
+    #pragma unroll
+    for (int i = 0; i < HUM_NT; ++i) { acc[i][0] = 0.0f; acc[i][1] = 0.0f; acc[i][2] = 0.0f; acc[i][3] = 0.0f; }
+
+    const unsigned int n_steps = rank / HUM8_BK;
+    auto prefetch = [&](unsigned int step, unsigned int stage) {
+        const unsigned int k0 = step * HUM8_BK;
+        #pragma unroll
+        for (unsigned int c = threadIdx.x; c < (HUM_BM * HUM8_BK) / 16; c += 256) {
+            const unsigned int row = c >> 2;
+            const unsigned int col = (c & 3u) << 4;
+            unsigned char* dst = &smem_A[stage][row][col];
+            if (m0 + row < T) {
+                hum_cp16(dst, low_fp8 + (size_t)(m0 + row) * rank + k0 + col);
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        #pragma unroll
+        for (unsigned int c = threadIdx.x; c < (HUM_BN * HUM8_BK) / 16; c += 256) {
+            const unsigned int nrow = c >> 2;
+            const unsigned int kc = (c & 3u) << 4;
+            const unsigned int s = nrow / HUM_BD;
+            const unsigned int dn = nrow % HUM_BD;
+            hum_cp16(&smem_B[stage][nrow][kc], up_t_fp8 + (size_t)(s * H + d0 + dn) * rank + k0 + kc);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    if (n_steps > 0u) prefetch(0u, 0u);
+    for (unsigned int step = 0; step < n_steps; ++step) {
+        const unsigned int cur = step & 1u;
+        const unsigned int ahead = step + 1u;
+        if (ahead < n_steps) {
+            prefetch(ahead, ahead & 1u);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        const unsigned char* sA = &smem_A[cur][0][0];
+        const unsigned char* sB = &smem_B[cur][0][0];
+        const unsigned int r0 = warp * 16 + g, r1 = r0 + 8;
+        #pragma unroll
+        for (unsigned int ks = 0; ks < HUM8_BK / 32; ++ks) {
+            const unsigned int kk = ks * 32u + t4 * 4u;
+            const unsigned int a0 = *reinterpret_cast<const unsigned int*>(&sA[r0 * HUM8_STRIDE + kk]);
+            const unsigned int a1 = *reinterpret_cast<const unsigned int*>(&sA[r1 * HUM8_STRIDE + kk]);
+            const unsigned int a2 = *reinterpret_cast<const unsigned int*>(&sA[r0 * HUM8_STRIDE + kk + 16u]);
+            const unsigned int a3 = *reinterpret_cast<const unsigned int*>(&sA[r1 * HUM8_STRIDE + kk + 16u]);
+            #pragma unroll
+            for (int nt = 0; nt < HUM_NT; ++nt) {
+                const unsigned int n = nt * 8u + g;
+                const unsigned int b0 = *reinterpret_cast<const unsigned int*>(&sB[n * HUM8_STRIDE + kk]);
+                const unsigned int b1 = *reinterpret_cast<const unsigned int*>(&sB[n * HUM8_STRIDE + kk + 16u]);
+#if __CUDA_ARCH__ >= 1200
+                // Issued as block-scaled kind::mxf8f6f4 with unit ue8m0 scale 0x7f (1.0):
+                // runs at 2.0x full SM120/SM121 tensor-core rate with bit-identical FP32 outputs.
+                asm volatile(
+                    "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, {%14}, {0, 0}, {%14}, {0, 0};"
+                    : "=f"(acc[nt][0]), "=f"(acc[nt][1]), "=f"(acc[nt][2]), "=f"(acc[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(acc[nt][0]), "f"(acc[nt][1]), "f"(acc[nt][2]), "f"(acc[nt][3]),
+                      "r"(0x7fu));
+#else
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                    : "=f"(acc[nt][0]), "=f"(acc[nt][1]), "=f"(acc[nt][2]), "=f"(acc[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(acc[nt][0]), "f"(acc[nt][1]), "f"(acc[nt][2]), "f"(acc[nt][3]));
+#endif
+            }
+        }
+        __syncthreads();
+    }
+
+    // Coalesced epilogue staging of normed_q [HUM_BM, 4, 32] (16,384 B) into now-free smem_A
+    // (20,480 B) via 4x 16-byte cp.async.ca per thread, replacing 32 uncoalesced 2-byte loads.
+    static_assert(HUM_BM * HUM_HC * HUM_BD <= sizeof(smem_A), "normed_q staging fits in smem_A");
+    unsigned char (*smem_nq)[HUM_HC][HUM_BD] =
+        reinterpret_cast<unsigned char (*)[HUM_HC][HUM_BD]>(&smem_A[0][0][0]);
+    #pragma unroll
+    for (unsigned int c = threadIdx.x; c < (HUM_BM * HUM_HC * HUM_BD) / 16u; c += 256u) {
+        const unsigned int r = c >> 3;
+        const unsigned int s = (c >> 1) & 3u;
+        const unsigned int col16 = (c & 1u) << 4;
+        const unsigned int srow = (m0 + r < T) ? (m0 + r) : 0u;
+        hum_cp16(&smem_nq[r][s][col16], normed_q + (size_t)srow * hc_dim + (size_t)s * H + d0 + col16);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+
+    // Load per-column up_t_scale + per-row low_scale & normed_sf while normed_q transfers.
+    float2 usc[HUM_BD / 8][HUM_HC];
+    #pragma unroll
+    for (unsigned int q = 0; q < HUM_BD / 8; ++q) {
+        const unsigned int d = d0 + q * 8u + t4 * 2u;
+        #pragma unroll
+        for (unsigned int s = 0; s < HUM_HC; ++s) {
+            usc[q][s] = *reinterpret_cast<const float2*>(up_t_scale + (size_t)s * H + d);
+        }
+    }
+    unsigned char nsf[2][HUM_HC];
+    float ls[2];
+    #pragma unroll
+    for (unsigned int half = 0; half < 2; ++half) {
+        const unsigned int row = m0 + warp * 16 + g + half * 8;
+        const unsigned int srow = (row < T) ? row : 0u;
+        ls[half] = low_scale[srow];
+        #pragma unroll
+        for (unsigned int s = 0; s < HUM_HC; ++s) {
+            nsf[half][s] = normed_sf[mx_sf_offset(srow, (s * H + d0) >> 5, norm_sf_pad)];
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    #pragma unroll
+    for (unsigned int half = 0; half < 2; ++half) {
+        const unsigned int lrow = warp * 16 + g + half * 8;
+        const unsigned int row = m0 + lrow;
+        if (!MX && row >= T) continue;
+        unsigned int ybits[HUM_BD / 8];
+        const float lscale = ls[half];
+        #pragma unroll
+        for (unsigned int q = 0; q < HUM_BD / 8; ++q) {
+            const unsigned int d = d0 + q * 8u + t4 * 2u;
+            float mixed0 = 0.0f, mixed1 = 0.0f;
+            #pragma unroll
+            for (unsigned int s = 0; s < HUM_HC; ++s) {
+                const unsigned int nt = s * (HUM_BD / 8) + q;
+                const float2 us = usc[q][s];
+                const float u0 = acc[nt][half * 2 + 0] * lscale * us.x;
+                const float u1 = acc[nt][half * 2 + 1] * lscale * us.y;
+                const unsigned char sf_b = nsf[half][s];
+                const float ns = (sf_b > 0u) ? __uint_as_float((unsigned int)sf_b << 23) : 0.0f;
+                const unsigned short nq2 = *reinterpret_cast<const unsigned short*>(
+                    &smem_nq[lrow][s][q * 8u + t4 * 2u]);
+                const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(
+                    static_cast<__nv_fp8x2_storage_t>(nq2), __NV_E4M3);
+                const float2 nf = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+                mixed0 += qhc_sigmoid(u0) * (nf.x * ns);
+                mixed1 += qhc_sigmoid(u1) * (nf.y * ns);
+            }
+            const unsigned int packed =
+                  (unsigned int)__bfloat16_as_ushort(__float2bfloat16(mixed0 * inv_hc))
+                | ((unsigned int)__bfloat16_as_ushort(__float2bfloat16(mixed1 * inv_hc)) << 16);
+            if (!MX) {
+                *reinterpret_cast<unsigned int*>(y_out + (size_t)row * H + d) = packed;
+            } else {
+                if (y_out != nullptr && row < T) {
+                    *reinterpret_cast<unsigned int*>(y_out + (size_t)row * H + d) = packed;
+                }
+                ybits[q] = packed;
+            }
+        }
+        if (MX) {
+            #pragma unroll
+            for (unsigned int b = 0; b < HUM_BD / 32; ++b) {
+                float v[8];
+                float amax = 0.0f;
+                #pragma unroll
+                for (unsigned int j = 0; j < 4; ++j) {
+                    const unsigned int w = ybits[b * 4 + j];
+                    v[2 * j] = __uint_as_float(w << 16);
+                    v[2 * j + 1] = __uint_as_float(w & 0xFFFF0000u);
+                    amax = fmaxf(amax, fmaxf(mx_abs_clamped(v[2 * j]), mx_abs_clamped(v[2 * j + 1])));
+                }
+                const int e = mx_quad_exponent(amax);
+                const float inv = mx_inv_scale(e);
+                if (row < T) {
+                    #pragma unroll
+                    for (unsigned int j = 0; j < 4; ++j) {
+                        const unsigned int d = d0 + (b * 4 + j) * 8 + t4 * 2;
+                        const unsigned short pair =
+                            (unsigned short)mx_e4m3(v[2 * j], inv)
+                            | (unsigned short)((unsigned short)mx_e4m3(v[2 * j + 1], inv) << 8);
+                        *reinterpret_cast<unsigned short*>(y_q + (size_t)row * H + d) = pair;
+                    }
+                    if (t4 == 0) {
+                        const unsigned int blk = d0 / 32 + b;
+                        y_sf[mx_sf_offset(row, blk, sf_inner_pad)] = (unsigned char)(e + 127);
+                        if (blk + 1 == H / 32) mx_sf_zero_pad(y_sf, row, blk + 1, sf_inner_pad);
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) hc_up_mix_fp8_nt(
+    const unsigned char* __restrict__ low_fp8,
+    const float* __restrict__ low_scale,
+    const unsigned char* __restrict__ up_t_fp8,
+    const float* __restrict__ up_t_scale,
+    const unsigned char* __restrict__ normed_q,
+    const unsigned char* __restrict__ normed_sf,
+    __nv_bfloat16* __restrict__ y_out,
+    const unsigned int T,
+    const unsigned int hidden_size,
+    const unsigned int rank,
+    const float inv_hc
+) {
+    hc_up_mix_fp8_body<false>(low_fp8, low_scale, up_t_fp8, up_t_scale, normed_q, normed_sf,
+                              y_out, T, hidden_size, rank, inv_hc, nullptr, nullptr, 0u);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) hc_up_mix_fp8_nt_mx(
+    const unsigned char* __restrict__ low_fp8,
+    const float* __restrict__ low_scale,
+    const unsigned char* __restrict__ up_t_fp8,
+    const float* __restrict__ up_t_scale,
+    const unsigned char* __restrict__ normed_q,
+    const unsigned char* __restrict__ normed_sf,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned char* __restrict__ y_q,
+    unsigned char* __restrict__ y_sf,
+    const unsigned int T,
+    const unsigned int hidden_size,
+    const unsigned int rank,
+    const float inv_hc,
+    const unsigned int sf_inner_pad
+) {
+    hc_up_mix_fp8_body<true>(low_fp8, low_scale, up_t_fp8, up_t_scale, normed_q, normed_sf,
+                             y_out, T, hidden_size, rank, inv_hc, y_q, y_sf, sf_inner_pad);
 }
 
 // Transpose a BF16 matrix `[R, C] -> [C, R]`. Exists for one caller: the
@@ -1649,16 +1918,16 @@ template <unsigned int N>
 __device__ __forceinline__ void qhc_ld_bf(const __nv_bfloat16* p, unsigned int (&w)[N / 2]);
 template <>
 __device__ __forceinline__ void qhc_ld_bf<2>(const __nv_bfloat16* p, unsigned int (&w)[1]) {
-    asm("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(w[0]) : "l"(p));
+    asm("ld.global.ca.L2::256B.u32 %0, [%1];" : "=r"(w[0]) : "l"(p));
 }
 template <>
 __device__ __forceinline__ void qhc_ld_bf<4>(const __nv_bfloat16* p, unsigned int (&w)[2]) {
-    asm("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
+    asm("ld.global.ca.L2::256B.v2.u32 {%0, %1}, [%2];"
         : "=r"(w[0]), "=r"(w[1]) : "l"(p));
 }
 template <>
 __device__ __forceinline__ void qhc_ld_bf<8>(const __nv_bfloat16* p, unsigned int (&w)[4]) {
-    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.ca.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "l"(p));
 }
 
@@ -2321,12 +2590,12 @@ extern "C" __global__ void hc_post_vec(
 #define HC_V_STAGE_SPLIT 8u
 #endif
 
-extern "C" __global__ void __cluster_dims__(1, HC_V_STAGE_SPLIT, 1) __launch_bounds__(QHC_WBLOCK, 1)
-hc_post_stage_vec(
+// Shared cluster body for `hc_post_stage_vec` (S=8, 4): bit-identical across splits.
+__device__ __forceinline__ void hc_post_stage_vec_cluster_impl(
     const __nv_bfloat16* __restrict__ block_out, // [T, H]
     float* streams,                              // [T, hc, H]: residual in, post out
     const float* __restrict__ inj,               // [T, hc]
-    const float* __restrict__ hc_norm_w, // [hc*H]
+    const float* __restrict__ hc_norm_w,         // [hc*H]
     float* __restrict__ normed_out,              // [T, hc*H]
     const unsigned int hidden_size,
     const unsigned int hc,
@@ -2388,6 +2657,123 @@ hc_post_stage_vec(
     const unsigned int c0 = blockIdx.y * span;
     const unsigned int c1 = blockIdx.y + 1 == gridDim.y ? hc_dim : c0 + span;
     for (unsigned int i = c0 + 4u * tid; i < c1; i += 4u * QHC_WBLOCK) {
+        const unsigned int s = i / H;
+        const unsigned int d = i - s * H;
+        const float4 r = *reinterpret_cast<const float4*>(x + i);
+        const uint2 xv = *reinterpret_cast<const uint2*>(xb + d);
+        const float ws = w[s];
+        float4 v;
+        v.x = r.x + qhc_bf_lo(xv.x) * ws;
+        v.y = r.y + qhc_bf_hi(xv.x) * ws;
+        v.z = r.z + qhc_bf_lo(xv.y) * ws;
+        v.w = r.w + qhc_bf_hi(xv.y) * ws;
+        *reinterpret_cast<float4*>(x + i) = v;
+        const float4 nw = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float rms = smem_rms[s];
+        float4 o;
+        o.x = v.x * rms * (1.0f + nw.x);
+        o.y = v.y * rms * (1.0f + nw.y);
+        o.z = v.z * rms * (1.0f + nw.z);
+        o.w = v.w * rms * (1.0f + nw.w);
+        *reinterpret_cast<float4*>(out + i) = o;
+    }
+}
+
+extern "C" __global__ void __cluster_dims__(1, HC_V_STAGE_SPLIT, 1) __launch_bounds__(QHC_WBLOCK, 1)
+hc_post_stage_vec(
+    const __nv_bfloat16* __restrict__ block_out, // [T, H]
+    float* streams,                              // [T, hc, H]: residual in, post out
+    const float* __restrict__ inj,               // [T, hc]
+    const float* __restrict__ hc_norm_w,         // [hc*H]
+    float* __restrict__ normed_out,              // [T, hc*H]
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    hc_post_stage_vec_cluster_impl(block_out, streams, inj, hc_norm_w, normed_out, hidden_size, hc, eps);
+}
+
+extern "C" __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(QHC_WBLOCK, 1)
+hc_post_stage_vec_4blk(
+    const __nv_bfloat16* __restrict__ block_out, // [T, H]
+    float* streams,                              // [T, hc, H]: residual in, post out
+    const float* __restrict__ inj,               // [T, hc]
+    const float* __restrict__ hc_norm_w,         // [hc*H]
+    float* __restrict__ normed_out,              // [T, hc*H]
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    hc_post_stage_vec_cluster_impl(block_out, streams, inj, hc_norm_w, normed_out, hidden_size, hc, eps);
+}
+
+// Single-block-per-token (non-clustered) twin of `hc_post_stage_vec` for wider
+// verify/decode steps (T = 5..=64) where an 8-CTA cluster per token overflows
+// one SM wave on GB10 (48 SMs). Bit-identical to `hc_post_vec + hc_pre_stage_vec`.
+// Grid: (T, 1, 1), Block: (1024, 1, 1).
+extern "C" __global__ void __launch_bounds__(QHC_WBLOCK, 1)
+hc_post_stage_vec_1blk(
+    const __nv_bfloat16* __restrict__ block_out, // [T, H]
+    float* streams,                              // [T, hc, H]: residual in, post out
+    const float* __restrict__ inj,               // [T, hc]
+    const float* __restrict__ hc_norm_w,         // [hc*H]
+    float* __restrict__ normed_out,              // [T, hc*H]
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    atlas_pdl_enter();
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int H = hidden_size;
+    const unsigned int hc_dim = hc * H;
+    const __nv_bfloat16* xb = block_out + (size_t)t * H;
+    float* x = streams + (size_t)t * hc_dim;
+    const float* w = inj + (size_t)t * hc;
+    float* out = normed_out + (size_t)t * hc_dim;
+
+    __shared__ float smem_rms[QHC_MAX_MULT];
+    __shared__ float smem_red[QHC_MAX_MULT][QHC_WBLOCK / 32];
+
+    float wv[QHC_MAX_MULT];
+    #pragma unroll
+    for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) wv[s2] = s2 < hc ? w[s2] : 0.0f;
+
+    float acc[QHC_MAX_MULT];
+    #pragma unroll
+    for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) acc[s2] = 0.0f;
+    for (unsigned int d = tid; d < H; d += QHC_WBLOCK) {
+        const float xd = (float)xb[d];
+        #pragma unroll
+        for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) {
+            if (s2 < hc) {
+                const float v = x[(size_t)s2 * H + d] + xd * wv[s2];
+                acc[s2] += v * v;
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) {
+        if (s2 < hc) {
+            float a = acc[s2];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            }
+            if (lane == 0) smem_red[s2][warp] = a;
+        }
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float tot = 0.0f;
+        for (unsigned int w2 = 0; w2 < QHC_WBLOCK / 32; ++w2) tot += smem_red[tid][w2];
+        smem_rms[tid] = rsqrtf(tot / (float)H + eps);
+    }
+    __syncthreads();
+
+    for (unsigned int i = 4u * tid; i < hc_dim; i += 4u * QHC_WBLOCK) {
         const unsigned int s = i / H;
         const unsigned int d = i - s * H;
         const float4 r = *reinterpret_cast<const float4*>(x + i);

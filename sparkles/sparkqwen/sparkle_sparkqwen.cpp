@@ -733,8 +733,8 @@ bool probe_sparkqwen(const SparklePack& pack, SparkleFootprint* out, std::string
   // idx pooled block keys (128*2B / 4 = 64 B) => 23,680 B/tok across 10 layers.
   const auto bank_kv_bytes = [](std::size_t ctx, std::size_t num_ckpts) -> std::size_t {
     const std::size_t kv = 10ull * ctx * (2ull * 2ull * 256ull * 2ull + 128ull * 2ull + 64ull);
-    // 30L GDN H-state (60 MiB) + 30L GDN conv (3.75 MiB) + 1L PLE conv (0.28 MiB) = 64.03 MiB
-    constexpr std::size_t kRecurrentBytes = 67141632ull;
+    // 30L BF16 GDN H-state (30 MiB) + 30L GDN conv (3.75 MiB) + 1L PLE conv (0.28 MiB) = 34.03 MiB
+    constexpr std::size_t kRecurrentBytes = 35684352ull;
     return kv + (1ull + num_ckpts) * kRecurrentBytes;
   };
 
@@ -747,10 +747,11 @@ bool probe_sparkqwen(const SparklePack& pack, SparkleFootprint* out, std::string
     if (bg_ctx > 0) state_bytes += bank_kv_bytes(std::min<std::size_t>(max_ctx, bg_ctx), 3);
     if (aux_ctx > 0) state_bytes += bank_kv_bytes(std::min<std::size_t>(max_ctx, aux_ctx), 2);
   }
-  std::size_t extra_state = 336ull * 1024ull * 1024ull;  // Pre-transposed mHC up_wt (320 MiB) + tables
+  // FP8 mHC decode+prefill slab (~667 MiB) + Q2 LM head (~182 MiB) + metadata tables (~16 MiB).
+  std::size_t extra_state = 865ull * 1024ull * 1024ull;
   if (!pack.asset("dflash2").empty()) {
-    // 5L FP8 drafter weights + BF16 bilinear codebooks + 3-bank 2048-slot ring KV + scratch.
-    extra_state += 565ull * 1024ull * 1024ull;
+    // 5L FP8 drafter + BF16 codebooks + ring KV + scratch (~540 MiB) + hot-49K FP8 LM head (~96 MiB).
+    extra_state += 640ull * 1024ull * 1024ull;
   }
   const std::string ple_mode = pack.option("ple_mode", "auto");
   const bool ple_in_glit = (gf.find("ple.ngram_table") != nullptr);
@@ -763,7 +764,8 @@ bool probe_sparkqwen(const SparklePack& pack, SparkleFootprint* out, std::string
   const std::size_t prefill_chunk = static_cast<std::size_t>(pack.option_int("prefill_chunk", 2048));
   out->weight_bytes = gf.payload_bytes();
   out->private_state_bytes = state_bytes + extra_state;
-  const std::size_t base_scratch_mb = (prefill_chunk >= 2048ull) ? 544ull : 320ull;
+  const std::size_t qsa_shadow_mb = (max_ctx * 1024ull + (1024ull * 1024ull - 1ull)) / (1024ull * 1024ull);
+  const std::size_t base_scratch_mb = ((prefill_chunk >= 2048ull) ? 544ull : 320ull) + qsa_shadow_mb;
   out->scratch_bytes = (has_vision ? (base_scratch_mb + 64ull) : base_scratch_mb) * 1024ull * 1024ull;
   out->kv_bytes_min = 0;
   out->kv_bytes_ideal = 0;

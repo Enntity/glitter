@@ -50,12 +50,13 @@ inline std::vector<std::pair<std::uint32_t, std::size_t>> plan_prefix_checkpoint
       const std::size_t ring_slot =
           (next_ring_ckpt >= 2 && next_ring_ckpt < num_ckpts) ? next_ring_ckpt : 2;
       next_ring_ckpt = (ring_slot + 1 < num_ckpts) ? (ring_slot + 1) : 2;
-      // On a speculative full-turn warm (`eff_max_tokens == 0` with an explicit `stable_hist < total_p`),
-      // snapshot the ring slot at `total_p - 1` so an incoming foreground decode (`eff_max_tokens > 0`,
-      // which requires `ckpt_len < total_p` to produce next-token logits!) restores 99.99% of the turn
-      // in 1.2 ms and forwards just 1 token!
+      // On any warm call (`eff_max_tokens == 0`, with `total_p > pos + 1`), Slot 0 or Slot 1
+      // already captures `total_p` (when no finer boundary exists), so snapshot the ring slot at
+      // `total_p - 1` instead of duplicating `total_p`. That way an incoming foreground decode
+      // (`eff_max_tokens > 0`, which needs next-token logits) restores `total_p - 1` tokens in
+      // ~0.3 ms and forwards just 1 token!
       const std::uint32_t ring_len =
-          (eff_max_tokens == 0 && has_hist_boundary && total_p > pos + 1) ? (total_p - 1) : total_p;
+          (eff_max_tokens == 0 && total_p > pos + 1) ? (total_p - 1) : total_p;
       if (ring_len > pos) {
         ckpt_targets.emplace_back(ring_len, ring_slot);
       }

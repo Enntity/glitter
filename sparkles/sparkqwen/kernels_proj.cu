@@ -18,6 +18,7 @@
 #include "kernels/bf16_gemv_m32.cu"
 #include "kernels/fp8_gemv_m32.cu"
 #include "kernels/fp8_gemv_wide.cu"
+#include "kernels/lm_head_q2_exact.cu"
 #include "kernels/mxfp8_act_quant.cu"
 #include "kernels/mxfp8_gemv.cu"
 #include "kernels/mxfp8_proj.cu"
@@ -417,6 +418,15 @@ void launch_bf16_linear(const void* a_bf16, const void* w_bf16, void* c_bf16, st
   if (M == 0 || N == 0 || K == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
   if (M <= 32u && (K % 256u == 0u) && N >= 16u) {
+    if (N <= 512u) {
+      const std::uint32_t grid = (N + 7u) / 8u;
+      launch_pdl(bf16_gemv_m32_bn8, dim3(grid, 1u, 1u), dim3(128u, 1u, 1u), 0u, s,
+                 static_cast<const __nv_bfloat16*>(a_bf16),
+                 static_cast<const unsigned char*>(w_bf16), static_cast<__nv_bfloat16*>(c_bf16),
+                 static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                 static_cast<int>(N), 0);
+      return;
+    }
     const std::uint32_t grid = (N + static_cast<std::uint32_t>(B16G_BN) - 1u) /
                                static_cast<std::uint32_t>(B16G_BN);
     launch_pdl(bf16_gemv_m32, dim3(grid, 1u, 1u), dim3(128u, 1u, 1u), 0u, s,
@@ -907,6 +917,96 @@ void launch_mxfp8_linear_multi(const void* a_bf16, const std::uint8_t* w0, const
 }
 
 template <int NT>
+__global__ void __launch_bounds__(MX_WARPS * MX_WARP) mxfp8_gemv_tc_quad_kernel(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W0,
+    const unsigned char* __restrict__ S0, __nv_bfloat16* C0, unsigned int N0,
+    const unsigned char* __restrict__ W1, const unsigned char* __restrict__ S1, __nv_bfloat16* C1,
+    unsigned int N1, const unsigned char* __restrict__ W2, const unsigned char* __restrict__ S2,
+    __nv_bfloat16* C2, unsigned int N2, const unsigned char* __restrict__ W3,
+    const unsigned char* __restrict__ S3, __nv_bfloat16* C3, unsigned int N3, unsigned int M,
+    unsigned int K) {
+  atlas_pdl_enter();
+  const unsigned int b0 = (N0 + 15u) / 16u;
+  const unsigned int b1 = (N1 + 15u) / 16u;
+  const unsigned int b2 = (N2 + 15u) / 16u;
+  const unsigned int b = blockIdx.x;
+  if (b < b0) {
+    mxfp8_gemv_tc_cta<NT, false, false, false>(A, W0, S0, C0, M, N0, K, K, N0, b);
+  } else if (b < b0 + b1) {
+    mxfp8_gemv_tc_cta<NT, false, false, false>(A, W1, S1, C1, M, N1, K, K, N1, b - b0);
+  } else if (b < b0 + b1 + b2) {
+    mxfp8_gemv_tc_cta<NT, false, false, false>(A, W2, S2, C2, M, N2, K, K, N2, b - b0 - b1);
+  } else {
+    mxfp8_gemv_tc_cta<NT, false, false, false>(A, W3, S3, C3, M, N3, K, K, N3, b - b0 - b1 - b2);
+  }
+}
+
+void launch_mxfp8_linear_quad(const void* a_bf16, const std::uint8_t* w0, const std::uint8_t* s0,
+                              void* c0, std::uint32_t N0, const std::uint8_t* w1,
+                              const std::uint8_t* s1, void* c1, std::uint32_t N1,
+                              const std::uint8_t* w2, const std::uint8_t* s2, void* c2,
+                              std::uint32_t N2, const std::uint8_t* w3, const std::uint8_t* s3,
+                              void* c3, std::uint32_t N3, std::uint32_t M, std::uint32_t K,
+                              void* stream) {
+  if (M == 0 || K == 0 || (N0 == 0 && N1 == 0 && N2 == 0 && N3 == 0)) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t grid =
+      (N0 + 15u) / 16u + (N1 + 15u) / 16u + (N2 + 15u) / 16u + (N3 + 15u) / 16u;
+  if (M <= 8u) {
+    launch_pdl(mxfp8_gemv_tc_quad_kernel<1>, dim3(grid, 1u, 1u), dim3(MX_WARPS * MX_WARP, 1u, 1u),
+               0u, s, static_cast<const __nv_bfloat16*>(a_bf16), w0, s0,
+               static_cast<__nv_bfloat16*>(c0), N0, w1, s1, static_cast<__nv_bfloat16*>(c1), N1, w2,
+               s2, static_cast<__nv_bfloat16*>(c2), N2, w3, s3, static_cast<__nv_bfloat16*>(c3), N3,
+               M, K);
+  } else if (M <= 16u) {
+    launch_pdl(mxfp8_gemv_tc_quad_kernel<2>, dim3(grid, 1u, 1u), dim3(MX_WARPS * MX_WARP, 1u, 1u),
+               0u, s, static_cast<const __nv_bfloat16*>(a_bf16), w0, s0,
+               static_cast<__nv_bfloat16*>(c0), N0, w1, s1, static_cast<__nv_bfloat16*>(c1), N1, w2,
+               s2, static_cast<__nv_bfloat16*>(c2), N2, w3, s3, static_cast<__nv_bfloat16*>(c3), N3,
+               M, K);
+  } else {
+    launch_pdl(mxfp8_gemv_tc_quad_kernel<4>, dim3(grid, 1u, 1u), dim3(MX_WARPS * MX_WARP, 1u, 1u),
+               0u, s, static_cast<const __nv_bfloat16*>(a_bf16), w0, s0,
+               static_cast<__nv_bfloat16*>(c0), N0, w1, s1, static_cast<__nv_bfloat16*>(c1), N1, w2,
+               s2, static_cast<__nv_bfloat16*>(c2), N2, w3, s3, static_cast<__nv_bfloat16*>(c3), N3,
+               M, K);
+  }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(MX_WARPS * MX_WARP) mxfp8_gemv_tc_swiglu_sep_kernel(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W_gate,
+    const unsigned char* __restrict__ S_gate, const unsigned char* __restrict__ W_up,
+    const unsigned char* __restrict__ S_up, __nv_bfloat16* __restrict__ C, unsigned int M,
+    unsigned int N, unsigned int K) {
+  atlas_pdl_enter();
+  mxfp8_gemv_tc_cta<NT, false, false, true>(A, W_gate, S_gate, C, M, N, K, K, N, blockIdx.x, 0u,
+                                            W_up, S_up);
+}
+
+void launch_mxfp8_swiglu_sep(const void* a_bf16, const std::uint8_t* w_gate,
+                             const std::uint8_t* s_gate, const std::uint8_t* w_up,
+                             const std::uint8_t* s_up, void* out_bf16, std::uint32_t M,
+                             std::uint32_t N, std::uint32_t K, void* stream) {
+  if (M == 0 || N == 0 || K == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t grid = (N + 7u) / 8u;
+  if (M <= 8u) {
+    launch_pdl(mxfp8_gemv_tc_swiglu_sep_kernel<1>, dim3(grid, 1u, 1u),
+               dim3(MX_WARPS * MX_WARP, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(a_bf16),
+               w_gate, s_gate, w_up, s_up, static_cast<__nv_bfloat16*>(out_bf16), M, N, K);
+  } else if (M <= 16u) {
+    launch_pdl(mxfp8_gemv_tc_swiglu_sep_kernel<2>, dim3(grid, 1u, 1u),
+               dim3(MX_WARPS * MX_WARP, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(a_bf16),
+               w_gate, s_gate, w_up, s_up, static_cast<__nv_bfloat16*>(out_bf16), M, N, K);
+  } else {
+    launch_pdl(mxfp8_gemv_tc_swiglu_sep_kernel<4>, dim3(grid, 1u, 1u),
+               dim3(MX_WARPS * MX_WARP, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(a_bf16),
+               w_gate, s_gate, w_up, s_up, static_cast<__nv_bfloat16*>(out_bf16), M, N, K);
+  }
+}
+
+template <int NT>
 __global__ void __launch_bounds__(MX_WARPS * MX_WARP) mxfp8_gemv_tc_pair_strided_kernel(
     const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W0,
     const unsigned char* __restrict__ S0, __nv_bfloat16* C0, unsigned int N0,
@@ -997,6 +1097,65 @@ void launch_lm_head(const void* a_bf16, const void* w_ptr, const float* row_scal
   }
   launch_fp8_linear_bf16(a_bf16, w_ptr, row_scale_f32, logits_bf16, M, vocab_size, hidden_size,
                          stream);
+}
+
+void launch_lm_head_q2_quantize(const void* w_ptr, const float* row_scale_f32, bool is_fp8,
+                                std::uint32_t* codes_u32, void* scales_h2, std::uint32_t vocab_size,
+                                std::uint32_t hidden_size, void* stream) {
+  if (vocab_size == 0 || hidden_size == 0 || (hidden_size % 32u) != 0u) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t ntiles = (vocab_size + 15u) >> 4;
+  const std::uint32_t G = hidden_size >> 5;
+  dim3 grid(ntiles, G, 1u);
+  if (is_fp8) {
+    lm_head_q2_quantize_fp8<<<grid, 32u, 0, s>>>(static_cast<const unsigned char*>(w_ptr),
+                                                 row_scale_f32, codes_u32,
+                                                 static_cast<__half2*>(scales_h2), vocab_size,
+                                                 hidden_size);
+  } else {
+    lm_head_q2_quantize<<<grid, 32u, 0, s>>>(static_cast<const __nv_bfloat16*>(w_ptr), codes_u32,
+                                             static_cast<__half2*>(scales_h2), vocab_size,
+                                             hidden_size);
+  }
+}
+
+void launch_lm_head_q2_exact(const void* a_bf16, const void* w_ptr, const float* row_scale_f32,
+                             bool is_fp8, const std::uint32_t* q2_codes, const void* q2_scales_h2,
+                             int* row_max_i32, std::uint32_t* cand_count_u32,
+                             std::uint32_t* cand_ids_u32, void* logits_bf16, std::uint32_t M,
+                             std::uint32_t vocab_size, std::uint32_t hidden_size, void* stream) {
+  if (M == 0 || vocab_size == 0 || hidden_size == 0) return;
+  if (M > 16u || (hidden_size % 512u) != 0u || hidden_size > 2560u || q2_codes == nullptr ||
+      q2_scales_h2 == nullptr) {
+    launch_lm_head(a_bf16, w_ptr, row_scale_f32, is_fp8, logits_bf16, M, vocab_size, hidden_size,
+                   stream);
+    return;
+  }
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t ntiles = (vocab_size + 15u) >> 4;
+  const std::uint32_t screen_blocks = (ntiles + 7u) >> 3;
+  const std::uint32_t filter_blocks = (vocab_size + 2047u) >> 11;
+
+  launch_pdl(lm_head_q2_init, dim3(1u, 1u, 1u), dim3(64u, 1u, 1u), 0u, s, row_max_i32,
+             cand_count_u32, M);
+  launch_pdl(lm_head_q2_screen, dim3(screen_blocks, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+             static_cast<const __nv_bfloat16*>(a_bf16), q2_codes,
+             static_cast<const __half2*>(q2_scales_h2), static_cast<__nv_bfloat16*>(logits_bf16),
+             row_max_i32, M, vocab_size, hidden_size, vocab_size);
+  launch_pdl(lm_head_q2_filter, dim3(filter_blocks, M, 1u), dim3(256u, 1u, 1u), 0u, s,
+             static_cast<const __nv_bfloat16*>(logits_bf16), row_max_i32, cand_count_u32,
+             cand_ids_u32, vocab_size, vocab_size);
+  if (is_fp8) {
+    launch_pdl(lm_head_q2_refine_fp8, dim3(64u, M, 1u), dim3(256u, 1u, 1u), 0u, s,
+               static_cast<const __nv_bfloat16*>(a_bf16), static_cast<const unsigned char*>(w_ptr),
+               row_scale_f32, cand_count_u32, cand_ids_u32,
+               static_cast<__nv_bfloat16*>(logits_bf16), hidden_size, vocab_size);
+  } else {
+    launch_pdl(lm_head_q2_refine_bf16, dim3(64u, M, 1u), dim3(256u, 1u, 1u), 0u, s,
+               static_cast<const __nv_bfloat16*>(a_bf16), static_cast<const __nv_bfloat16*>(w_ptr),
+               cand_count_u32, cand_ids_u32, static_cast<__nv_bfloat16*>(logits_bf16), hidden_size,
+               vocab_size);
+  }
 }
 
 }  // namespace glitter::sparkqwen

@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cfloat>
 
+#include "pdl_launch.cuh"
+
 #ifndef C8_H
 #define C8_H 2048u
 #endif
@@ -34,6 +36,7 @@ __global__ void qwen4_router_softmax_topk_kernel(const float* __restrict__ logit
                                                  std::uint32_t* __restrict__ topk_ids,
                                                  float* __restrict__ topk_weights,
                                                  std::uint32_t num_experts, std::uint32_t top_k) {
+  atlas_pdl_enter();
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
   const float* row = logits + static_cast<std::size_t>(t) * num_experts;
@@ -148,9 +151,33 @@ __global__ void qwen4_router_softmax_topk_kernel(const float* __restrict__ logit
   }
 }
 
+__global__ void silu_mul_bf16_vec8_kernel(const __nv_bfloat16* __restrict__ gate,
+                                          const __nv_bfloat16* __restrict__ up,
+                                          __nv_bfloat16* __restrict__ out, std::uint32_t n_vec8) {
+  atlas_pdl_enter();
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_vec8) return;
+  const uint4 graw = reinterpret_cast<const uint4*>(gate)[i];
+  const uint4 uraw = reinterpret_cast<const uint4*>(up)[i];
+  const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&graw);
+  const auto* up2 = reinterpret_cast<const __nv_bfloat162*>(&uraw);
+  uint4 out_v;
+  auto* op = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 gf = __bfloat1622float2(gp[j]);
+    const float2 uf = __bfloat1622float2(up2[j]);
+    const float r0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+    const float r1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+    op[j] = __floats2bfloat162_rn(r0, r1);
+  }
+  reinterpret_cast<uint4*>(out)[i] = out_v;
+}
+
 __global__ void silu_mul_bf16_kernel(const __nv_bfloat16* __restrict__ gate,
                                      const __nv_bfloat16* __restrict__ up,
                                      __nv_bfloat16* __restrict__ out, std::uint32_t n) {
+  atlas_pdl_enter();
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const float g = __bfloat162float(gate[i]);
@@ -206,8 +233,8 @@ __global__ void qwen4_moe_count_sort_kernel(const std::uint32_t* __restrict__ to
   }
 }
 
-// Fused routed slot-reduce + gated shared-expert blend (+ optional fused `hc_post` highway inject)
-// for TC3 output `[T * top_k, H]`.
+// Fused routed slot-reduce + gated shared-expert blend (+ optional fused `hc_post` highway inject
+// and optional fused next-layer `hc_pre_stage` into `next_hc_normed`) for TC3 output `[T * top_k, H]`.
 // Grid: (num_tokens, 1, 1), Block: (hidden / 8, 1, 1) (256 threads for H=2048).
 __global__ void qwen4_moe_tc3_slot_blend_kernel(
     const __nv_bfloat16* __restrict__ routed_slots,  // [T * top_k, H]
@@ -218,7 +245,10 @@ __global__ void qwen4_moe_tc3_slot_blend_kernel(
     __nv_bfloat16* __restrict__ output,              // [T, H]
     float* __restrict__ hc_streams,                  // [T, hc, H] F32 (nullable)
     const float* __restrict__ hc_inj,                // [T, hc] F32 (nullable)
-    std::uint32_t hidden, std::uint32_t top_k, std::uint32_t hc_mult) {
+    const float* __restrict__ next_hc_norm_w,        // [hc * H] F32 (nullable)
+    float* __restrict__ next_hc_normed,              // [T, hc * H] F32 (nullable)
+    std::uint32_t hidden, std::uint32_t top_k, std::uint32_t hc_mult, float rms_eps) {
+  atlas_pdl_enter();
   const std::uint32_t token = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t c = tid * 8u;
@@ -226,6 +256,8 @@ __global__ void qwen4_moe_tc3_slot_blend_kernel(
 
   __shared__ float s_dot[32];
   __shared__ float s_scale;
+  __shared__ float s_rms_red[4][32];
+  __shared__ float s_rms[4];
 
   // 1. Shared expert sigmoid gate = sigmoid(dot(normed[t], shared_gate_w)).
   if (shared_gate_w != nullptr) {
@@ -293,22 +325,82 @@ __global__ void qwen4_moe_tc3_slot_blend_kernel(
   }
   if (hc_streams != nullptr && hc_inj != nullptr) {
     float* res = hc_streams + static_cast<std::size_t>(token) * hc_mult * hidden;
-    for (std::uint32_t s = 0; s < hc_mult; ++s) {
-      const float wv = hc_inj[static_cast<std::size_t>(token) * hc_mult + s];
-      float4* p0 = reinterpret_cast<float4*>(res + static_cast<std::size_t>(s) * hidden + c);
-      float4* p1 = p0 + 1;
-      float4 r0 = *p0;
-      float4 r1 = *p1;
-      r0.x += blended[0] * wv;
-      r0.y += blended[1] * wv;
-      r0.z += blended[2] * wv;
-      r0.w += blended[3] * wv;
-      r1.x += blended[4] * wv;
-      r1.y += blended[5] * wv;
-      r1.z += blended[6] * wv;
-      r1.w += blended[7] * wv;
-      *p0 = r0;
-      *p1 = r1;
+    const bool do_stage =
+        (next_hc_norm_w != nullptr && next_hc_normed != nullptr && hc_mult <= 4u);
+    if (do_stage) {
+      float4 sv0[4], sv1[4];
+      const std::uint32_t lane = tid & 31u;
+      const std::uint32_t warp = tid >> 5;
+      const std::uint32_t nwarps = blockDim.x >> 5;
+      for (std::uint32_t s = 0; s < hc_mult; ++s) {
+        const float wv = hc_inj[static_cast<std::size_t>(token) * hc_mult + s];
+        float4* p0 = reinterpret_cast<float4*>(res + static_cast<std::size_t>(s) * hidden + c);
+        float4* p1 = p0 + 1;
+        float4 r0 = *p0;
+        float4 r1 = *p1;
+        r0.x += blended[0] * wv;
+        r0.y += blended[1] * wv;
+        r0.z += blended[2] * wv;
+        r0.w += blended[3] * wv;
+        r1.x += blended[4] * wv;
+        r1.y += blended[5] * wv;
+        r1.z += blended[6] * wv;
+        r1.w += blended[7] * wv;
+        *p0 = r0;
+        *p1 = r1;
+        sv0[s] = r0;
+        sv1[s] = r1;
+        float sq = r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w +
+                   r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        }
+        if (lane == 0u) s_rms_red[s][warp] = sq;
+      }
+      __syncthreads();
+      if (tid < hc_mult) {
+        float tot = 0.0f;
+        for (std::uint32_t w = 0u; w < nwarps; ++w) tot += s_rms_red[tid][w];
+        s_rms[tid] = rsqrtf(tot / static_cast<float>(hidden) + rms_eps);
+      }
+      __syncthreads();
+      float* dst_n = next_hc_normed + static_cast<std::size_t>(token) * hc_mult * hidden;
+      for (std::uint32_t s = 0; s < hc_mult; ++s) {
+        const float rms = s_rms[s];
+        const std::size_t off = static_cast<std::size_t>(s) * hidden + c;
+        const float4 nw0 = *reinterpret_cast<const float4*>(next_hc_norm_w + off);
+        const float4 nw1 = *reinterpret_cast<const float4*>(next_hc_norm_w + off + 4u);
+        float4 o0, o1;
+        o0.x = sv0[s].x * rms * (1.0f + nw0.x);
+        o0.y = sv0[s].y * rms * (1.0f + nw0.y);
+        o0.z = sv0[s].z * rms * (1.0f + nw0.z);
+        o0.w = sv0[s].w * rms * (1.0f + nw0.w);
+        o1.x = sv1[s].x * rms * (1.0f + nw1.x);
+        o1.y = sv1[s].y * rms * (1.0f + nw1.y);
+        o1.z = sv1[s].z * rms * (1.0f + nw1.z);
+        o1.w = sv1[s].w * rms * (1.0f + nw1.w);
+        *reinterpret_cast<float4*>(dst_n + off) = o0;
+        *reinterpret_cast<float4*>(dst_n + off + 4u) = o1;
+      }
+    } else {
+      for (std::uint32_t s = 0; s < hc_mult; ++s) {
+        const float wv = hc_inj[static_cast<std::size_t>(token) * hc_mult + s];
+        float4* p0 = reinterpret_cast<float4*>(res + static_cast<std::size_t>(s) * hidden + c);
+        float4* p1 = p0 + 1;
+        float4 r0 = *p0;
+        float4 r1 = *p1;
+        r0.x += blended[0] * wv;
+        r0.y += blended[1] * wv;
+        r0.z += blended[2] * wv;
+        r0.w += blended[3] * wv;
+        r1.x += blended[4] * wv;
+        r1.y += blended[5] * wv;
+        r1.z += blended[6] * wv;
+        r1.w += blended[7] * wv;
+        *p0 = r0;
+        *p1 = r1;
+      }
     }
   } else {
     *reinterpret_cast<uint4*>(output + static_cast<std::size_t>(token) * hidden + c) = out_v;
@@ -323,17 +415,26 @@ void launch_qwen4_router_softmax_topk(const float* router_logits_f32, std::uint3
                                       void* stream) {
   if (num_tokens == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
-  qwen4_router_softmax_topk_kernel<<<num_tokens, 256, 0, s>>>(
-      router_logits_f32, topk_ids_u32, topk_weights_f32, num_experts, top_k);
+  launch_pdl(qwen4_router_softmax_topk_kernel, dim3(num_tokens, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+             router_logits_f32, topk_ids_u32, topk_weights_f32, num_experts, top_k);
 }
 
 void launch_silu_mul_bf16(const void* gate_bf16, const void* up_bf16, void* out_bf16,
                           std::uint32_t num_elems, void* stream) {
   if (num_elems == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
-  silu_mul_bf16_kernel<<<(num_elems + 255u) / 256u, 256, 0, s>>>(
-      static_cast<const __nv_bfloat16*>(gate_bf16), static_cast<const __nv_bfloat16*>(up_bf16),
-      static_cast<__nv_bfloat16*>(out_bf16), num_elems);
+  if ((num_elems & 7u) == 0u) {
+    const std::uint32_t n_vec = num_elems >> 3;
+    launch_pdl(silu_mul_bf16_vec8_kernel, dim3((n_vec + 255u) / 256u, 1u, 1u), dim3(256u, 1u, 1u),
+               0u, s, static_cast<const __nv_bfloat16*>(gate_bf16),
+               static_cast<const __nv_bfloat16*>(up_bf16),
+               static_cast<__nv_bfloat16*>(out_bf16), n_vec);
+    return;
+  }
+  launch_pdl(silu_mul_bf16_kernel, dim3((num_elems + 255u) / 256u, 1u, 1u), dim3(256u, 1u, 1u), 0u,
+             s, static_cast<const __nv_bfloat16*>(gate_bf16),
+             static_cast<const __nv_bfloat16*>(up_bf16), static_cast<__nv_bfloat16*>(out_bf16),
+             num_elems);
 }
 
 void launch_qwen4_moe_routed_and_blend(
@@ -344,7 +445,8 @@ void launch_qwen4_moe_routed_and_blend(
     int* scratch_sorted_tok_i32, int* scratch_tok_to_perm_i32, std::uint32_t num_tokens,
     std::uint32_t hidden_size, std::uint32_t moe_inter, std::uint32_t num_experts,
     std::uint32_t top_k, void* stream, float* hc_streams_f32, const float* hc_inj_f32,
-    std::uint32_t hc_mult) {
+    std::uint32_t hc_mult, const float* next_hc_norm_w_f32, float* next_hc_normed_f32,
+    float rms_eps) {
   if (num_tokens == 0) return;
   auto s = static_cast<cudaStream_t>(stream);
 
@@ -368,26 +470,37 @@ void launch_qwen4_moe_routed_and_blend(
                           : nullptr;
       const float* inj_sub =
           (hc_inj_f32 != nullptr) ? (hc_inj_f32 + static_cast<std::size_t>(done) * hc_mult) : nullptr;
+      float* norm_sub =
+          (next_hc_normed_f32 != nullptr)
+              ? (next_hc_normed_f32 + static_cast<std::size_t>(done) * hc_mult * hidden_size)
+              : nullptr;
 
-      qwen4_moe_c8_tc3_plan128<<<1, 1024, 0, s>>>(
-          ids_sub, reinterpret_cast<const unsigned long long*>(ptrs.gate_q_ptrs), scratch_ws_u32,
-          top_k, slab, 0u);
+      launch_pdl(qwen4_moe_c8_tc3_plan128, dim3(1u, 1u, 1u), dim3(1024u, 1u, 1u), 0u, s, ids_sub,
+                 reinterpret_cast<const unsigned long long*>(ptrs.gate_q_ptrs), scratch_ws_u32,
+                 top_k, slab, 0u);
 
-      qwen4exp_moe_c8_tc3_nc<<<kTc3PersistentCtas, 256, 0, s>>>(
-          x_sub, reinterpret_cast<const unsigned long long*>(ptrs.gate_q_ptrs),
-          reinterpret_cast<const unsigned long long*>(ptrs.gate_sc_ptrs), ptrs.gate_s2,
-          reinterpret_cast<const unsigned long long*>(ptrs.up_q_ptrs),
-          reinterpret_cast<const unsigned long long*>(ptrs.up_sc_ptrs), ptrs.up_s2,
-          reinterpret_cast<const unsigned long long*>(ptrs.down_q_ptrs),
-          reinterpret_cast<const unsigned long long*>(ptrs.down_sc_ptrs), ptrs.down_s2, nullptr,
-          nullptr, 0.0f, nullptr, nullptr, 0.0f, nullptr, nullptr, 0.0f, scratch_ws_u32,
-          static_cast<__nv_bfloat16*>(scratch_act_buf),
-          static_cast<__nv_bfloat16*>(scratch_routed_bf16), nullptr, top_k, slab);
+      launch_pdl(qwen4exp_moe_c8_tc3_nc, dim3(kTc3PersistentCtas, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+                 x_sub, reinterpret_cast<const unsigned long long*>(ptrs.gate_q_ptrs),
+                 reinterpret_cast<const unsigned long long*>(ptrs.gate_sc_ptrs), ptrs.gate_s2,
+                 reinterpret_cast<const unsigned long long*>(ptrs.up_q_ptrs),
+                 reinterpret_cast<const unsigned long long*>(ptrs.up_sc_ptrs), ptrs.up_s2,
+                 reinterpret_cast<const unsigned long long*>(ptrs.down_q_ptrs),
+                 reinterpret_cast<const unsigned long long*>(ptrs.down_sc_ptrs), ptrs.down_s2,
+                 static_cast<const unsigned char*>(nullptr),
+                 static_cast<const unsigned char*>(nullptr), 0.0f,
+                 static_cast<const unsigned char*>(nullptr),
+                 static_cast<const unsigned char*>(nullptr), 0.0f,
+                 static_cast<const unsigned char*>(nullptr),
+                 static_cast<const unsigned char*>(nullptr), 0.0f, scratch_ws_u32,
+                 static_cast<__nv_bfloat16*>(scratch_act_buf),
+                 static_cast<__nv_bfloat16*>(scratch_routed_bf16),
+                 static_cast<__nv_bfloat16*>(nullptr), top_k, slab);
 
-      qwen4_moe_tc3_slot_blend_kernel<<<slab, hidden_size / 8u, 0, s>>>(
-          static_cast<const __nv_bfloat16*>(scratch_routed_bf16), w_sub, sh_sub, x_sub,
-          static_cast<const __nv_bfloat16*>(shared_gate_w_bf16), out_sub, st_sub, inj_sub,
-          hidden_size, top_k, hc_mult);
+      launch_pdl(qwen4_moe_tc3_slot_blend_kernel, dim3(slab, 1u, 1u),
+                 dim3(hidden_size / 8u, 1u, 1u), 0u, s,
+                 static_cast<const __nv_bfloat16*>(scratch_routed_bf16), w_sub, sh_sub, x_sub,
+                 static_cast<const __nv_bfloat16*>(shared_gate_w_bf16), out_sub, st_sub, inj_sub,
+                 next_hc_norm_w_f32, norm_sub, hidden_size, top_k, hc_mult, rms_eps);
       done += slab;
     }
     return;
@@ -426,20 +539,44 @@ void launch_qwen4_moe_routed_and_blend(
       act_packed, act_scale, scratch_offsets_i32, scratch_sorted_tok_i32, num_experts, moe_inter,
       hidden_size);
 
-  // 4. Expert-sorted down projection -> BF16 [slots, H].
-  moe_w4a4_down<<<dim3(hidden_size / 128u, row_tiles, num_experts), 256, 0, s>>>(
-      act_packed, act_scale, reinterpret_cast<const unsigned long long*>(ptrs.down_q_ptrs),
-      reinterpret_cast<const unsigned long long*>(ptrs.down_sc_ptrs), ptrs.down_alpha,
-      static_cast<__nv_bfloat16*>(scratch_routed_bf16), scratch_offsets_i32, num_experts,
-      hidden_size, moe_inter);
+  // 4-5. Optional direct-scatter W4A4 down projection via SM120 128-bit BF16 atomic reduction
+  // (default OFF because global BF16 atomic contention regresses 32K prefill on GB10; set =1 to opt in).
+  static const bool allow_w4a4_scatter = []() {
+    const char* e = std::getenv("GLITTER_SPARKQWEN_W4A4_SCATTER");
+    return (e && std::strcmp(e, "1") == 0);
+  }();
+  if (allow_w4a4_scatter && (hidden_size % 128u == 0u)) {
+    if (shared_out_bf16 != nullptr) {
+      moe_w4a4_init_shared_out<<<num_tokens, 256, 0, s>>>(
+          static_cast<__nv_bfloat16*>(out_bf16),
+          static_cast<const __nv_bfloat16*>(shared_out_bf16),
+          static_cast<const __nv_bfloat16*>(x_bf16),
+          static_cast<const __nv_bfloat16*>(shared_gate_w_bf16), hidden_size, num_tokens);
+    } else {
+      cudaMemsetAsync(out_bf16, 0, static_cast<std::size_t>(num_tokens) * hidden_size * 2u, s);
+    }
+    moe_w4a4_down_scatter<<<dim3(hidden_size / 128u, row_tiles, num_experts), 256, 0, s>>>(
+        act_packed, act_scale, reinterpret_cast<const unsigned long long*>(ptrs.down_q_ptrs),
+        reinterpret_cast<const unsigned long long*>(ptrs.down_sc_ptrs), ptrs.down_alpha,
+        static_cast<__nv_bfloat16*>(out_bf16), scratch_offsets_i32, scratch_sorted_tok_i32,
+        reinterpret_cast<const int*>(topk_ids_u32), topk_weights_f32, num_experts, top_k,
+        hidden_size, moe_inter);
+  } else {
+    moe_w4a4_down<<<dim3(hidden_size / 128u, row_tiles, num_experts), 256, 0, s>>>(
+        act_packed, act_scale, reinterpret_cast<const unsigned long long*>(ptrs.down_q_ptrs),
+        reinterpret_cast<const unsigned long long*>(ptrs.down_sc_ptrs), ptrs.down_alpha,
+        static_cast<__nv_bfloat16*>(scratch_routed_bf16), scratch_offsets_i32, num_experts,
+        hidden_size, moe_inter);
 
-  // 5. Fused unpermute + gated shared-expert blend.
-  moe_q38_unpermute_blend<<<num_tokens, hidden_size / 8u, 0, s>>>(
-      static_cast<const __nv_bfloat16*>(scratch_routed_bf16), static_cast<__nv_bfloat16*>(out_bf16),
-      scratch_tok_to_perm_i32, reinterpret_cast<const int*>(topk_ids_u32), topk_weights_f32,
-      static_cast<const __nv_bfloat16*>(shared_out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
-      static_cast<const __nv_bfloat16*>(shared_gate_w_bf16), hidden_size, num_tokens, top_k, 0u,
-      num_experts);
+    moe_q38_unpermute_blend<<<num_tokens, hidden_size / 8u, 0, s>>>(
+        static_cast<const __nv_bfloat16*>(scratch_routed_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16), scratch_tok_to_perm_i32,
+        reinterpret_cast<const int*>(topk_ids_u32), topk_weights_f32,
+        static_cast<const __nv_bfloat16*>(shared_out_bf16),
+        static_cast<const __nv_bfloat16*>(x_bf16),
+        static_cast<const __nv_bfloat16*>(shared_gate_w_bf16), hidden_size, num_tokens, top_k, 0u,
+        num_experts);
+  }
 }
 
 }  // namespace glitter::sparkqwen

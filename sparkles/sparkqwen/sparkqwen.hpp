@@ -274,8 +274,9 @@ class SparkQwenEngine {
     float* hc_norm{nullptr};  // [hc * H] F32
     void* down{nullptr};      // [rank, hc * H] BF16
     void* up_t{nullptr};      // [rank, hc * H] BF16 (transposed for decode)
-    void* up_wt{nullptr};     // [hc * H, rank] BF16 (pre-transposed once at load for prefill!)
+    void* up_wt{nullptr};     // [hc * H, rank] BF16 (pre-transposed once at load for BF16 prefill)
     void* inject{nullptr};    // [hc, hc * H] BF16 (null for hc_head)
+    HcFp8Views fp8{};         // Load-time FP8 decode + MXFP8/FP8 prefill views
   };
 
   struct PleWeights {
@@ -330,6 +331,9 @@ class SparkQwenEngine {
     std::vector<ImageSpan> image_spans;
     std::int64_t rope_delta{0};
     void* d_snapshot{nullptr};  // copy of bank.d_recurrent_region (64.03 MiB)
+    bool has_cached_topk{false};
+    std::uint32_t cached_suppress_tok{0xFFFFFFFFu};
+    TopKEntry cached_topk[64]{};
   };
 
   static constexpr int kMaxKvBanks = 3;
@@ -343,12 +347,13 @@ class SparkQwenEngine {
     std::vector<void*> d_idx_block_keys;
     void* d_recurrent_region{nullptr};
     std::size_t recurrent_region_bytes{0};
-    std::vector<float*> d_gdn_h;
+    std::vector<void*> d_gdn_h;
     std::vector<float*> d_gdn_conv;
     float* d_ple_conv{nullptr};
     std::size_t ple_conv_bytes{0};
 
     std::vector<GdnCommitLayerDesc> gdn_commit_descs;
+    std::vector<QsaPoolLayerDesc> qsa_pool_descs;
 
     std::vector<PrefixCkpt> prefix_ckpts;
     std::size_t next_ring_ckpt{2};
@@ -406,6 +411,12 @@ class SparkQwenEngine {
   DFlashConfPolicy conf_policy_{};
   bool loaded_{false};
   bool use_mxfp8_w8a8_{false};
+  bool use_hc_fp8_{false};
+  bool use_prefill_hc_mx8_{false};
+  bool use_prefill_hc_bf16_hw_{false};
+  bool use_qsa_prefill_fp8_{false};
+  bool use_gdn_h_bf16_{false};
+  bool use_q2_lm_head_{false};
   bool cuda_graphs_enabled_{false};
 
   std::size_t weight_bytes_{0};
@@ -428,6 +439,10 @@ class SparkQwenEngine {
 #if GLITTER_HAS_CUDA
   void* d_mx8_s_lt_slab_{nullptr};
   void* d_hc_up_wt_slab_{nullptr};
+  void* d_hc_fp8_slab_{nullptr};
+  void* d_lm_head_q2_slab_{nullptr};
+  std::uint32_t* d_lm_head_q2_codes_{nullptr};
+  void* d_lm_head_q2_scales_{nullptr};
   int* d_identity_block_table_{nullptr};
 #endif
 
@@ -438,6 +453,9 @@ class SparkQwenEngine {
 #if GLITTER_HAS_CUDA
   // Reusable GPU scratch arena (one contiguous allocation carved into 256B-aligned regions)
   void* d_scratch_blob_{nullptr};
+  void* d_decode_hdr_{nullptr};
+  std::uint32_t* d_decode_tok_ids_{nullptr};
+  std::uint32_t* d_decode_ple_row_ids_{nullptr};
   std::uint32_t* d_tok_ids_{nullptr};
   std::uint32_t* d_step_pos_{nullptr};           // [2] u32: {kv_pos, rope_pos}
   std::uint32_t* d_step_suppress_{nullptr};      // [1] u32
@@ -450,6 +468,9 @@ class SparkQwenEngine {
   void* d_embed_bf16_{nullptr};
   float* d_highway_f32_{nullptr};
   float* d_hc_normed_f32_{nullptr};
+  std::uint8_t* d_hc_normed_mx_q_{nullptr};
+  std::uint8_t* d_hc_normed_mx_sf_{nullptr};
+  void* d_highway_bf16_{nullptr};
   float* d_hc_low_f32_{nullptr};
   void* d_hc_up_wt_bf16_{nullptr};
   void* d_hc_inj_pre_bf16_{nullptr};
@@ -480,6 +501,7 @@ class SparkQwenEngine {
   float* d_gdn_ba_raw_f32_{nullptr};
   float* d_gdn_gate_f32_{nullptr};
   float* d_gdn_beta_f32_{nullptr};
+  float* d_gdn_h_f32_tmp_{nullptr};
   std::vector<void*> d_gdn_verify_stage_qkv_;
   std::vector<float*> d_gdn_verify_stage_gb_;
 
@@ -494,6 +516,7 @@ class SparkQwenEngine {
   float* d_qsa_idx_q_f32_{nullptr};
   float* d_qsa_scores_f32_{nullptr};
   int* d_qsa_sel_i32_{nullptr};
+  void* d_qsa_fp8_shadow_{nullptr};
 
   // MoE scratch
   float* d_router_logits_f32_{nullptr};
@@ -513,8 +536,11 @@ class SparkQwenEngine {
   // DFlash2 5-tap accumulator `[T, 5 * H]` BF16
   void* d_dflash_taps_{nullptr};
 
-  // Logits `[8, vocab]` + Multi-row Top-K
+  // Logits `[8, vocab]` + Q2 exact refine scratch + Multi-row Top-K
   void* d_logits_bf16_{nullptr};
+  int* d_q2_row_max_{nullptr};
+  std::uint32_t* d_q2_cand_count_{nullptr};
+  std::uint32_t* d_q2_cand_ids_{nullptr};
   TopKEntry* d_topk_scratch_{nullptr};
   TopKEntry* d_topk_out_{nullptr};
 
