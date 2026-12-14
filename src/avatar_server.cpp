@@ -863,6 +863,7 @@ struct LiveEngineState {
   std::atomic<std::uint64_t> scene_gen{1};
   std::atomic<int> next_transition_ms{0};
   std::atomic<std::uint64_t> dream_req_seq{0};
+  std::atomic<int> dream_staging_count{0};
   std::atomic<bool> perform_in_flight{false};
   std::atomic<bool> ltx_resident_atomic{false};
   std::atomic<int> llm_ple_mode{0};  // 0=none/unknown, 1=mmap, 2=resident
@@ -1117,7 +1118,7 @@ struct LiveEngineState {
       if (err_out) *err_out = "No resident or dormant Image Sparkle (qwen_image/flux2) configured";
       return false;
     }
-    ensure_uma_headroom_for_media_locked(10.0, "qwen_image");
+    ensure_uma_headroom_for_media_locked(7.5, "qwen_image");
     ModelId slot_id = kInvalidModelId;
     bool swapped = false;
     if (!host->acquire_on_demand(arch, &slot_id, &swapped, err_out)) return false;
@@ -1703,7 +1704,7 @@ struct LiveEngineState {
     bool ok = false;
     {
       BgMediaGpuGuard lk(gpu_lock);
-      ensure_uma_headroom_for_media_locked(10.0, "ltx25_enc");
+      ensure_uma_headroom_for_media_locked(4.5, "ltx25_enc");
       const std::string args = "{\"prompt\":\"" + json::escape(prompt_text) +
                                "\",\"name\":\"" + json::escape(dyn_key) +
                                "\",\"out_glit\":\"" + json::escape(glit_path) + "\"}";
@@ -2183,6 +2184,8 @@ struct LiveEngineState {
        << (!avail_ltx_arch.empty() ? ("\"" + avail_ltx_arch + "\"") : "") << "]"
        << ",\"chunk_frames\":" << video_chunk_frames
        << ",\"live_world\":" << (live_world_active ? "true" : "false")
+       << ",\"scene_gen\":" << scene_gen.load(std::memory_order_acquire)
+       << ",\"dream_staging\":" << (dream_staging_count.load(std::memory_order_acquire) > 0 ? "true" : "false")
        << ",\"active_scene\":\"" << json::escape(active_scene) << "\""
        << ",\"mood\":\"" << json::escape(mood) << "\""
        << ",\"mood_locked\":" << (mood_locked ? "true" : "false")
@@ -2498,9 +2501,13 @@ struct LiveEngineState {
         // concurrent LLM tokens never stall for ~900ms during TTS synthesis!
         bool prefilled_segment_this_chunk = false;
         const bool is_ltx_engine = (video_arch == "ltx23" || video_arch == "ltx25");
+        const bool is_nonface_subchunk = is_ltx_engine && live_world_active;
+        const int eff_chunk_frames = is_nonface_subchunk ? 32 : video_chunk_frames;
+        const std::size_t eff_pcm44_samples =
+            is_nonface_subchunk ? ((32u * kPcm44Rate) / 25u) : chunk_pcm44_samples;
         int drama_steps_since_yield = 0;
         int drama_fg_yield_ms = 0;
-        while (pending_pcm_44k.size() < chunk_pcm44_samples) {
+        while (pending_pcm_44k.size() < eff_pcm44_samples) {
           if (drama_speaking) {
             step_scheduler_once_locked();
             if (is_ltx_engine && gpu_lock.has_fg_llm_active_or_waiting()) {
@@ -2565,42 +2572,98 @@ struct LiveEngineState {
                     ",\"drama_busy\":" + std::string(drama_still_busy ? "true" : "false") +
                     ",\"fg_llm_busy\":" + std::string(fg_llm_busy ? "true" : "false") + "}");
           }
-          speech_emit_frames = video_chunk_frames;
+          speech_emit_frames = eff_chunk_frames;
           if (has_speech) {
             speech_was_active = true;
             speech_active_atomic.store(true, std::memory_order_release);
-            chunk_44k.assign(chunk_pcm44_samples, 0.0f);
-            const std::size_t take = std::min(chunk_pcm44_samples, pending_pcm_44k.size());
+            chunk_44k.assign(eff_pcm44_samples, 0.0f);
+            const std::size_t take = std::min(eff_pcm44_samples, pending_pcm_44k.size());
             for (std::size_t i = 0; i < take; ++i) {
               chunk_44k[i] = pending_pcm_44k.front();
               pending_pcm_44k.pop_front();
             }
             if (pending_pcm_44k.empty() && !drama_speaking && pending_texts.empty() &&
-                take < chunk_pcm44_samples) {
+                take < eff_pcm44_samples) {
               const int real_f = static_cast<int>((take * 25u + kPcm44Rate - 1u) / kPcm44Rate);
               if (video_arch == "flashhead") {
-                speech_emit_frames = std::clamp(real_f + 3, 6, video_chunk_frames);
+                speech_emit_frames = std::clamp(real_f + 3, 6, eff_chunk_frames);
               } else {
-                speech_emit_frames = std::clamp(real_f + 4, 12, video_chunk_frames);
+                speech_emit_frames = std::clamp(real_f + 4, 12, eff_chunk_frames);
               }
             }
           }
 
           // Mid-chunk release ONLY if we did NOT already grant a pre-chunk FG Inkling slice
-          // (prevents double-yielding on stale `buffered_frames`!) AND Gateway holds a safe cushion.
+          // (prevents double-yielding on stale `buffered_frames`!) AND Gateway holds a safe cushion
+          // AND no freshly staged scene transition is waiting to pop Chunk 0 immediately.
           const int min_fg_yield_buf = (video_chunk_frames >= 48) ? 64 : 38;
+          const bool has_pending_transition =
+              (next_transition_ms.load(std::memory_order_acquire) > 0);
           const bool allow_fg_yield = has_speech && was_speaking_before && !prefilled_segment_this_chunk &&
+                                      !has_pending_transition &&
                                       speech_fg_slice_ms == 0 &&
                                       gpu_lock.has_fg_llm_active_or_waiting() &&
                                       (buffered_frames < 0 || buffered_frames >= min_fg_yield_buf);
           if (!allow_fg_yield) {
             std::vector<std::int16_t> pcm_i16;
             bool is_idle_slice_render = false;
-            if (has_speech) {
+            bool used_prerendered_nonface_chunk = false;
+            std::vector<std::byte> prerendered_rgb;
+            if (has_speech && !holding_dream_loop && live_world_active &&
+                fh_id != kInvalidModelId &&
+                (video_arch == "ltx23" || video_arch == "ltx25") &&
+                mode != "voice_only" && mode != "motion_only") {
+              // Non-face live video (pure-T2V worlds & external-photo I2V) needs zero lip-sync:
+              // if `prepare_live_scene` already pre-rendered Chunk 0, pair it directly with live
+              // Drama 3 voiceover PCM (<5 ms swap!) instead of discarding 2s of GPU work!
+              std::string pj;
+              if (host->command(fh_id, "pop_chunk", "{}", &pj, &prerendered_rgb, err_out)) {
+                bool has_c = false;
+                (void)json::get_bool(pj, "has_chunk", has_c);
+                if (has_c && prerendered_rgb.size() >= kRgbFrameBytes) {
+                  used_prerendered_nonface_chunk = true;
+                  (void)json::get_string(pj, "clip", clip_out);
+                  const std::size_t pre_f = prerendered_rgb.size() / kRgbFrameBytes;
+                  const std::size_t want_pcm = (pre_f * kPcm44Rate) / 25u;
+                  if (want_pcm > chunk_44k.size()) {
+                    const std::size_t extra_need = want_pcm - chunk_44k.size();
+                    while (pending_pcm_44k.size() < extra_need) {
+                      if (drama_speaking) {
+                        step_scheduler_once_locked();
+                        continue;
+                      }
+                      if (!pending_texts.empty()) {
+                        if (!pending_pcm_44k.empty()) {
+                          trim_trailing_silence_locked();
+                          append_room_air_locked(kBreathPcm44Samples);
+                        }
+                        if (!start_next_segment_locked(nullptr, err_out)) return false;
+                        continue;
+                      }
+                      break;
+                    }
+                    const std::size_t prev_sz = chunk_44k.size();
+                    chunk_44k.resize(want_pcm, 0.0f);
+                    const std::size_t take_extra = std::min(extra_need, pending_pcm_44k.size());
+                    for (std::size_t i = 0; i < take_extra; ++i) {
+                      chunk_44k[prev_sz + i] = pending_pcm_44k.front();
+                      pending_pcm_44k.pop_front();
+                    }
+                  }
+                  pcm_i16.resize(want_pcm);
+                  for (std::size_t i = 0; i < want_pcm; ++i) {
+                    const float c = std::clamp(chunk_44k[i], -1.0f, 1.0f);
+                    pcm_i16[i] = static_cast<std::int16_t>(std::lround(c * 32767.0f));
+                  }
+                  speech_emit_frames = static_cast<int>(pre_f);
+                }
+              }
+            }
+            if (has_speech && !used_prerendered_nonface_chunk) {
               discard_unsent_idle_slices();
               sync_flashhead_prefix_locked();
-              pcm_i16.resize(chunk_pcm44_samples);
-              for (std::size_t i = 0; i < chunk_pcm44_samples; ++i) {
+              pcm_i16.resize(eff_pcm44_samples);
+              for (std::size_t i = 0; i < eff_pcm44_samples; ++i) {
                 const float c = std::clamp(chunk_44k[i], -1.0f, 1.0f);
                 pcm_i16[i] = static_cast<std::int16_t>(std::lround(c * 32767.0f));
               }
@@ -2622,12 +2685,14 @@ struct LiveEngineState {
               bt.on_device = false;
               host->bus().publish(std::move(bt));
 
-              if (fh_id != kInvalidModelId && mode != "voice_only" && mode != "motion_only") {
+              if (!holding_dream_loop && fh_id != kInvalidModelId && mode != "voice_only" &&
+                  mode != "motion_only") {
                 (void)host->command(fh_id, "queue_audio",
                                     "{\"topic\":\"tts/pcm_16k\",\"offset\":0,\"valid_frames\":" +
                                         std::to_string(speech_emit_frames) + "}");
               }
-            } else if (speech_was_active && settle_chunks_left > 0 && fh_id != kInvalidModelId &&
+            } else if (!holding_dream_loop && !live_world_active && speech_was_active &&
+                       settle_chunks_left > 0 && fh_id != kInvalidModelId &&
                        mode != "voice_only" && mode != "motion_only") {
               discard_unsent_idle_slices();
               sync_flashhead_prefix_locked();
@@ -2644,6 +2709,14 @@ struct LiveEngineState {
               }
               std::fill(rolling_w2v_16k.begin(), rolling_w2v_16k.end(), 0.0f);
               (void)host->command(fh_id, "request_settle", "{}");
+            } else if (holding_dream_loop) {
+              speech_was_active = false;
+              live_segment_continued_ = false;
+              speech_active_atomic.store(false, std::memory_order_release);
+              speech_chunk0_done.store(false, std::memory_order_release);
+              if (speak_pending.load(std::memory_order_acquire) == 0) {
+                urgent_live_work.store(false, std::memory_order_release);
+              }
             } else if (fh_id != kInvalidModelId && mode != "voice_only") {
               speech_was_active = false;
               live_segment_continued_ = false;
@@ -2704,7 +2777,10 @@ struct LiveEngineState {
             int chunk_steps_used = 0;
             bool aborted_idle_for_speak = false;
             std::vector<std::byte> rgb_bytes;
-            if (holding_dream_loop && dream_hold_num_frames > 0 && mode != "voice_only") {
+            if (used_prerendered_nonface_chunk) {
+              rgb_bytes = std::move(prerendered_rgb);
+              is_idle_slice_render = false;
+            } else if (holding_dream_loop && dream_hold_num_frames > 0 && mode != "voice_only") {
               // Dream A -> Dream B 0%-GPU living loop hold: gently ping-pong Dream A's cached RGB
               // frames (paired with live Drama 3 voice PCM if the avatar is speaking!) so we NEVER snap
               // back to the FlashHead studio desk while Qwen-Image/Gemma-4 stage Dream B!
@@ -2744,6 +2820,33 @@ struct LiveEngineState {
                 }
                 step_scheduler_once_locked(/*advance_drama=*/!is_ltx_loop);
                 if (is_ltx_loop) {
+                  if (dream_staging_count.load(std::memory_order_acquire) > 0 &&
+                      !holding_dream_loop && last_dream_chunk_rgb.size() >= kRgbFrameBytes) {
+                    // A new Dream (or Wake) is waiting to stage on LTX-2.5 right now: abort this
+                    // throwaway Dream-A chunk immediately (~35 ms) and enter 0%-GPU dream-hold so
+                    // audio/video stay 25 fps while the new Dream gets immediate GPU access!
+                    std::string cj;
+                    (void)host->command(fh_id, "cancel_idle", "{\"force\":true}", &cj);
+                    const std::size_t last_off = last_dream_chunk_rgb.size() - kRgbFrameBytes;
+                    dream_hold_frames.assign(
+                        last_dream_chunk_rgb.begin() + static_cast<std::ptrdiff_t>(last_off),
+                        last_dream_chunk_rgb.end());
+                    dream_hold_num_frames = 1;
+                    dream_hold_cursor = 0;
+                    dream_hold_dir = 0;
+                    holding_dream_loop = true;
+                    discard_unsent_idle_slices();
+                    const int emit_n = has_speech ? std::max(1, speech_emit_frames) : 4;
+                    rgb_bytes.resize(static_cast<std::size_t>(emit_n) * kRgbFrameBytes);
+                    for (int fi = 0; fi < emit_n; ++fi) {
+                      std::memcpy(
+                          rgb_bytes.data() + static_cast<std::size_t>(fi) * kRgbFrameBytes,
+                          dream_hold_frames.data(), kRgbFrameBytes);
+                    }
+                    clip_out = "dream_hold_" + active_scene;
+                    is_idle_slice_render = false;
+                    break;
+                  }
                   if (!has_speech && speak_pending.load(std::memory_order_acquire) > 0) {
                     // Abort an in-flight throwaway LTX idle chunk BEFORE v_carry_seq_ is written so
                     // Speech Chunk 0 starts in ~150 ms instead of burning 1.5-2.0s finishing idle!
@@ -2978,7 +3081,8 @@ struct LiveEngineState {
         bt.on_device = false;
         host->bus().publish(std::move(bt));
 
-        if (fh_id != kInvalidModelId && mode != "voice_only" && mode != "motion_only") {
+        if (!holding_dream_loop && fh_id != kInvalidModelId && mode != "voice_only" &&
+            mode != "motion_only") {
           (void)host->command(fh_id, "queue_audio",
                               "{\"topic\":\"tts/pcm_16k\",\"offset\":0,\"valid_frames\":" +
                                   std::to_string(speech_emit_frames) + "}");
@@ -3019,6 +3123,28 @@ struct LiveEngineState {
             break;
           }
           step_scheduler_once_locked();
+          if (is_ltx_loop && dream_staging_count.load(std::memory_order_acquire) > 0 &&
+              !holding_dream_loop && last_dream_chunk_rgb.size() >= kRgbFrameBytes) {
+            std::string cj;
+            (void)host->command(fh_id, "cancel_idle", "{\"force\":true}", &cj);
+            const std::size_t last_off = last_dream_chunk_rgb.size() - kRgbFrameBytes;
+            dream_hold_frames.assign(
+                last_dream_chunk_rgb.begin() + static_cast<std::ptrdiff_t>(last_off),
+                last_dream_chunk_rgb.end());
+            dream_hold_num_frames = 1;
+            dream_hold_cursor = 0;
+            dream_hold_dir = 0;
+            holding_dream_loop = true;
+            discard_unsent_idle_slices();
+            const int emit_n = std::max(1, speech_emit_frames);
+            rgb_bytes.resize(static_cast<std::size_t>(emit_n) * kRgbFrameBytes);
+            for (int fi = 0; fi < emit_n; ++fi) {
+              std::memcpy(rgb_bytes.data() + static_cast<std::size_t>(fi) * kRgbFrameBytes,
+                          dream_hold_frames.data(), kRgbFrameBytes);
+            }
+            clip_out = "dream_hold_" + active_scene;
+            break;
+          }
           if (is_ltx_loop && gpu_lock.has_fg_llm_active_or_waiting()) {
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -3668,17 +3794,20 @@ void handle_client(int fd, LiveEngineState* st) {
     // Cleanly wake from any active or staging Dream back to FlashHead Presence (`studio`),
     // cancelling any stale in-flight async Dream and reclaiming ephemeral LTX-2.5 RAM.
     st->dream_req_seq.fetch_add(1, std::memory_order_acq_rel);
+    st->dream_staging_count.fetch_add(1, std::memory_order_acq_rel);
     std::string detail, err;
     bool ok = false;
     {
       RtGpuGuard lk(st->gpu_lock);
       ok = st->return_to_flashhead_seamless_locked(/*use_tail9_glide=*/false, &detail, &err);
     }
+    st->dream_staging_count.fetch_sub(1, std::memory_order_acq_rel);
     send_json(fd, ok ? 200 : 500,
               "{\"ok\":" + std::string(ok ? "true" : "false") +
                   ",\"mode\":\"presence\",\"scene\":\"studio\",\"active_video_engine\":\"" +
                   json::escape(st->video_arch) +
                   "\",\"chunk_frames\":" + std::to_string(st->video_chunk_frames) +
+                  ",\"scene_gen\":" + std::to_string(st->scene_gen.load(std::memory_order_acquire)) +
                   (err.empty() ? "" : ",\"error\":\"" + json::escape(err) + "\"") + "}");
     ::close(fd);
     return;
@@ -3694,6 +3823,7 @@ void handle_client(int fd, LiveEngineState* st) {
     //      `sync_motion_prefix(tail9)` + `request_settle` when `return_after_chunks` finishes!
     std::string gesture_id, prompt_text;
     int return_after_chunks = 1;  // 1 = 2.56s one-shot gesture, 0 = continuous live musing
+    int wait_ready_ms = 0;
     bool async_mode = true;
     int seed = 42;
     (void)json::get_string(body_sv, "gesture", gesture_id);
@@ -3701,6 +3831,7 @@ void handle_client(int fd, LiveEngineState* st) {
     if (gesture_id.empty()) (void)json::get_string(body_sv, "id", gesture_id);
     (void)json::get_string(body_sv, "prompt", prompt_text);
     (void)json::get_int(body_sv, "return_after_chunks", return_after_chunks);
+    (void)json::get_int(body_sv, "wait_ready_ms", wait_ready_ms);
     (void)json::get_bool(body_sv, "async", async_mode);
     (void)json::get_int(body_sv, "seed", seed);
     if (return_after_chunks < 0) return_after_chunks = 0;
@@ -3735,6 +3866,7 @@ void handle_client(int fd, LiveEngineState* st) {
       if (!matched_id.empty()) {
         send_json(fd, 200,
                   "{\"ok\":true,\"mode\":\"presence\",\"already_exists\":true,\"ready_now\":true,"
+                  "\"visible_now\":true,\"playing_now\":true,\"staging\":false,"
                   "\"enqueued\":true,\"id\":\"" +
                       json::escape(cid) + "\",\"gesture\":\"" + json::escape(matched_id) + "\"}");
         ::close(fd);
@@ -3762,7 +3894,7 @@ void handle_client(int fd, LiveEngineState* st) {
     if (!st->perform_in_flight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
       send_json(fd, 202,
                 "{\"ok\":true,\"mode\":\"perform\",\"staging\":true,\"already_staging\":true,"
-                "\"ready_now\":false,\"id\":\"" +
+                "\"ready_now\":false,\"visible_now\":false,\"playing_now\":false,\"id\":\"" +
                     json::escape(cid.empty() ? "perform" : cid) + "\"}");
       ::close(fd);
       return;
@@ -3821,6 +3953,7 @@ void handle_client(int fd, LiveEngineState* st) {
         std::fflush(stdout);
         std::ostringstream out;
         out << "{\"ok\":true,\"mode\":\"perform\",\"seamless_flashhead\":true,\"ready_now\":true,"
+            << "\"visible_now\":true,\"playing_now\":true,\"staging\":false,"
             << "\"gesture\":\"" << json::escape(eff_gid) << "\",\"active_video_engine\":\""
             << json::escape(st->video_arch) << "\",\"elapsed_ms\":" << ms;
         if (!forge_j.empty()) out << ",\"forge\":" << forge_j;
@@ -3936,9 +4069,11 @@ void handle_client(int fd, LiveEngineState* st) {
                   perform_scene.c_str(), ms, return_after_chunks, prep_resp.c_str());
       std::fflush(stdout);
       std::ostringstream out;
-      out << "{\"ok\":true,\"mode\":\"perform\",\"ready_now\":true,\"scene\":\""
+      out << "{\"ok\":true,\"mode\":\"perform\",\"ready_now\":true,\"visible_now\":true,"
+          << "\"playing_now\":true,\"staging\":false,\"scene\":\""
           << json::escape(perform_scene) << "\",\"active_video_engine\":\""
           << json::escape(st->video_arch) << "\",\"chunk_frames\":" << st->video_chunk_frames
+          << ",\"scene_gen\":" << st->scene_gen.load(std::memory_order_acquire)
           << ",\"return_after_chunks\":" << return_after_chunks << ",\"elapsed_ms\":" << ms;
       if (!prep_resp.empty()) out << ",\"live_prep\":" << prep_resp;
       out << "}";
@@ -3946,9 +4081,42 @@ void handle_client(int fd, LiveEngineState* st) {
     };
 
     if (async_mode) {
-      std::thread([run_perform]() { (void)run_perform(); }).detach();
+      if (wait_ready_ms > 0) {
+        struct PerformWaitState {
+          std::mutex mu;
+          std::condition_variable cv;
+          bool done{false};
+          bool ok{false};
+          std::string body;
+        };
+        auto ws = std::make_shared<PerformWaitState>();
+        std::thread([run_perform, ws]() {
+          auto res_pair = run_perform();
+          {
+            std::lock_guard<std::mutex> lk(ws->mu);
+            ws->ok = res_pair.first;
+            ws->body = std::move(res_pair.second);
+            ws->done = true;
+          }
+          ws->cv.notify_all();
+        }).detach();
+        const int wait_clamped = std::clamp(wait_ready_ms, 50, 25000);
+        std::unique_lock<std::mutex> lk(ws->mu);
+        if (ws->cv.wait_for(lk, std::chrono::milliseconds(wait_clamped),
+                            [&]() { return ws->done || g_stop_server.load(); }) &&
+            ws->done) {
+          send_json(fd, ws->ok ? 200 : 500,
+                    ws->ok ? ws->body
+                           : ("{\"ok\":false,\"error\":\"" + json::escape(ws->body) + "\"}"));
+          ::close(fd);
+          return;
+        }
+      } else {
+        std::thread([run_perform]() { (void)run_perform(); }).detach();
+      }
       send_json(fd, 202,
-                "{\"ok\":true,\"mode\":\"perform\",\"staging\":true,\"ready_now\":false,\"id\":\"" +
+                "{\"ok\":true,\"mode\":\"perform\",\"staging\":true,\"ready_now\":false,"
+                "\"visible_now\":false,\"playing_now\":false,\"id\":\"" +
                     json::escape(cid.empty() ? "perform" : cid) + "\",\"return_after_chunks\":" +
                     std::to_string(return_after_chunks) + "}");
       ::close(fd);
@@ -3978,9 +4146,11 @@ void handle_client(int fd, LiveEngineState* st) {
     //     the background (holding Dream A's 0%-GPU cached loop on Dream A -> Dream B transitions!),
     //     and already-resident cached revisits still switch synchronously in <0.5s!
     const bool is_world_route = (req.path == "/v1/live/world");
-    std::string scene_id, ent = st->entity, img_path, prompt, ltx_prompt, engine_req, handoff = "keyframe";
+    std::string scene_id, ent = st->entity, img_path, img_b64, first_frame, prompt, ltx_prompt,
+                engine_req, handoff = "keyframe";
     int res = 512;
     int seed = 42;
+    int wait_ready_ms = 0;
     bool activate = true;
     bool force = false;
     bool hard_cut = false;
@@ -3995,12 +4165,27 @@ void handle_client(int fd, LiveEngineState* st) {
     (void)json::get_string(body_sv, "entity", ent);
     (void)json::get_string(body_sv, "image_path", img_path);
     if (img_path.empty()) (void)json::get_string(body_sv, "ref", img_path);
+    (void)json::get_string(body_sv, "image_b64", img_b64);
+    if (img_b64.empty()) (void)json::get_string(body_sv, "first_frame_b64", img_b64);
+    (void)json::get_string(body_sv, "first_frame", first_frame);
+    if (!first_frame.empty()) {
+      if (first_frame.rfind("data:", 0) == 0 || first_frame.size() > 512) {
+        if (img_b64.empty()) img_b64 = first_frame;
+      } else if (img_path.empty()) {
+        img_path = first_frame;
+      }
+    }
+    if (!img_path.empty() && (img_path.rfind("data:", 0) == 0 || img_path.size() > 512)) {
+      if (img_b64.empty()) img_b64 = img_path;
+      img_path.clear();
+    }
     (void)json::get_string(body_sv, "prompt", prompt);
     (void)json::get_string(body_sv, "ltx_prompt", ltx_prompt);
     (void)json::get_string(body_sv, "engine", engine_req);
     (void)json::get_string(body_sv, "handoff", handoff);
     (void)json::get_int(body_sv, "resolution", res);
     (void)json::get_int(body_sv, "seed", seed);
+    (void)json::get_int(body_sv, "wait_ready_ms", wait_ready_ms);
     (void)json::get_bool(body_sv, "activate", activate);
     (void)json::get_bool(body_sv, "force", force);
     (void)json::get_bool(body_sv, "hard_cut", hard_cut);
@@ -4010,7 +4195,7 @@ void handle_client(int fd, LiveEngineState* st) {
     (void)json::get_bool(body_sv, "world", world_flag);
     auto wait_speech_settled_for_scene = [&]() {
       if (hard_cut) return;
-      for (int w = 0; w < 160 && !g_stop_server.load(); ++w) {
+      for (int w = 0; w < 100 && !g_stop_server.load(); ++w) {
         if (!st->speech_active_atomic.load(std::memory_order_acquire) &&
             st->speak_pending.load(std::memory_order_acquire) == 0) {
           break;
@@ -4020,31 +4205,70 @@ void handle_client(int fd, LiveEngineState* st) {
     };
     if ((scene_id == "studio" || scene_id == "default" || scene_id == "reset" ||
          scene_id == "presence") &&
-        prompt.empty() && img_path.empty()) {
+        prompt.empty() && img_path.empty() && img_b64.empty()) {
       st->dream_req_seq.fetch_add(1, std::memory_order_acq_rel);
       std::string scene_resp, err;
       bool activated = false;
       if (activate) {
-        wait_speech_settled_for_scene();
+        const bool already_on_fh =
+            (st->flashhead_id != kInvalidModelId && st->fh_id == st->flashhead_id);
+        if (!already_on_fh) wait_speech_settled_for_scene();
         RtGpuGuard lk(st->gpu_lock);
-        activated = st->return_to_flashhead_seamless_locked(/*use_tail9_glide=*/false, &scene_resp,
-                                                            &err);
+        if (st->flashhead_id != kInvalidModelId && st->fh_id == st->flashhead_id) {
+          st->holding_dream_loop = false;
+          st->dream_hold_frames.clear();
+          st->dream_hold_num_frames = 0;
+          st->auto_return_fh_chunks_left = 0;
+          st->auto_return_fh_pending = false;
+          st->live_world_active = false;
+          activated = st->host->command(st->flashhead_id, "restore_bank_anchor", "{}", &scene_resp,
+                                        nullptr, &err);
+          if (activated) {
+            st->discard_unsent_idle_slices();
+            st->active_scene = "studio";
+            st->bump_scene_gen(/*transition_ms=*/320);
+            st->refresh_telemetry_locked();
+          }
+        } else {
+          activated = st->return_to_flashhead_seamless_locked(/*use_tail9_glide=*/false,
+                                                              &scene_resp, &err);
+        }
       }
       send_json(fd, activated ? 200 : 500,
                 "{\"ok\":" + std::string(activated ? "true" : "false") +
-                    ",\"mode\":\"presence\",\"scene\":\"studio\",\"activated\":" +
+                    ",\"mode\":\"presence\",\"scene\":\"studio\",\"ready_now\":" +
+                    (activated ? "true" : "false") + ",\"visible_now\":" +
+                    (activated ? "true" : "false") + ",\"staging\":false,\"activated\":" +
                     (activated ? "true" : "false") + ",\"active_video_engine\":\"" +
                     json::escape(st->video_arch) +
                     "\",\"chunk_frames\":" + std::to_string(st->video_chunk_frames) +
+                    ",\"scene_gen\":" +
+                    std::to_string(st->scene_gen.load(std::memory_order_acquire)) +
                     (err.empty() ? "" : ",\"error\":\"" + json::escape(err) + "\"") + "}");
       ::close(fd);
       return;
     }
 
-    const bool use_ltx_live = st->has_ltx_capability() && (engine_req != "flashhead");
-    const bool want_live_world =
-        use_ltx_live && (!use_entity_ref || no_ref_flag || world_flag) && img_path.empty() &&
+    const bool has_custom_ref_img = !img_path.empty() || !img_b64.empty();
+    const bool direct_first_frame =
+        !img_b64.empty() || !first_frame.empty() ||
+        (!img_path.empty() && (!use_entity_ref || no_ref_flag || world_flag));
+    // Conversational Dream(self) scenes default to FlashHead `set_scene` (Qwen-Image environmental
+    // portrait keyframe + FlashHead live talking: ~3-5s startup, 0% long-horizon drift, ~25% GPU
+    // speaking / 0% idle -> zero speech underruns and full Bank-0 LLM headroom). Pure-T2V worlds,
+    // external-photo I2V, `handoff="live_frame"`, and explicit `engine="ltx25"` use LTX-2.5.
+    const bool wants_self_portrait_scene =
+        use_entity_ref && !no_ref_flag && !world_flag && !direct_first_frame &&
         handoff != "live_frame";
+    const bool use_ltx_live =
+        st->has_ltx_capability() && (engine_req != "flashhead") &&
+        (!wants_self_portrait_scene || engine_req == "ltx25" || engine_req == "ltx23" ||
+         st->flashhead_id == kInvalidModelId);
+    const bool want_live_world =
+        use_ltx_live && (!use_entity_ref || no_ref_flag || world_flag) && !has_custom_ref_img &&
+        handoff != "live_frame";
+    const bool is_non_face_live =
+        use_ltx_live && (want_live_world || (has_custom_ref_img && (!use_entity_ref || no_ref_flag || world_flag)));
     st->note_media_activity_and_cancel_ple_promote();
     st->gpu_lock.interrupt_bg_llm();
     const std::uint64_t my_dream_seq =
@@ -4058,7 +4282,9 @@ void handle_client(int fd, LiveEngineState* st) {
     std::filesystem::create_directories(base_dir, ec);
     const std::string out_path = base_dir + "/" + ent + "_" + scene_id + ".png";
     const std::string prompt_hash =
-        prompt.empty() ? std::string{} : LiveEngineState::fnv1a_hex16("v12:" + prompt);
+        prompt.empty()
+            ? std::string{}
+            : LiveEngineState::fnv1a_hex16(std::string(use_ltx_live ? "ltx13:" : "fh14:") + prompt);
     bool pre_cache_hit = false;
     bool ltx_already_live = false;
     {
@@ -4069,7 +4295,8 @@ void handle_client(int fd, LiveEngineState* st) {
         if (it != st->compiled_scenes.end() && std::filesystem::exists(it->second)) cp = it->second;
       }
       if (cp.empty() && std::filesystem::exists(out_path)) cp = out_path;
-      if (!force && !cp.empty() && !want_live_world && handoff != "live_frame") {
+      if (!force && !cp.empty() && !want_live_world && !direct_first_frame &&
+          handoff != "live_frame") {
         std::string sh;
         std::ifstream hifs(cp + ".prompt");
         if (hifs) std::getline(hifs, sh);
@@ -4079,13 +4306,89 @@ void handle_client(int fd, LiveEngineState* st) {
     }
 
     // Core Dream/Scene staging + activation routine (used for both sync 200 and async 202 paths!)
-    auto execute_dream = [st, scene_id, ent, img_path_in = img_path, prompt, ltx_prompt, engine_req,
-                          handoff, res, seed, activate, force, hard_cut, use_entity_ref,
-                          use_ltx_live, want_live_world, cache_key, base_dir, out_path, prompt_hash,
-                          my_dream_seq](bool is_async) -> std::pair<int, std::string> {
+    auto execute_dream = [st, scene_id, ent, img_path_in = img_path, img_b64_in = std::move(img_b64),
+                          prompt, ltx_prompt, engine_req, handoff, res, seed, activate, force,
+                          hard_cut, use_entity_ref, use_ltx_live, want_live_world,
+                          direct_first_frame, is_non_face_live, cache_key, base_dir, out_path,
+                          prompt_hash, my_dream_seq](bool is_async) -> std::pair<int, std::string> {
+      struct DreamStagingGuard {
+        LiveEngineState* state;
+        std::uint64_t seq;
+        std::string temp_file;
+        bool entered_hold{false};
+        bool activated{false};
+        DreamStagingGuard(LiveEngineState* s, std::uint64_t q) : state(s), seq(q) {
+          state->dream_staging_count.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~DreamStagingGuard() {
+          state->dream_staging_count.fetch_sub(1, std::memory_order_acq_rel);
+          if (entered_hold && !activated &&
+              seq == state->dream_req_seq.load(std::memory_order_acquire)) {
+            RtGpuGuard lk(state->gpu_lock);
+            if (state->holding_dream_loop) {
+              (void)state->return_to_flashhead_seamless_locked(false);
+            }
+          }
+          if (!temp_file.empty()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(temp_file, rm_ec);
+          }
+        }
+      };
+      DreamStagingGuard staging_guard(st, my_dream_seq);
+
       const auto dream_t0 = std::chrono::steady_clock::now();
+      double hold_wait_ms = 0.0, enc_wall_ms = 0.0, set_scene_ms = 0.0, prep_wall_ms = 0.0;
+      // On Dream A -> Dream B (or Overlay -> Dream B while LTX-2.5 is active), enter 0%-GPU
+      // dream-hold on Dream A's latest frame IMMEDIATELY before Qwen-Image / Gemma-4 encoding!
+      // Otherwise Dream A keeps burning 100% GPU during Gemma-4 NVMe reads and adds 5-7s of
+      // contention stalls. Held frames + live Drama 3 speech keep streaming at 25 fps!
+      if (activate && handoff != "live_frame") {
+        const auto th0 = std::chrono::steady_clock::now();
+        RtGpuGuard chk_lk(st->gpu_lock);
+        if (st->fh_id == st->ltx23_id && st->ltx23_id != kInvalidModelId) {
+          if (st->holding_dream_loop) {
+            staging_guard.entered_hold = true;
+          } else {
+            std::string cj;
+            (void)st->host->command(st->ltx23_id, "cancel_idle", "{\"force\":true}", &cj);
+            if (st->last_dream_chunk_rgb.size() >= LiveEngineState::kRgbFrameBytes) {
+              const std::size_t last_off =
+                  st->last_dream_chunk_rgb.size() - LiveEngineState::kRgbFrameBytes;
+              st->dream_hold_frames.assign(
+                  st->last_dream_chunk_rgb.begin() + static_cast<std::ptrdiff_t>(last_off),
+                  st->last_dream_chunk_rgb.end());
+              st->dream_hold_num_frames = 1;
+              st->dream_hold_cursor = 0;
+              st->dream_hold_dir = 0;
+              st->holding_dream_loop = true;
+              st->discard_unsent_idle_slices();
+              staging_guard.entered_hold = true;
+            }
+          }
+        }
+        hold_wait_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+      }
       std::string img_path = img_path_in;
-      if (!want_live_world && img_path.empty() && use_entity_ref && handoff != "live_frame") {
+      if (!img_b64_in.empty()) {
+        std::vector<std::uint8_t> raw_bytes;
+        if (!base64_decode_bytes(img_b64_in, raw_bytes)) {
+          return {400, "{\"ok\":false,\"error\":\"invalid image_b64 payload\"}"};
+        }
+        const std::string tmp_ref = "/tmp/glitter_dream_ref_" + std::to_string(::getpid()) + "_" +
+                                    std::to_string(my_dream_seq) + ".img";
+        std::ofstream ofs(tmp_ref, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(raw_bytes.data()),
+                  static_cast<std::streamsize>(raw_bytes.size()));
+        if (!ofs) {
+          return {500, "{\"ok\":false,\"error\":\"failed to stage image_b64 to temp file\"}"};
+        }
+        img_path = tmp_ref;
+        staging_guard.temp_file = tmp_ref;
+      }
+      if (!want_live_world && !direct_first_frame && img_path.empty() && use_entity_ref &&
+          handoff != "live_frame") {
         const ModelId ref_slot =
             (st->ltx23_id != kInvalidModelId) ? st->ltx23_id : st->fh_id;
         if (ref_slot != kInvalidModelId) {
@@ -4110,19 +4413,23 @@ void handle_client(int fd, LiveEngineState* st) {
       }
 
       std::string cached_path;
-      {
-        std::lock_guard<std::mutex> slk(st->scene_mu);
-        auto it = st->compiled_scenes.find(cache_key);
-        if (it != st->compiled_scenes.end() && std::filesystem::exists(it->second)) {
-          cached_path = it->second;
+      if (direct_first_frame) {
+        cached_path = img_path;
+      } else {
+        {
+          std::lock_guard<std::mutex> slk(st->scene_mu);
+          auto it = st->compiled_scenes.find(cache_key);
+          if (it != st->compiled_scenes.end() && std::filesystem::exists(it->second)) {
+            cached_path = it->second;
+          }
         }
+        if (cached_path.empty() && std::filesystem::exists(out_path)) cached_path = out_path;
       }
-      if (cached_path.empty() && std::filesystem::exists(out_path)) cached_path = out_path;
 
       bool cache_hit = false;
       std::string gen_json, err;
       const std::string hash_sidecar = out_path + ".prompt";
-      if (handoff != "live_frame" && !want_live_world) {
+      if (handoff != "live_frame" && !want_live_world && !direct_first_frame) {
         std::string stored_hash;
         if (!cached_path.empty()) {
           std::ifstream hifs(cached_path + ".prompt");
@@ -4140,7 +4447,7 @@ void handle_client(int fd, LiveEngineState* st) {
             return {503, "{\"ok\":false,\"error\":\"No resident or dormant Image Sparkle\"}"};
           }
           if (st->ltx_live_ephemeral && st->ltx23_id != kInvalidModelId &&
-              LiveEngineState::host_mem_available_gib() < 10.0) {
+              LiveEngineState::host_mem_available_gib() < 7.5) {
             RtGpuGuard lk(st->gpu_lock);
             (void)st->park_ephemeral_ltx_for_media_locked();
           }
@@ -4162,23 +4469,84 @@ void handle_client(int fd, LiveEngineState* st) {
                lower_p.find("full body") != std::string::npos ||
                lower_p.find("wide shot") != std::string::npos ||
                lower_p.find("pov") != std::string::npos);
+          // For FlashHead Dream(self), strip camera-distance phrases ("full-body shot of me",
+          // "wide shot", "first-person pov", etc.) so Qwen-Image never fights the strict
+          // background-replacement lock and zooms the subject out of FlashHead's ~55-60% head
+          // height training distribution.
+          auto sanitize_fh_setting = [](const std::string& raw) -> std::string {
+            std::string cur = raw;
+            static constexpr const char* kStripPhrases[] = {
+                "a full-body shot of me", "full-body shot of me", "a full body shot of me",
+                "full body shot of me",   "a full-body shot",     "full-body shot",
+                "a full body shot",       "full body shot",       "full-body",
+                "full body",              "a wide-angle shot of me", "wide-angle shot of me",
+                "a wide-angle shot",      "wide-angle shot",      "a wide shot of me",
+                "wide shot of me",        "a wide shot",          "wide shot",
+                "a medium shot of me",    "medium shot of me",    "a medium shot",
+                "medium shot",            "a waist-up shot of me","waist-up shot of me",
+                "a waist-up shot",        "waist-up shot",        "waist-up",
+                "first-person pov",       "first person pov",     "first-person",
+                "first person",           "pov shot",             "pov"};
+            for (const char* phrase : kStripPhrases) {
+              const std::string needle(phrase);
+              while (true) {
+                std::string low = cur;
+                for (char& ch : low) {
+                  ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                const std::size_t pos = low.find(needle);
+                if (pos == std::string::npos) break;
+                const bool left_ok =
+                    (pos == 0) || !std::isalnum(static_cast<unsigned char>(low[pos - 1]));
+                const std::size_t end = pos + needle.size();
+                const bool right_ok =
+                    (end >= low.size()) || !std::isalnum(static_cast<unsigned char>(low[end]));
+                if (!left_ok || !right_ok) break;
+                cur.replace(pos, needle.size(), " ");
+              }
+            }
+            std::string collapsed;
+            collapsed.reserve(cur.size());
+            bool prev_sp = true;
+            for (char ch : cur) {
+              const bool sp = std::isspace(static_cast<unsigned char>(ch)) != 0;
+              if (sp) {
+                if (!prev_sp) collapsed.push_back(' ');
+              } else {
+                collapsed.push_back(ch);
+              }
+              prev_sp = sp;
+            }
+            while (!collapsed.empty() &&
+                   (collapsed.front() == ' ' || collapsed.front() == ',' ||
+                    collapsed.front() == ':' || collapsed.front() == '-')) {
+              collapsed.erase(collapsed.begin());
+            }
+            while (!collapsed.empty() && collapsed.back() == ' ') collapsed.pop_back();
+            return collapsed.empty() ? raw : collapsed;
+          };
           const std::string img_prompt =
               use_ltx_live
                   ? (use_entity_ref
                          ? (has_explicit_framing
-                                ? ("Keep the exact same woman's face, natural cheeks, hair, and "
+                                ? ("Keep the exact same person's face, natural cheeks, hair, and "
                                    "likeness, placed naturally in the scene with authentic "
                                    "environmental lighting and candid relaxed posture: " +
                                    prompt)
-                                : ("Keep the exact same woman's face, natural cheeks, hair, and "
+                                : ("Keep the exact same person's face, natural cheeks, hair, and "
                                    "likeness in a relaxed candid medium chest-up environmental "
                                    "shot with authentic environmental lighting and natural "
                                    "off-center posture: " +
                                    prompt))
                          : prompt)
-                  : ("Keep the exact same close-up head-and-shoulders portrait framing, head size, "
-                     "camera distance, and forward-facing pose; ONLY replace the background: " +
-                     prompt);
+                  : ("Background replacement only. Keep the exact foreground person from the "
+                     "reference close-up headshot at the EXACT same pixel scale, head size, face "
+                     "position, hair, and clothing (head filling the center, shoulders spanning "
+                     "the full bottom edge). Do NOT zoom out, do NOT shrink their head, and do "
+                     "NOT show their waist or full body. ONLY replace the background behind their "
+                     "shoulders to depict this setting, matching natural ambient and rim lighting "
+                     "on their hair and face: " +
+                     sanitize_fh_setting(prompt));
           std::ostringstream req_j;
           req_j << "{\"prompt\":\"" << json::escape(img_prompt) << "\",\"resolution\":" << res
                 << ",\"width\":" << res << ",\"height\":" << res << ",\"seed\":" << seed
@@ -4213,7 +4581,7 @@ void handle_client(int fd, LiveEngineState* st) {
       }
 
       std::string ltx_prompt_key = !ltx_prompt.empty() ? ltx_prompt : prompt;
-      if (activate && use_ltx_live && ltx_prompt.empty() && !want_live_world && use_entity_ref &&
+      if (activate && use_ltx_live && ltx_prompt.empty() && !is_non_face_live && use_entity_ref &&
           !ltx_prompt_key.empty()) {
         std::string lp_low = ltx_prompt_key;
         for (char& ch : lp_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -4229,6 +4597,7 @@ void handle_client(int fd, LiveEngineState* st) {
         }
       }
       if (activate && use_ltx_live && !ltx_prompt_key.empty()) {
+        const auto te0 = std::chrono::steady_clock::now();
         std::string enc_key, enc_tj, enc_err;
         if (st->ensure_free_text_ltx_prompt_unlocked(ltx_prompt_key, "", enc_key, &enc_tj,
                                                      &enc_err) &&
@@ -4238,6 +4607,8 @@ void handle_client(int fd, LiveEngineState* st) {
           std::fprintf(stderr, "[glitter-ltx25-enc] live scene prompt fallback: %s\n",
                        enc_err.c_str());
         }
+        enc_wall_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
       }
 
       if (my_dream_seq != st->dream_req_seq.load(std::memory_order_acquire) ||
@@ -4245,9 +4616,13 @@ void handle_client(int fd, LiveEngineState* st) {
         return {200, "{\"ok\":true,\"cancelled\":true}"};
       }
 
+      // Wait briefly for FlashHead cover speech to finish ONLY on talking-face swaps; non-face
+      // worlds and live photo I2V activate immediately so ongoing cover voiceover flows smoothly
+      // across the 320 ms dissolve right over pre-rendered Chunk 0!
       auto wait_settled = [&]() {
-        if (hard_cut || is_async) return;
-        for (int w = 0; w < 160 && !g_stop_server.load(); ++w) {
+        if (hard_cut || is_non_face_live) return;
+        for (int w = 0; w < 100 && !g_stop_server.load(); ++w) {
+          if (my_dream_seq != st->dream_req_seq.load(std::memory_order_acquire)) break;
           if (!st->speech_active_atomic.load(std::memory_order_acquire) &&
               st->speak_pending.load(std::memory_order_acquire) == 0) {
             break;
@@ -4265,15 +4640,30 @@ void handle_client(int fd, LiveEngineState* st) {
                 g_stop_server.load()) {
               return {200, "{\"ok\":true,\"cancelled\":true}"};
             }
-            bool ltx_already_active = false;
-            {
-              RtGpuGuard chk_lk(st->gpu_lock);
-              ltx_already_active =
-                  (st->fh_id == st->ltx23_id && st->ltx23_id != kInvalidModelId &&
-                   !st->holding_dream_loop);
-            }
+            if (handoff != "live_frame") {
+              // Ensure dream-hold is active if LTX-2.5 became active after staging began.
+              {
+                RtGpuGuard chk_lk(st->gpu_lock);
+                if (st->fh_id == st->ltx23_id && st->ltx23_id != kInvalidModelId &&
+                    !st->holding_dream_loop) {
+                  std::string cj;
+                  (void)st->host->command(st->ltx23_id, "cancel_idle", "{}", &cj);
+                  if (st->last_dream_chunk_rgb.size() >= LiveEngineState::kRgbFrameBytes) {
+                    const std::size_t last_off =
+                        st->last_dream_chunk_rgb.size() - LiveEngineState::kRgbFrameBytes;
+                    st->dream_hold_frames.assign(
+                        st->last_dream_chunk_rgb.begin() + static_cast<std::ptrdiff_t>(last_off),
+                        st->last_dream_chunk_rgb.end());
+                    st->dream_hold_num_frames = 1;
+                    st->dream_hold_cursor = 0;
+                    st->dream_hold_dir = 0;
+                    st->holding_dream_loop = true;
+                    st->discard_unsent_idle_slices();
+                    staging_guard.entered_hold = true;
+                  }
+                }
+              }
 
-            if (!ltx_already_active && handoff != "live_frame") {
               bool staged_ok = false;
               {
                 BgMediaGpuGuard bg_lk(st->gpu_lock);
@@ -4284,9 +4674,10 @@ void handle_client(int fd, LiveEngineState* st) {
                   std::ostringstream sargs;
                   if (want_live_world) {
                     sargs << "{\"scene\":\"" << json::escape(scene_id)
-                          << "\",\"hard_cut\":true,\"no_ref\":true,\"world\":true";
+                          << "\",\"hard_cut\":true,\"no_ref\":true,\"world\":true,\"non_face\":true";
                   } else {
                     sargs << "{\"scene\":\"" << json::escape(scene_id) << "\",\"hard_cut\":true";
+                    if (is_non_face_live) sargs << ",\"non_face\":true";
                     if (!cached_path.empty()) {
                       sargs << ",\"image_path\":\"" << json::escape(cached_path) << "\"";
                     }
@@ -4294,19 +4685,29 @@ void handle_client(int fd, LiveEngineState* st) {
                   if (!eff_prompt.empty()) sargs << ",\"prompt\":\"" << json::escape(eff_prompt) << "\"";
                   if (seed > 0) sargs << ",\"seed\":" << seed;
                   sargs << "}";
+                  const auto ts0 = std::chrono::steady_clock::now();
                   if (st->host->command(st->ltx23_id, "set_scene", sargs.str(), &scene_resp,
                                         nullptr, &err)) {
+                    set_scene_ms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - ts0)
+                                       .count();
+                    const auto tp0 = std::chrono::steady_clock::now();
                     std::string prep_err;
-                    if (st->host->command(
-                            st->ltx23_id, "prepare_live_scene",
-                            "{\"warm_bank1\":false,\"world_steps\":5,\"world_max_ctx\":256}",
-                            &prep_resp, nullptr, &prep_err)) {
+                    const char* prep_args =
+                        (direct_first_frame && !want_live_world)
+                            ? "{\"warm_bank1\":false,\"ch0_steps\":4,\"world_steps\":5,\"world_max_ctx\":256}"
+                            : "{\"warm_bank1\":false,\"world_steps\":5,\"world_max_ctx\":256}";
+                    if (st->host->command(st->ltx23_id, "prepare_live_scene", prep_args,
+                                          &prep_resp, nullptr, &prep_err)) {
                       staged_ok = true;
                     } else {
                       std::fprintf(stderr, "[glitter-ltx25] prepare_live_scene warning: %s\n",
                                    prep_err.c_str());
                       staged_ok = true;
                     }
+                    prep_wall_ms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - tp0)
+                                       .count();
                   }
                 }
               }
@@ -4318,21 +4719,26 @@ void handle_client(int fd, LiveEngineState* st) {
                 if (st->ltx23_id != kInvalidModelId &&
                     my_dream_seq == st->dream_req_seq.load(std::memory_order_acquire)) {
                   activated = true;
+                  staging_guard.activated = true;
                   st->holding_dream_loop = false;
                   st->dream_hold_frames.clear();
                   st->dream_hold_num_frames = 0;
                   st->auto_return_fh_chunks_left = 0;
                   st->auto_return_fh_pending = false;
                   st->active_scene = scene_id;
-                  st->live_world_active = want_live_world;
-                  st->clear_sent_history();
-                  std::fill(st->rolling_w2v_16k.begin(), st->rolling_w2v_16k.end(), 0.0f);
+                  st->live_world_active = is_non_face_live;
+                  if (!is_non_face_live) {
+                    st->clear_sent_history();
+                    std::fill(st->rolling_w2v_16k.begin(), st->rolling_w2v_16k.end(), 0.0f);
+                  } else {
+                    st->discard_unsent_idle_slices();
+                  }
                   st->activate_video_engine_locked(st->ltx_arch);
                   st->bump_scene_gen(/*transition_ms=*/320);
                   st->refresh_telemetry_locked();
                 }
               }
-            } else if (handoff == "live_frame") {
+            } else {
               // Seamless FH->LTX live_frame Dream (A/B testable for in-place/bridge transitions!)
               int avail_f = 0;
               bool has_tail9 = false;
@@ -4381,78 +4787,45 @@ void handle_client(int fd, LiveEngineState* st) {
                   st->refresh_telemetry_locked();
                 }
               }
-            } else {
-              // 2b. LTX-2.5 is ALREADY active (cached prompt hit!): fast <0.5s direct scene cut!
-              wait_settled();
-              RtGpuGuard lk(st->gpu_lock);
-              if (st->ensure_ltx_live_resident_locked(&err, /*skip_ref_encode=*/true)) {
-                const std::string eff_prompt =
-                    st->resolve_ltx_prompt_locked(st->ltx23_id, ltx_prompt_key, "", false);
-                if (want_live_world) {
-                  std::ostringstream sargs;
-                  sargs << "{\"scene\":\"" << json::escape(scene_id)
-                        << "\",\"hard_cut\":true,\"no_ref\":true,\"world\":true";
-                  if (!eff_prompt.empty()) sargs << ",\"prompt\":\"" << json::escape(eff_prompt) << "\"";
-                  if (seed > 0) sargs << ",\"seed\":" << seed;
-                  sargs << "}";
-                  activated = st->host->command(st->ltx23_id, "set_scene", sargs.str(),
-                                                &scene_resp, nullptr, &err);
-                  if (activated) {
-                    std::string prep_err;
-                    (void)st->host->command(
-                        st->ltx23_id, "prepare_live_scene",
-                        "{\"warm_bank1\":false,\"world_steps\":5,\"world_max_ctx\":256}",
-                        &prep_resp, nullptr, &prep_err);
-                  }
-                } else {
-                  std::ostringstream sargs;
-                  sargs << "{\"scene\":\"" << json::escape(scene_id) << "\",\"hard_cut\":true";
-                  if (!cached_path.empty()) sargs << ",\"image_path\":\"" << json::escape(cached_path) << "\"";
-                  if (!eff_prompt.empty()) sargs << ",\"prompt\":\"" << json::escape(eff_prompt) << "\"";
-                  if (seed > 0) sargs << ",\"seed\":" << seed;
-                  sargs << "}";
-                  activated = st->host->command(st->ltx23_id, "set_scene", sargs.str(),
-                                                &scene_resp, nullptr, &err);
-                }
-                if (activated) {
-                  st->holding_dream_loop = false;
-                  st->dream_hold_frames.clear();
-                  st->dream_hold_num_frames = 0;
-                  st->auto_return_fh_chunks_left = 0;
-                  st->auto_return_fh_pending = false;
-                  st->active_scene = scene_id;
-                  st->live_world_active = want_live_world;
-                  st->clear_sent_history();
-                  std::fill(st->rolling_w2v_16k.begin(), st->rolling_w2v_16k.end(), 0.0f);
-                  st->activate_video_engine_locked(st->ltx_arch);
-                  st->bump_scene_gen(/*transition_ms=*/320);
-                  st->refresh_telemetry_locked();
-                }
-              }
             }
           }
         } else if (st->flashhead_id != kInvalidModelId) {
-          wait_settled();
+          // FlashHead `set_live_anchor_rgb` snapshots `last_speech_frame_` and dissolves cleanly
+          // over 8 frames (320 ms) between 24f speech chunks without touching `pending_pcm_44k`
+          // or `rolling_w2v_16k`, so skip `wait_settled()` to avoid 2.5 s tail-chase delays!
           RtGpuGuard lk(st->gpu_lock);
-          std::ostringstream sargs;
-          sargs << "{\"scene\":\"" << json::escape(scene_id) << "\",\"image_path\":\""
-                << json::escape(cached_path) << "\",\"hard_cut\":" << (hard_cut ? "true" : "false")
-                << "}";
-          activated = st->host->command(st->flashhead_id, "set_scene", sargs.str(), &scene_resp,
-                                        nullptr, &err);
-          if (activated) {
-            st->active_scene = scene_id;
-            st->live_world_active = false;
-            if (hard_cut) {
-              st->clear_sent_history();
-              std::fill(st->rolling_w2v_16k.begin(), st->rolling_w2v_16k.end(), 0.0f);
-            } else {
-              st->discard_unsent_idle_slices();
+          if (my_dream_seq == st->dream_req_seq.load(std::memory_order_acquire) &&
+              !g_stop_server.load()) {
+            const auto ts0 = std::chrono::steady_clock::now();
+            std::ostringstream sargs;
+            sargs << "{\"scene\":\"" << json::escape(scene_id) << "\",\"image_path\":\""
+                  << json::escape(cached_path)
+                  << "\",\"hard_cut\":" << (hard_cut ? "true" : "false") << "}";
+            activated = st->host->command(st->flashhead_id, "set_scene", sargs.str(), &scene_resp,
+                                          nullptr, &err);
+            set_scene_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0)
+                    .count();
+            if (activated) {
+              staging_guard.activated = true;
+              st->holding_dream_loop = false;
+              st->dream_hold_frames.clear();
+              st->dream_hold_num_frames = 0;
+              st->auto_return_fh_chunks_left = 0;
+              st->auto_return_fh_pending = false;
+              st->active_scene = scene_id;
+              st->live_world_active = false;
+              if (hard_cut) {
+                st->clear_sent_history();
+                std::fill(st->rolling_w2v_16k.begin(), st->rolling_w2v_16k.end(), 0.0f);
+              } else {
+                st->discard_unsent_idle_slices();
+              }
+              st->activate_video_engine_locked("flashhead");
+              st->release_ephemeral_ltx_if_inactive_locked();
+              st->bump_scene_gen(/*transition_ms=*/320);
+              st->refresh_telemetry_locked();
             }
-            st->activate_video_engine_locked("flashhead");
-            st->release_ephemeral_ltx_if_inactive_locked();
-            st->bump_scene_gen(/*transition_ms=*/320);
-            st->refresh_telemetry_locked();
           }
         }
       }
@@ -4460,24 +4833,31 @@ void handle_client(int fd, LiveEngineState* st) {
       const double dream_ms = std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - dream_t0)
                                     .count();
+      const char* dream_kind_str =
+          want_live_world ? "world" : (direct_first_frame ? "i2v" : "self");
       std::fprintf(stderr,
                    "[glitter-dream] %s dream '%s' (%s) activated=%d cache_hit=%d engine=%s "
-                   "ms=%.1f err='%s' prep=%s\n",
-                   is_async ? "async" : "sync", scene_id.c_str(),
-                   want_live_world ? "world" : "self", activated ? 1 : 0, cache_hit ? 1 : 0,
-                   st->video_arch.c_str(), dream_ms, err.c_str(), prep_resp.c_str());
+                   "ms=%.1f (hold=%.1f enc=%.1f set=%.1f prep=%.1f) err='%s' prep=%s\n",
+                   is_async ? "async" : "sync", scene_id.c_str(), dream_kind_str,
+                   activated ? 1 : 0, cache_hit ? 1 : 0, st->video_arch.c_str(), dream_ms,
+                   hold_wait_ms, enc_wall_ms, set_scene_ms, prep_wall_ms, err.c_str(),
+                   prep_resp.c_str());
 
       std::ostringstream resp;
-      resp << "{\"ok\":true,\"mode\":\"dream\",\"dream_kind\":\""
-           << (want_live_world ? "world" : "self") << "\",\"scene\":\"" << json::escape(scene_id)
-           << "\",\"entity\":\"" << json::escape(ent)
-           << "\",\"keyframe_path\":\"" << json::escape(cached_path)
+      resp << "{\"ok\":true,\"mode\":\"dream\",\"dream_kind\":\"" << dream_kind_str
+           << "\",\"scene\":\"" << json::escape(scene_id) << "\",\"entity\":\""
+           << json::escape(ent) << "\",\"keyframe_path\":\""
+           << json::escape(staging_guard.temp_file.empty() ? cached_path : std::string{})
            << "\",\"cache_hit\":" << (cache_hit ? "true" : "false")
            << ",\"ready_now\":" << (activated ? "true" : "false")
+           << ",\"visible_now\":" << (activated ? "true" : "false")
+           << ",\"staging\":false"
            << ",\"activated\":" << (activated ? "true" : "false")
            << ",\"live_world\":" << (st->live_world_active ? "true" : "false")
            << ",\"active_video_engine\":\"" << json::escape(st->video_arch)
-           << "\",\"chunk_frames\":" << st->video_chunk_frames;
+           << "\",\"chunk_frames\":" << st->video_chunk_frames
+           << ",\"scene_gen\":" << st->scene_gen.load(std::memory_order_acquire)
+           << ",\"dream_ms\":" << dream_ms;
       if (!err.empty()) resp << ",\"activation_error\":\"" << json::escape(err) << "\"";
       if (!gen_json.empty()) resp << ",\"image_result\":" << gen_json;
       if (!scene_resp.empty()) resp << ",\"video_scene\":" << scene_resp;
@@ -4487,13 +4867,48 @@ void handle_client(int fd, LiveEngineState* st) {
     };
 
     // Fast-path: if already-resident cached Dream revisit (<0.5s), run synchronously even if async=true!
-    if (async_mode && activate && use_ltx_live && !(pre_cache_hit && ltx_already_live)) {
-      std::thread([execute_dream]() { (void)execute_dream(true); }).detach();
+    // When `wait_ready_ms > 0` with `async=true`, wait boundedly for staging so fast ~2.5-4s
+    // live Dreams return HTTP 200 `ready_now:true` directly while slow ones still fall back to 202!
+    const bool already_on_target_engine =
+        use_ltx_live ? ltx_already_live
+                     : (st->flashhead_id != kInvalidModelId && st->fh_id == st->flashhead_id);
+    if (async_mode && activate && !(pre_cache_hit && already_on_target_engine)) {
+      if (wait_ready_ms > 0) {
+        struct DreamWaitState {
+          std::mutex mu;
+          std::condition_variable cv;
+          bool done{false};
+          int status{200};
+          std::string body;
+        };
+        auto ws = std::make_shared<DreamWaitState>();
+        std::thread([execute_dream, ws]() {
+          auto res_pair = execute_dream(true);
+          {
+            std::lock_guard<std::mutex> lk(ws->mu);
+            ws->status = res_pair.first;
+            ws->body = std::move(res_pair.second);
+            ws->done = true;
+          }
+          ws->cv.notify_all();
+        }).detach();
+        const int wait_clamped = std::clamp(wait_ready_ms, 50, 25000);
+        std::unique_lock<std::mutex> lk(ws->mu);
+        if (ws->cv.wait_for(lk, std::chrono::milliseconds(wait_clamped),
+                            [&]() { return ws->done || g_stop_server.load(); }) &&
+            ws->done) {
+          send_json(fd, ws->status, ws->body);
+          ::close(fd);
+          return;
+        }
+      } else {
+        std::thread([execute_dream]() { (void)execute_dream(true); }).detach();
+      }
       send_json(fd, 202,
                 "{\"ok\":true,\"mode\":\"dream\",\"dreaming\":true,\"staging\":true,"
-                "\"ready_now\":false,\"dream_kind\":\"" +
-                    std::string(want_live_world ? "world" : "self") + "\",\"scene\":\"" +
-                    json::escape(scene_id) + "\",\"cache_hit\":" +
+                "\"ready_now\":false,\"visible_now\":false,\"dream_kind\":\"" +
+                    std::string(want_live_world ? "world" : (direct_first_frame ? "i2v" : "self")) +
+                    "\",\"scene\":\"" + json::escape(scene_id) + "\",\"cache_hit\":" +
                     (pre_cache_hit ? "true" : "false") + "}");
       ::close(fd);
       return;
@@ -5935,8 +6350,17 @@ void handle_client(int fd, LiveEngineState* st) {
                                 st->speak_pending.load(std::memory_order_acquire) > 0;
       // Keep >= 400 ms (10 frames) guaranteed safety margin against Inkling prefill yields +
       // 105 ms LTX-VAE decode, while letting warm Inkling prefill (<=420 ms) finish uninterrupted
-      // when the gateway holds its full idle cushion.
-      if (!speaking_now && buffered_frames >= 11) {
+      // when the gateway holds its full idle cushion. Never delay a freshly staged scene cut or
+      // push LTX-2.5 (64f chunks with ~340 ms/chunk headroom) below real-time 25 fps!
+      const bool has_pending_scene_cut =
+          (st->next_transition_ms.load(std::memory_order_acquire) > 0);
+      if (has_pending_scene_cut) {
+        max_bg_wait_ms = 0;
+      } else if (!speaking_now && st->video_chunk_frames >= 32) {
+        if (buffered_frames >= st->video_chunk_frames + 12) {
+          max_bg_wait_ms = std::min(120, (buffered_frames - (st->video_chunk_frames + 10)) * 20);
+        }
+      } else if (!speaking_now && buffered_frames >= 11) {
         max_bg_wait_ms = std::min(420, (buffered_frames - 10) * 35);
       } else if (speaking_now && st->speech_chunk0_done.load(std::memory_order_acquire) &&
                  st->gpu_lock.has_fg_llm_active_or_waiting()) {

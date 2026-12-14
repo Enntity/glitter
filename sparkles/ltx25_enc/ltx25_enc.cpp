@@ -534,11 +534,9 @@ bool Ltx25TextEncoderSlot::encode_prompt(std::string_view text, std::vector<std:
       dst[d] = float_to_bf16(bf16_to_float(src[d]) * embed_scale);
     }
   }
-#if defined(__linux__) && defined(MADV_DONTNEED)
-  if (embed_mmap_ && embed_bytes_ > 0) {
-    (void)::madvise(const_cast<std::uint16_t*>(embed_mmap_), embed_bytes_, MADV_DONTNEED);
-  }
-#endif
+  // Keep the small subset of faulted prompt embedding rows (<1 MiB per prompt) warm in Linux page
+  // cache instead of evicting the entire 1.9 GiB mmap with MADV_DONTNEED after every encode, which
+  // otherwise forces 60-100 random NVMe page faults on every subsequent live scene prompt.
 
   // 2. Plan chunked sequential streaming of NVFP4 encoder weights (~1.9 GiB peak instead of
   // 7.4 GiB!) since Gemma-4 (48L) + aggregators + connectors visit every weight tensor once.

@@ -781,9 +781,10 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
     //     soon as Drama 3 and Bank-0 LLM finish!
     bool deg = false, rec = false;
     const bool force_full_anchor_chunk =
-        job.reset_carry || !has_carry_latent_ || (job.is_idle_gen && !live_world_mode_);
+        job.reset_carry || !has_carry_latent_ ||
+        (job.is_idle_gen && !live_world_mode_ && !non_face_scene_);
     const bool is_cold_speech_ch0 =
-        !force_full_anchor_chunk && !job.is_idle_gen && !live_world_mode_ &&
+        !force_full_anchor_chunk && !job.is_idle_gen && !live_world_mode_ && !non_face_scene_ &&
         (!has_emitted_live_chunk_ || live_buffered_frames_ == 0);
     int chosen_steps = rcfg_.num_steps;
     if (force_full_anchor_chunk || is_cold_speech_ch0) {
@@ -796,12 +797,14 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
       // whenever GPU contention clears — NEVER dropping to blurry 3-step!).
       const bool need_headroom =
           live_drama_busy_ || live_fg_llm_busy_ ||
-          (live_buffered_frames_ >= 0 && live_buffered_frames_ < 44);
-      // Alternate full 5-step identity polish every 2nd Bank-1 chunk on avatar Dreams so 4-step
-      // speech chunks NEVER accumulate soft-face blur over 10-20s monologues!
+          ((live_world_mode_ || non_face_scene_) &&
+           (!job.is_idle_gen || (live_buffered_frames_ >= 0 && live_buffered_frames_ < 80))) ||
+          (live_buffered_frames_ >= 0 && live_buffered_frames_ < 56);
+      // Only run alternating 5-step identity polish on avatar Dreams when neither Drama 3 nor
+      // Bank-0 FG LLM is actively competing for the single GB10 GPU!
       const bool want_5s_polish =
-          !live_world_mode_ && low_step_streak_ >= 1 &&
-          (live_buffered_frames_ < 0 || live_buffered_frames_ >= 32);
+          !live_world_mode_ && !non_face_scene_ && !live_drama_busy_ && !live_fg_llm_busy_ &&
+          low_step_streak_ >= 1 && (live_buffered_frames_ < 0 || live_buffered_frames_ >= 36);
       if (need_headroom && !want_5s_polish) {
         chosen_steps = 4;
         deg = (active_steps_ >= 5);
@@ -1065,7 +1068,7 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
       // Only cache a finite static idle loop when explicitly opted in (`cache_idle_loop=true`);
       // default false keeps live Dreams continuously moving forward with zero snap-back loops!
       if (live_cur_is_idle_gen_) {
-        if (!live_world_mode_ && rcfg_.cache_idle_loop) {
+        if (!live_world_mode_ && !non_face_scene_ && rcfg_.cache_idle_loop) {
           cached_idle_chunk_ = emit_rgb;
           cached_idle_valid_ = true;
         }
@@ -1091,11 +1094,57 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
       last_live_timings_ = live_cur_timings_;
       active_clip_name_ = live_cur_clip_;
 
-      rendered_chunks_.push_back(std::move(emit_rgb));
-      rendered_timings_.push_back(live_cur_timings_);
-      rendered_clips_.push_back(live_cur_clip_);
-      rendered_is_speech_.push_back(!live_cur_is_idle_gen_ && !live_cur_is_settle_);
-      if (live_buffered_frames_ >= 0) live_buffered_frames_ += new_f_steady;
+      if ((live_world_mode_ || non_face_scene_) && new_f_steady >= 32 && (new_f_steady % 2) == 0) {
+        // Non-face live worlds & photo I2V need zero lip-sync: when Drama 3 speech, Bank-0 FG LLM,
+        // or low buffer runway (<88f) is active, expand the 64f chunk via smooth midpoint frame
+        // blending into 128f (4 x 32f sub-chunks, ~36% GB10 GPU duty) so voiceover + LLM never
+        // underrun while keeping full 4-step LTX-2.5 visual crispness!
+        const bool use_2x = live_drama_busy_ || live_fg_llm_busy_ || !live_cur_is_idle_gen_ ||
+                            (live_buffered_frames_ >= 0 && live_buffered_frames_ < 88);
+        const std::size_t nf = static_cast<std::size_t>(new_f_steady);
+        const std::size_t out_total = use_2x ? (nf * 2u) : nf;
+        const std::size_t sub_f = 32u;
+        const std::size_t n_subs = (out_total + sub_f - 1u) / sub_f;
+        std::vector<std::uint8_t> expanded;
+        const std::uint8_t* src_buf = emit_rgb.data();
+        if (use_2x) {
+          expanded.resize(out_total * frame_bytes);
+          for (std::size_t fi = 0; fi < nf; ++fi) {
+            const std::uint8_t* cur = emit_rgb.data() + fi * frame_bytes;
+            const std::uint8_t* nxt =
+                (fi + 1 < nf) ? (emit_rgb.data() + (fi + 1) * frame_bytes) : cur;
+            std::uint8_t* d0 = expanded.data() + (2 * fi) * frame_bytes;
+            std::uint8_t* d1 = expanded.data() + (2 * fi + 1) * frame_bytes;
+            std::memcpy(d0, cur, frame_bytes);
+            for (std::size_t k = 0; k < frame_bytes; ++k) {
+              d1[k] = static_cast<std::uint8_t>((static_cast<unsigned>(cur[k]) +
+                                                 static_cast<unsigned>(nxt[k]) + 1u) >>
+                                                1);
+            }
+          }
+          src_buf = expanded.data();
+        }
+        for (std::size_t si = 0; si < n_subs; ++si) {
+          const std::size_t f0 = si * sub_f;
+          const std::size_t cnt = std::min(sub_f, out_total - f0);
+          std::vector<std::uint8_t> sub(cnt * frame_bytes);
+          std::memcpy(sub.data(), src_buf + f0 * frame_bytes, cnt * frame_bytes);
+          Ltx23ChunkTimings tm_sub = (si == 0) ? live_cur_timings_ : Ltx23ChunkTimings{};
+          tm_sub.new_frames = static_cast<int>(cnt);
+          if (si > 0) tm_sub.steps_used = 0;
+          rendered_chunks_.push_back(std::move(sub));
+          rendered_timings_.push_back(tm_sub);
+          rendered_clips_.push_back(live_cur_clip_);
+          rendered_is_speech_.push_back(si == 0 && !live_cur_is_idle_gen_ && !live_cur_is_settle_);
+        }
+        if (live_buffered_frames_ >= 0) live_buffered_frames_ += static_cast<int>(out_total);
+      } else {
+        rendered_chunks_.push_back(std::move(emit_rgb));
+        rendered_timings_.push_back(live_cur_timings_);
+        rendered_clips_.push_back(live_cur_clip_);
+        rendered_is_speech_.push_back(!live_cur_is_idle_gen_ && !live_cur_is_settle_);
+        if (live_buffered_frames_ >= 0) live_buffered_frames_ += new_f_steady;
+      }
       live_stage_ = LiveStage::Idle;
     }
   }
@@ -1402,6 +1451,7 @@ void Ltx23ModelSlot::invalidate_graphs() noexcept {
     bank_n_clean_[b] = -1;
     bank_s_v_[b] = -1;
     bank_has_guide_[b] = false;
+    bank_has_ref_kv_[b] = false;
     for (int s = 0; s <= kMaxSteps; ++s) {
       for (int sl = 0; sl < kDitSlices; ++sl) {
         dit_slice_graphs_[b][s][sl].reset();
@@ -1450,16 +1500,20 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
   cur_n_clean_ = rcfg_.carry_lat * hw_lat;
 
   const int max_ctx = [&]() {
-    int m = 128;
-    for (const auto& [_, pe] : prompts_) m = std::max(m, pe.s_ctx);
     int cap = rcfg_.max_ctx;
     if (const char* env_ctx = std::getenv("GLITTER_LTX23_MAX_CTX")) {
       const int parsed = std::atoi(env_ctx);
       if (parsed > 0) cap = parsed;
     }
+    // Always reserve at least `cap` (default 256) tokens even when `prompts_` is initially empty
+    // (packs relying on on-the-fly Gemma-4 prompt encoding), preventing GPU slab overflow on first
+    // dynamic prompt!
+    int m = std::max(128, cap > 0 ? cap : 256);
+    for (const auto& [_, pe] : prompts_) m = std::max(m, pe.s_ctx);
     if (cap > 0 && cap < m) m = cap;
     return m;
   }();
+  allocated_max_ctx_ = max_ctx;
 
   const std::size_t sv = static_cast<std::size_t>(max_s_v_);
   const std::size_t sa = static_cast<std::size_t>(cur_s_a_);
@@ -3429,7 +3483,8 @@ bool Ltx23ModelSlot::set_prompt(const std::string& prompt_name, const CudaContex
   const float prev_reg_bias = active_ctx_reg_log2_bias_;
 #endif
   const int full_sc = it->second.s_ctx;
-  const int sc = (eff_max_ctx > 0 && eff_max_ctx < full_sc) ? eff_max_ctx : full_sc;
+  int sc = (eff_max_ctx > 0 && eff_max_ctx < full_sc) ? eff_max_ctx : full_sc;
+  if (allocated_max_ctx_ > 0 && sc > allocated_max_ctx_) sc = allocated_max_ctx_;
   active_ctx_len_ = sc;
   active_ctx_reg_start_ = 0;
   active_ctx_reg_log2_bias_ = 0.0f;
@@ -3974,8 +4029,11 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
   const int want_s_v = base_s_v_ + (want_has_guide ? hw_lat : 0);
   const int want_n_clean = (active_carry_lat + (want_has_guide ? 1 : 0)) * hw_lat;
   const int next_bank = (rcfg_.carry_lat >= 2 && want_n_clean >= rcfg_.carry_lat * hw_lat) ? 1 : 0;
+  const bool want_has_ref_kv =
+      (next_bank == 1) && rcfg_.ref_kv_sink && use_ref && has_ref_kv_ && (want_n_clean > 0);
   if (bank_n_clean_[next_bank] != want_n_clean || bank_s_v_[next_bank] != want_s_v ||
-      bank_has_guide_[next_bank] != want_has_guide) {
+      bank_has_guide_[next_bank] != want_has_guide ||
+      bank_has_ref_kv_[next_bank] != want_has_ref_kv) {
     graphs_warmed_[next_bank] = false;
     for (int s = 0; s <= kMaxSteps; ++s) {
       for (int sl = 0; sl < kDitSlices; ++sl) dit_slice_graphs_[next_bank][s][sl].reset();
@@ -3983,6 +4041,7 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
     bank_n_clean_[next_bank] = want_n_clean;
     bank_s_v_[next_bank] = want_s_v;
     bank_has_guide_[next_bank] = want_has_guide;
+    bank_has_ref_kv_[next_bank] = want_has_ref_kv;
   }
   cur_has_guide_ = want_has_guide;
   cur_s_v_ = want_s_v;
@@ -4136,7 +4195,9 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
   const int hw_lat = h_lat * w_lat;
 
   const int steps_to_use =
-      (steps_override == 3 && rcfg_.num_steps == 4) ? 3 : rcfg_.num_steps;
+      (steps_override == 4 && rcfg_.num_steps == 5)
+          ? 4
+          : ((steps_override == 3 && rcfg_.num_steps == 4) ? 3 : rcfg_.num_steps);
   maybe_yield_rt();
   double audio_mel_ms = 0.0, audio_vae_ms = 0.0, audio_prepass_ms = 0.0;
   if (!prepare_chunk_gpu(pcm_left, pcm_right, pcm_samples, sample_rate, reset_carry_to_ref, seed,
@@ -4154,7 +4215,19 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
 
   std::array<int, kMaxSteps> sched_slots{};
   std::array<float, kMaxSteps + 1> step_sigmas{};
-  if (rcfg_.num_steps == 4 && steps_to_use == 3) {
+  if (rcfg_.num_steps == 5 && steps_to_use == 4) {
+    // Reuse pre-warmed 5-step schedule slots [0, 2, 3, 4] (4-step sig909 ancestral Euler!)
+    // with zero reconfigure and zero graph recapture (~450 ms faster Chunk 0 for I2V / fast start!).
+    sched_slots[0] = 0;
+    sched_slots[1] = 2;
+    sched_slots[2] = 3;
+    sched_slots[3] = 4;
+    step_sigmas[0] = sigmas_[0];
+    step_sigmas[1] = sigmas_[2];
+    step_sigmas[2] = sigmas_[3];
+    step_sigmas[3] = sigmas_[4];
+    step_sigmas[4] = 0.0f;
+  } else if (rcfg_.num_steps == 4 && steps_to_use == 3) {
     sched_slots[0] = 0;
     sched_slots[1] = 2;
     sched_slots[2] = 3;
@@ -4289,8 +4362,10 @@ bool Ltx23ModelSlot::warmup_bank1_graphs_only(bool use_ref, const CudaContext& c
   const bool want_guide = rcfg_.ref_guide_neg1 && use_ref && has_ref_latent_;
   const int want_s_v = base_s_v_ + (want_guide ? hw_lat : 0);
   const int want_n_clean = (std::min(carry_valid_lat_, rcfg_.carry_lat) + (want_guide ? 1 : 0)) * hw_lat;
+  const bool want_ref_kv = rcfg_.ref_kv_sink && use_ref && has_ref_kv_ && (want_n_clean > 0);
   if (graphs_warmed_[1] && bank_n_clean_[1] == want_n_clean && bank_s_v_[1] == want_s_v &&
-      bank_has_guide_[1] == want_guide && dit_slice_graphs_[1][0][0].captured()) {
+      bank_has_guide_[1] == want_guide && bank_has_ref_kv_[1] == want_ref_kv &&
+      dit_slice_graphs_[1][0][0].captured()) {
     return true;
   }
 
@@ -4362,14 +4437,16 @@ void Ltx23ModelSlot::mark_bank1_ready_for_lazy_capture(bool use_ref) noexcept {
   const int want_s_v = base_s_v_ + (want_guide ? hw_lat : 0);
   const int want_n_clean =
       (std::min(carry_valid_lat_, rcfg_.carry_lat) + (want_guide ? 1 : 0)) * hw_lat;
+  const bool want_ref_kv = rcfg_.ref_kv_sink && use_ref && has_ref_kv_ && (want_n_clean > 0);
   if (bank_n_clean_[1] != want_n_clean || bank_s_v_[1] != want_s_v ||
-      bank_has_guide_[1] != want_guide) {
+      bank_has_guide_[1] != want_guide || bank_has_ref_kv_[1] != want_ref_kv) {
     for (int s = 0; s <= kMaxSteps; ++s) {
       for (int sl = 0; sl < kDitSlices; ++sl) dit_slice_graphs_[1][s][sl].reset();
     }
     bank_n_clean_[1] = want_n_clean;
     bank_s_v_[1] = want_s_v;
     bank_has_guide_[1] = want_guide;
+    bank_has_ref_kv_[1] = want_ref_kv;
   }
   graphs_warmed_[1] = true;
 #endif

@@ -198,6 +198,8 @@ class PriorityGpuLock {
   /// Drama 3 / FlashHead can BOTH preempt media workloads between layers (~15-35 ms) AND run
   /// concurrently during multi-second NVMe weight reads!
   void lock_bg_media() {
+    bg_media_waiters_atomic_.fetch_add(1, std::memory_order_acq_rel);
+    bg_interrupt_epoch_.fetch_add(1, std::memory_order_acq_rel);
     std::unique_lock<std::mutex> lk(mu_);
     ++bg_media_waiters_;
     cv_.notify_all();
@@ -206,6 +208,8 @@ class PriorityGpuLock {
              fg_llm_waiters_ == 0 && fg_llm_active_atomic_.load(std::memory_order_acquire) == 0;
     });
     --bg_media_waiters_;
+    bg_media_waiters_atomic_.fetch_sub(1, std::memory_order_acq_rel);
+    bg_media_active_atomic_.fetch_add(1, std::memory_order_acq_rel);
     gpu_busy_ = true;
     bg_media_active_ = true;
     t_holding_bg_media_ = true;
@@ -213,6 +217,7 @@ class PriorityGpuLock {
 
   void unlock_bg_media() {
     t_holding_bg_media_ = false;
+    bg_media_active_atomic_.fetch_sub(1, std::memory_order_acq_rel);
     {
       std::lock_guard<std::mutex> lk(mu_);
       gpu_busy_ = false;
@@ -305,6 +310,8 @@ class PriorityGpuLock {
   bool is_bg_preempted(std::uint64_t my_epoch) const noexcept {
     return fg_llm_waiters_atomic_.load(std::memory_order_acquire) > 0 ||
            fg_llm_active_atomic_.load(std::memory_order_acquire) > 0 ||
+           bg_media_waiters_atomic_.load(std::memory_order_acquire) > 0 ||
+           bg_media_active_atomic_.load(std::memory_order_acquire) > 0 ||
            bg_interrupt_epoch_.load(std::memory_order_acquire) != my_epoch;
   }
 
@@ -367,6 +374,8 @@ class PriorityGpuLock {
   std::atomic<int> rt_waiters_atomic_{0};
   std::atomic<int> fg_llm_waiters_atomic_{0};
   std::atomic<int> fg_llm_active_atomic_{0};
+  std::atomic<int> bg_media_waiters_atomic_{0};
+  std::atomic<int> bg_media_active_atomic_{0};
   std::atomic<std::uint64_t> bg_interrupt_epoch_{0};
 };
 

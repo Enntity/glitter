@@ -816,8 +816,10 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     (void)json::get_bool(json_args, "hard_cut", hard_cut);
     bool no_ref = false;
     bool world_mode = false;
+    bool non_face = false;
     (void)json::get_bool(json_args, "no_ref", no_ref);
     (void)json::get_bool(json_args, "world", world_mode);
+    (void)json::get_bool(json_args, "non_face", non_face);
     const bool want_live_world = no_ref || world_mode;
     (void)json::get_int(json_args, "ref_crf", ref_crf);
     if (json::get_number(json_args, "carry_anchor_alpha", ca_d) && ca_d >= 0.0) {
@@ -913,6 +915,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     }
     if (want_live_world && rgb.empty()) {
       live_world_mode_ = true;
+      non_face_scene_ = true;
       has_ref_latent_ = false;
       has_ref_kv_ = false;
       has_speech_ref_kv_ = false;
@@ -935,6 +938,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       cached_idle_chunk_.clear();
     } else if (!rgb.empty()) {
       live_world_mode_ = false;
+      non_face_scene_ = non_face || world_mode;
       if (!set_reference_rgb24(rgb.data(), rw, rh, *cuda_ref_, err_out, ref_crf)) return false;
       if (hard_cut) {
         has_carry_latent_ = false;
@@ -1579,11 +1583,13 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     bool warm_bank1 = true;
     bool use_existing_carry = false;
     int world_steps = cfg_.is_ltx25 ? std::max(5, rcfg_.num_steps) : rcfg_.num_steps;
+    int ch0_steps_override = 0;
     int world_max_ctx = rcfg_.max_ctx;
     double seed_d = -1.0;
     (void)json::get_bool(json_args, "warm_bank1", warm_bank1);
     (void)json::get_bool(json_args, "use_existing_carry", use_existing_carry);
     (void)json::get_int(json_args, "world_steps", world_steps);
+    (void)json::get_int(json_args, "ch0_steps", ch0_steps_override);
     (void)json::get_int(json_args, "world_max_ctx", world_max_ctx);
     (void)json::get_number(json_args, "seed", seed_d);
     if (seed_d >= 0.0) rng_seed_ = static_cast<std::uint64_t>(seed_d);
@@ -1628,10 +1634,12 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       // 4-step Bank-1 CUDA graphs in ONE pass (0 ms separate Bank-1 warmup pass!).
       mark_bank1_ready_for_lazy_capture(use_ref);
     }
+    const int eff_steps_override =
+        (!boost_world_ch0 && ch0_steps_override == 4 && rcfg_.num_steps == 5) ? 4 : 0;
     bool ok = render_chunk(zero_pcm.data(), zero_pcm.data(), zero_pcm.size(),
                            static_cast<std::uint32_t>(cfg_.audio_sr),
                            /*reset_carry_to_ref=*/!keep_live_carry, seed0, *cuda_ref_, full_rgb,
-                           &tm0, err_out, nullptr, nullptr, 0, use_ref);
+                           &tm0, err_out, nullptr, nullptr, 0, use_ref, eff_steps_override);
     if (!ok) {
       if (boost_world_ch0) {
         (void)configure(saved_rcfg, *cuda_ref_, nullptr);
@@ -1701,7 +1709,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
                   frame_bytes);
     }
     has_emitted_live_chunk_ = true;
-    if (!live_world_mode_ && rcfg_.cache_idle_loop) {
+    if (!live_world_mode_ && !non_face_scene_ && rcfg_.cache_idle_loop) {
       cached_idle_chunk_ = emit_rgb;
       cached_idle_valid_ = true;
     } else {
@@ -1729,10 +1737,45 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     rendered_is_speech_.clear();
     tm0.new_frames = emit_f;
     const std::string clip_lbl = (live_world_mode_ ? "world_live_" : "idle_gen_") + active_scene_;
-    rendered_chunks_.push_back(std::move(emit_rgb));
-    rendered_timings_.push_back(tm0);
-    rendered_clips_.push_back(clip_lbl);
-    rendered_is_speech_.push_back(false);
+    if ((live_world_mode_ || non_face_scene_) && emit_f >= 32) {
+      // Seed 128 smooth 2x frame-blended frames (4 x 32f sub-chunks) on non-face live worlds
+      // and photo I2V so voiceover starts with +5.1s of video runway and 0 speech underruns!
+      const std::size_t nf = static_cast<std::size_t>(std::min(emit_f, new_f_steady));
+      const std::size_t out_total = nf * 2u;
+      std::vector<std::uint8_t> expanded(out_total * frame_bytes);
+      for (std::size_t fi = 0; fi < nf; ++fi) {
+        const std::uint8_t* cur = emit_rgb.data() + fi * frame_bytes;
+        const std::uint8_t* nxt = (fi + 1 < nf) ? (emit_rgb.data() + (fi + 1) * frame_bytes) : cur;
+        std::uint8_t* d0 = expanded.data() + (2 * fi) * frame_bytes;
+        std::uint8_t* d1 = expanded.data() + (2 * fi + 1) * frame_bytes;
+        std::memcpy(d0, cur, frame_bytes);
+        for (std::size_t k = 0; k < frame_bytes; ++k) {
+          d1[k] = static_cast<std::uint8_t>((static_cast<unsigned>(cur[k]) +
+                                             static_cast<unsigned>(nxt[k]) + 1u) >>
+                                            1);
+        }
+      }
+      const std::size_t sub_f = 32u;
+      const std::size_t n_subs = (out_total + sub_f - 1u) / sub_f;
+      for (std::size_t si = 0; si < n_subs; ++si) {
+        const std::size_t f0 = si * sub_f;
+        const std::size_t cnt = std::min(sub_f, out_total - f0);
+        std::vector<std::uint8_t> sub(cnt * frame_bytes);
+        std::memcpy(sub.data(), expanded.data() + f0 * frame_bytes, cnt * frame_bytes);
+        Ltx23ChunkTimings tm_sub = (si == 0) ? tm0 : Ltx23ChunkTimings{};
+        tm_sub.new_frames = static_cast<int>(cnt);
+        if (si > 0) tm_sub.steps_used = 0;
+        rendered_chunks_.push_back(std::move(sub));
+        rendered_timings_.push_back(tm_sub);
+        rendered_clips_.push_back(clip_lbl);
+        rendered_is_speech_.push_back(false);
+      }
+    } else {
+      rendered_chunks_.push_back(std::move(emit_rgb));
+      rendered_timings_.push_back(tm0);
+      rendered_clips_.push_back(clip_lbl);
+      rendered_is_speech_.push_back(false);
+    }
     active_clip_name_ = clip_lbl;
     ema_chunk_ms_ = 0.0;
     high_runway_streak_ = 0;
@@ -1745,7 +1788,10 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       std::ostringstream ss;
       ss << "{\"ok\":true,\"scene\":\"" << json::escape(active_scene_)
          << "\",\"live_world\":" << (live_world_mode_ ? "true" : "false")
-         << ",\"ch0_steps\":" << (boost_world_ch0 ? world_steps : rcfg_.num_steps)
+         << ",\"non_face\":" << (non_face_scene_ ? "true" : "false")
+         << ",\"ch0_steps\":"
+         << (boost_world_ch0 ? world_steps
+                             : (eff_steps_override > 0 ? eff_steps_override : rcfg_.num_steps))
          << ",\"ch0_ms\":" << tm0.total_ms
          << ",\"warm_bank1_ms\":" << warm_ms
          << ",\"total_ms\":" << total_ms
@@ -1758,23 +1804,45 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
   if (cmd == "cancel_idle") {
     // Abort an in-flight idle chunk BEFORE `v_carry_seq_` is written (Prepare/DitSlice only) so
     // an incoming `/v1/live/speak` starts Speech Chunk 0 immediately instead of burning 1.5-2.0s
-    // finishing a throwaway silent idle chunk!
+    // finishing a throwaway silent idle chunk! When `force: true` (scene switch / Dream B / Wake),
+    // abort ANY in-flight chunk cleanly so the new scene can take over in <40 ms!
+    bool force_cancel = false;
+    (void)json::get_bool(json_args, "force", force_cancel);
     bool cancelled = false;
-    if (live_cur_is_idle_gen_ && live_stage_ == LiveStage::DitSlice) {
-      live_stage_ = LiveStage::Idle;
-      live_step_idx_ = 0;
-      live_slice_idx_ = 0;
-      live_cur_is_idle_gen_ = false;
-      live_cur_is_settle_ = false;
-      if (!saved_talk_prompt_.empty() && cuda_ref_ && cuda_ref_->ready()) {
-        (void)set_prompt(saved_talk_prompt_, *cuda_ref_, nullptr);
-        saved_talk_prompt_.clear();
+    if (force_cancel) {
+      if (live_stage_ != LiveStage::Idle) {
+        live_stage_ = LiveStage::Idle;
+        live_step_idx_ = 0;
+        live_slice_idx_ = 0;
+        live_cur_is_idle_gen_ = false;
+        live_cur_is_settle_ = false;
+        if (!saved_talk_prompt_.empty() && cuda_ref_ && cuda_ref_->ready()) {
+          (void)set_prompt(saved_talk_prompt_, *cuda_ref_, nullptr);
+          saved_talk_prompt_.clear();
+        }
+        cancelled = true;
       }
-      cancelled = true;
-    }
-    while (!pending_live_chunks_.empty() && pending_live_chunks_.front().is_idle_gen) {
-      pending_live_chunks_.pop_front();
-      cancelled = true;
+      if (!pending_live_chunks_.empty()) {
+        pending_live_chunks_.clear();
+        cancelled = true;
+      }
+    } else {
+      if (live_cur_is_idle_gen_ && live_stage_ == LiveStage::DitSlice) {
+        live_stage_ = LiveStage::Idle;
+        live_step_idx_ = 0;
+        live_slice_idx_ = 0;
+        live_cur_is_idle_gen_ = false;
+        live_cur_is_settle_ = false;
+        if (!saved_talk_prompt_.empty() && cuda_ref_ && cuda_ref_->ready()) {
+          (void)set_prompt(saved_talk_prompt_, *cuda_ref_, nullptr);
+          saved_talk_prompt_.clear();
+        }
+        cancelled = true;
+      }
+      while (!pending_live_chunks_.empty() && pending_live_chunks_.front().is_idle_gen) {
+        pending_live_chunks_.pop_front();
+        cancelled = true;
+      }
     }
     if (json_out) {
       *json_out = cancelled ? "{\"ok\":true,\"cancelled\":true}"
@@ -1784,12 +1852,16 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
   }
 
   if (cmd == "queue_audio") {
-    // Never pair an unpopped silent pre-rendered idle/world chunk with newly arriving speech PCM!
-    while (!rendered_chunks_.empty() && !rendered_is_speech_.empty() && !rendered_is_speech_.front()) {
-      rendered_chunks_.pop_front();
-      if (!rendered_timings_.empty()) rendered_timings_.pop_front();
-      if (!rendered_clips_.empty()) rendered_clips_.pop_front();
-      rendered_is_speech_.pop_front();
+    // Never pair an unpopped silent pre-rendered talking-face chunk with newly arriving speech PCM,
+    // EXCEPT for non-face live scenes (pure-T2V worlds & external-image I2V) where voiceover pairs
+    // cleanly with the pre-rendered Chunk 0 for a 0 ms swap without discarding 2s of GPU work!
+    if (!live_world_mode_ && !non_face_scene_) {
+      while (!rendered_chunks_.empty() && !rendered_is_speech_.empty() && !rendered_is_speech_.front()) {
+        rendered_chunks_.pop_front();
+        if (!rendered_timings_.empty()) rendered_timings_.pop_front();
+        if (!rendered_clips_.empty()) rendered_clips_.pop_front();
+        rendered_is_speech_.pop_front();
+      }
     }
     std::string topic = "tts/pcm_16k";
     (void)json::get_string(json_args, "topic", topic);
@@ -1850,7 +1922,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       return true;
     }
     const int new_f_steady = std::max(8, (rcfg_.t_lat - std::max(1, rcfg_.carry_lat)) * 8);
-    if (!live_world_mode_ && rcfg_.cache_idle_loop && cached_idle_valid_ &&
+    if (!live_world_mode_ && !non_face_scene_ && rcfg_.cache_idle_loop && cached_idle_valid_ &&
         !cached_idle_chunk_.empty()) {
       // Zero-GPU steady idle replay from forever-cached avatar scene idle clip!
       rendered_chunks_.push_back(cached_idle_chunk_);
@@ -1899,7 +1971,8 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       rendered_is_speech_.pop_front();
     }
     const int new_f_steady = std::max(8, (rcfg_.t_lat - std::max(1, rcfg_.carry_lat)) * 8);
-    if (live_buffered_frames_ >= new_f_steady) live_buffered_frames_ -= new_f_steady;
+    const int pop_f = (tm.new_frames > 0) ? tm.new_frames : new_f_steady;
+    if (live_buffered_frames_ >= pop_f) live_buffered_frames_ -= pop_f;
     if (bin_out) {
       bin_out->resize(rgb.size());
       std::memcpy(bin_out->data(), rgb.data(), rgb.size());

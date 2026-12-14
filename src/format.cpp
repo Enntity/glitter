@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -33,6 +34,50 @@ bool write_zeros(FILE* f, std::size_t n) {
   }
   return true;
 }
+
+#if GLITTER_HAS_CUDA
+struct ReusablePinnedIoPool {
+  static constexpr std::size_t kMaxWorkers = 8u;
+  static constexpr std::size_t kChunkBytes = 8ull * 1024ull * 1024ull;  // 8*2*8 MiB = 128 MiB reusable
+  std::mutex mu;
+  bool initialized{false};
+  std::vector<void*> pinned_bufs;
+  std::vector<std::vector<std::byte>> fallback_bufs;
+  std::vector<std::byte*> stage_ptrs;
+  std::vector<cudaStream_t> streams;
+  std::vector<cudaEvent_t> events;
+
+  void ensure_init_locked() {
+    if (initialized) return;
+    pinned_bufs.assign(kMaxWorkers * 2u, nullptr);
+    fallback_bufs.resize(kMaxWorkers * 2u);
+    stage_ptrs.assign(kMaxWorkers * 2u, nullptr);
+    streams.assign(kMaxWorkers, nullptr);
+    events.assign(kMaxWorkers * 2u, nullptr);
+    for (std::size_t t = 0; t < kMaxWorkers; ++t) {
+      for (std::size_t b = 0; b < 2u; ++b) {
+        const std::size_t idx = t * 2u + b;
+        if (cudaMallocHost(&pinned_bufs[idx], kChunkBytes) == cudaSuccess &&
+            pinned_bufs[idx] != nullptr) {
+          stage_ptrs[idx] = static_cast<std::byte*>(pinned_bufs[idx]);
+        } else {
+          fallback_bufs[idx].resize(kChunkBytes);
+          stage_ptrs[idx] = fallback_bufs[idx].data();
+        }
+        (void)cudaEventCreateWithFlags(&events[idx], cudaEventDisableTiming);
+      }
+      (void)cudaStreamCreateWithFlags(&streams[t], cudaStreamNonBlocking);
+    }
+    initialized = true;
+  }
+};
+
+ReusablePinnedIoPool& shared_pinned_io_pool() {
+  // Intentionally leaked process-lifetime pool so CUDA driver teardown never races static dtors.
+  static ReusablePinnedIoPool* pool = new ReusablePinnedIoPool();
+  return *pool;
+}
+#endif
 
 }  // namespace
 
@@ -252,70 +297,20 @@ bool GlitFile::load_range_into(std::size_t rel_offset, std::size_t bytes, std::b
 
 #if GLITTER_HAS_CUDA
   if (dst_is_device) {
-    // True double-buffered parallel pread into 2x16 MiB pinned host staging slots per worker
-    // overlapped with per-worker async H2D CUDA streams. On GB10 NVMe/UMA this saturates both
-    // cold NVMe (~6-7 GB/s) and warm Linux page-cache (~20+ GB/s) for instant dynamic Sparkle swaps.
-    constexpr std::size_t kChunk = 16ull * 1024ull * 1024ull;
+    // Reusable double-buffered pinned staging pool (4 workers x 2 x 8 MiB = 64 MiB) overlapped
+    // with persistent non-blocking H2D CUDA streams. Eliminates repeated 256 MiB cudaMallocHost /
+    // cudaFreeHost OS page-pinning churn across chunked Gemma-4 & Qwen-Image NVMe reads!
+    auto& pool = shared_pinned_io_pool();
+    std::lock_guard<std::mutex> pool_lk(pool.mu);
+    pool.ensure_init_locked();
+
+    constexpr std::size_t kChunk = ReusablePinnedIoPool::kChunkBytes;
     const std::size_t num_chunks = (total + kChunk - 1) / kChunk;
     const unsigned hw = std::thread::hardware_concurrency();
     const std::size_t n_threads = std::min<std::size_t>(
-        num_chunks, std::max<std::size_t>(1u, std::min<std::size_t>(8u, hw ? hw : 4u)));
-
-    if (n_threads <= 1) {
-      void* pinned = nullptr;
-      std::vector<std::byte> fallback;
-      std::byte* stage = nullptr;
-      if (cudaMallocHost(&pinned, total) == cudaSuccess && pinned != nullptr) {
-        stage = static_cast<std::byte*>(pinned);
-      } else {
-        fallback.resize(total);
-        stage = fallback.data();
-      }
-      std::size_t got = 0;
-      while (got < total) {
-        const ssize_t n =
-            ::pread(fd, stage + got, total - got, static_cast<off_t>(file_base + got));
-        if (n <= 0) {
-          if (pinned) cudaFreeHost(pinned);
-          ::close(fd);
-          if (err_out) *err_out = "pread failed on .glit payload";
-          return false;
-        }
-        got += static_cast<std::size_t>(n);
-      }
-#ifdef POSIX_FADV_DONTNEED
-      (void)::posix_fadvise(fd, static_cast<off_t>(file_base), static_cast<off_t>(total),
-                            POSIX_FADV_DONTNEED);
-#endif
-      const cudaError_t ce = cudaMemcpy(dst, stage, total, cudaMemcpyHostToDevice);
-      if (pinned) cudaFreeHost(pinned);
-      ::close(fd);
-      if (ce != cudaSuccess) {
-        if (err_out) *err_out = std::string("cudaMemcpy H2D failed: ") + cudaGetErrorString(ce);
-        return false;
-      }
-      return true;
-    }
-
-    // Double-buffered pinned staging (2 slots per worker thread) + per-slot completion events.
-    std::vector<void*> pinned_bufs(n_threads * 2, nullptr);
-    std::vector<std::vector<std::byte>> fallback_bufs(n_threads * 2);
-    std::vector<std::byte*> stage_ptrs(n_threads * 2, nullptr);
-    std::vector<cudaStream_t> streams(n_threads, nullptr);
-    std::vector<cudaEvent_t> events(n_threads * 2, nullptr);
-    for (std::size_t t = 0; t < n_threads; ++t) {
-      for (std::size_t b = 0; b < 2; ++b) {
-        const std::size_t idx = t * 2 + b;
-        if (cudaMallocHost(&pinned_bufs[idx], kChunk) == cudaSuccess && pinned_bufs[idx] != nullptr) {
-          stage_ptrs[idx] = static_cast<std::byte*>(pinned_bufs[idx]);
-        } else {
-          fallback_bufs[idx].resize(kChunk);
-          stage_ptrs[idx] = fallback_bufs[idx].data();
-        }
-        (void)cudaEventCreateWithFlags(&events[idx], cudaEventDisableTiming);
-      }
-      (void)cudaStreamCreateWithFlags(&streams[t], cudaStreamNonBlocking);
-    }
+        num_chunks,
+        std::max<std::size_t>(
+            1u, std::min<std::size_t>(ReusablePinnedIoPool::kMaxWorkers, hw ? hw : 4u)));
 
     std::atomic<std::size_t> next_chunk{0};
     std::atomic<bool> failed{false};
@@ -324,7 +319,7 @@ bool GlitFile::load_range_into(std::size_t rel_offset, std::size_t bytes, std::b
 
     for (std::size_t t = 0; t < n_threads; ++t) {
       workers.emplace_back([&, t]() {
-        cudaStream_t st = streams[t];
+        cudaStream_t st = pool.streams[t];
         bool slot_in_flight[2] = {false, false};
         std::size_t slot = 0;
         while (!failed.load(std::memory_order_relaxed)) {
@@ -332,15 +327,15 @@ bool GlitFile::load_range_into(std::size_t rel_offset, std::size_t bytes, std::b
           if (ci >= num_chunks) break;
           const std::size_t off = ci * kChunk;
           const std::size_t want = std::min(kChunk, total - off);
-          const std::size_t idx = t * 2 + slot;
-          if (slot_in_flight[slot] && events[idx]) {
-            if (cudaEventSynchronize(events[idx]) != cudaSuccess) {
+          const std::size_t idx = t * 2u + slot;
+          if (slot_in_flight[slot] && pool.events[idx]) {
+            if (cudaEventSynchronize(pool.events[idx]) != cudaSuccess) {
               failed.store(true, std::memory_order_relaxed);
               break;
             }
             slot_in_flight[slot] = false;
           }
-          std::byte* stage = stage_ptrs[idx];
+          std::byte* stage = pool.stage_ptrs[idx];
           std::size_t got = 0;
           while (got < want) {
             const ssize_t n =
@@ -363,8 +358,8 @@ bool GlitFile::load_range_into(std::size_t rel_offset, std::size_t bytes, std::b
             failed.store(true, std::memory_order_relaxed);
             break;
           }
-          if (st && events[idx]) {
-            (void)cudaEventRecord(events[idx], st);
+          if (st && pool.events[idx]) {
+            (void)cudaEventRecord(pool.events[idx], st);
             slot_in_flight[slot] = true;
           }
           slot ^= 1u;
@@ -380,14 +375,6 @@ bool GlitFile::load_range_into(std::size_t rel_offset, std::size_t bytes, std::b
     (void)::posix_fadvise(fd, static_cast<off_t>(file_base), static_cast<off_t>(total),
                           POSIX_FADV_DONTNEED);
 #endif
-    for (std::size_t t = 0; t < n_threads; ++t) {
-      if (streams[t]) cudaStreamDestroy(streams[t]);
-      for (std::size_t b = 0; b < 2; ++b) {
-        const std::size_t idx = t * 2 + b;
-        if (events[idx]) cudaEventDestroy(events[idx]);
-        if (pinned_bufs[idx]) cudaFreeHost(pinned_bufs[idx]);
-      }
-    }
     ::close(fd);
     if (failed.load(std::memory_order_relaxed)) {
       if (err_out) *err_out = "parallel .glit bulk stream/H2D failed";

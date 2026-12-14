@@ -520,8 +520,11 @@ class Ltx23ModelSlot final : public ModelSlot {
   int bank_n_clean_[2]{-1, -1};
   int bank_s_v_[2]{-1, -1};
   bool bank_has_guide_[2]{false, false};
+  bool bank_has_ref_kv_[2]{false, false};
   int cur_guide_frame_{-1};
 #endif
+
+  int allocated_max_ctx_{0};
 
   // Runtime refs & metrics
   CudaContext* cuda_ref_{nullptr};
@@ -560,6 +563,7 @@ class Ltx23ModelSlot final : public ModelSlot {
   bool live_cur_is_idle_gen_{false};
   bool live_cur_is_settle_{false};
   bool live_world_mode_{false};
+  bool non_face_scene_{false};  // True for pure-T2V worlds & external-image I2V (no lip-sync needed!)
   std::string saved_talk_prompt_;
   std::string live_cur_clip_{"speech_live"};
   Ltx23ChunkTimings live_cur_timings_{};

@@ -1548,6 +1548,10 @@ void test_bg_media_priority_over_bg_llm() {
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   GLIT_CHECK(!lock.try_lock_bg_immediate());
+  // BG media waiters/active holders must also preempt cancellable background LLM work!
+  const auto epoch_now = lock.bg_epoch();
+  GLIT_CHECK(lock.is_bg_preempted(epoch_now));
+  GLIT_CHECK(epoch_now > 0);
 
   std::thread bg_llm([&]() {
     glitter::BgGpuGuard bg(lock);
