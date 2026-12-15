@@ -181,12 +181,70 @@ void test_voice_codes_are_written_one_row_per_codebook() {
            "[[0,1],[10,11],[20,21],[30,31],[40,41],[50,51],[60,61],[70,71],[80,81],[90,91]]");
 }
 
+void test_drama3_register_entity_with_voice_registers() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "glitter_drama3_reg_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+
+  const fs::path base_ref = dir / "base.json";
+  const fs::path warm_ref = dir / "warm.json";
+  const fs::path curious_ref = dir / "curious.json";
+  const fs::path soft_ref = dir / "soft.json";
+  auto write_ref = [](const fs::path& p, const char* text, int c0, int c1) {
+    std::ofstream ofs(p);
+    ofs << "{\"transcript\":\"" << text << "\",\"sample_rate\":44100,\"num_frames\":2,\"codes\":[";
+    for (int cb = 0; cb < 10; ++cb) {
+      if (cb > 0) ofs << ",";
+      ofs << "[" << (c0 + cb) << "," << (c1 + cb) << "]";
+    }
+    ofs << "]}";
+  };
+  write_ref(base_ref, "Base line.", 1, 2);
+  write_ref(warm_ref, "Warm line.", 11, 12);
+  write_ref(curious_ref, "Curious line.", 21, 22);
+  write_ref(soft_ref, "Soft line.", 31, 32);
+
+  glitter::Drama3ModelSlot slot(1, "drama3-test");
+  std::string out, err;
+  const std::string args1 =
+      std::string("{\"entity\":\"Nova\",\"voice_ref_path\":\"") + base_ref.string() +
+      "\",\"voice_registers\":{\"warm\":\"" + warm_ref.string() + "\",\"curious\":\"" +
+      curious_ref.string() + "\"}}";
+  D3_CHECK(slot.command("register_entity", args1, &out, nullptr, &err));
+  D3_CHECK(out.find("\"entity\":\"nova\"") != std::string::npos);
+  D3_CHECK(out.find("\"registers\":[\"curious\",\"warm\"]") != std::string::npos);
+
+  std::string status;
+  D3_CHECK(slot.command("status", "{}", &status, nullptr, &err));
+  D3_CHECK(status.find("\"nova\"") != std::string::npos);
+  D3_CHECK(status.find("\"nova:warm\"") != std::string::npos);
+  D3_CHECK(status.find("\"nova:curious\"") != std::string::npos);
+
+  // Re-registering with a new base + subset of registers clears stale registers cleanly.
+  const std::string args2 =
+      std::string("{\"entity\":\"nova\",\"voice_ref_path\":\"") + base_ref.string() +
+      "\",\"voice_registers\":{\"soft\":\"" + soft_ref.string() + "\"}}";
+  D3_CHECK(slot.command("register_entity", args2, &out, nullptr, &err));
+  D3_CHECK(out.find("\"registers\":[\"soft\"]") != std::string::npos);
+
+  // Reject invalid register names containing ':'.
+  const std::string bad_args =
+      std::string("{\"entity\":\"nova\",\"voice_registers\":{\"bad:reg\":\"") + soft_ref.string() +
+      "\"}}";
+  D3_CHECK(!slot.command("register_entity", bad_args, &out, nullptr, &err));
+
+  fs::remove_all(dir, ec);
+}
+
 }  // namespace
 
 int main() {
   test_prompt_builder_multiref_and_multiturn();
   test_a_recording_becomes_one_code_frame_per_2048_samples();
   test_voice_codes_are_written_one_row_per_codebook();
+  test_drama3_register_entity_with_voice_registers();
   std::printf("ALL DRAMA3 TESTS PASSED\n");
   return 0;
 }

@@ -589,11 +589,14 @@ set_target_properties(sparkqwen_tests PROPERTIES
 
 add_executable(drama3_tests
   tests/test_drama3.cpp
-  sparkles/drama3/bpe.cpp
+  ${DRAMA3_SOURCES}
 )
 target_include_directories(drama3_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sparkles/drama3")
 glitter_apply_compile_flags(drama3_tests)
-target_link_libraries(drama3_tests PRIVATE glitter_runtime)
+target_link_libraries(drama3_tests PRIVATE glitter_runtime glitter_trt)
+if(GLITTER_ENABLE_CUDA)
+  target_link_libraries(drama3_tests PRIVATE CUDA::cublasLt)
+endif()
 set_target_properties(drama3_tests PROPERTIES
   BUILD_RPATH "${GLITTER_RPATH_BIN}"
   INSTALL_RPATH "${GLITTER_RPATH_BIN}"

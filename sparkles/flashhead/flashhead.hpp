@@ -431,6 +431,7 @@ class FlashHeadModelSlot final : public ModelSlot {
   const CudaContext* cuda_ref_{nullptr};
   TensorBus* bus_ref_{nullptr};
   std::unordered_map<std::string, WanderBank> owned_banks_;
+  std::unordered_map<std::string, std::string> registered_portraits_;
   std::string entity_{"default"};
   std::string active_clip_name_{"wander"};
   VideoChunkTimings last_speech_timings_{};

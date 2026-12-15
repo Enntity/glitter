@@ -3618,7 +3618,8 @@ void handle_client(int fd, LiveEngineState* st) {
   }
 
   if (req.method == "POST" && req.path == "/v1/live/register_entity") {
-    std::string ent, bank_path, man_path, voice_ref_path, mood_opt;
+    std::string ent, bank_path, man_path, voice_ref_path, portrait_path, mood_opt;
+    std::string_view voice_regs_obj;
     bool switch_to = false;
     (void)json::get_string(body_sv, "entity", ent);
     if (!json::get_string(body_sv, "bank_path", bank_path) || bank_path.empty()) {
@@ -3630,13 +3631,19 @@ void handle_client(int fd, LiveEngineState* st) {
     if (!json::get_string(body_sv, "voice_ref_path", voice_ref_path) || voice_ref_path.empty()) {
       (void)json::get_string(body_sv, "voice_ref", voice_ref_path);
     }
+    if (!json::get_string(body_sv, "portrait_path", portrait_path) || portrait_path.empty()) {
+      (void)json::get_string(body_sv, "portrait", portrait_path);
+    }
+    (void)json::get_object(body_sv, "voice_registers", voice_regs_obj);
     (void)json::get_string(body_sv, "mood", mood_opt);
     if (!json::get_bool(body_sv, "switch_to", switch_to)) {
       (void)json::get_bool(body_sv, "activate", switch_to);
     }
-    if (ent.empty() || (bank_path.empty() && voice_ref_path.empty())) {
+    if (ent.empty() ||
+        (bank_path.empty() && voice_ref_path.empty() && voice_regs_obj.empty() &&
+         portrait_path.empty())) {
       send_json(fd, 400,
-                "{\"ok\":false,\"error\":\"requires entity and bank_path/manifest_path or voice_ref_path\"}");
+                "{\"ok\":false,\"error\":\"requires entity and bank_path/manifest_path, voice_ref_path, voice_registers, or portrait_path\"}");
       ::close(fd);
       return;
     }
@@ -3644,17 +3651,29 @@ void handle_client(int fd, LiveEngineState* st) {
     bool ok = true;
     {
       RtGpuGuard lk(st->gpu_lock);
-      if (!bank_path.empty() && !man_path.empty() && st->fh_id != kInvalidModelId) {
-        const std::string fargs = "{\"entity\":\"" + json::escape(ent) + "\",\"bank_path\":\"" +
-                                  json::escape(bank_path) + "\",\"manifest_path\":\"" +
-                                  json::escape(man_path) + "\"}";
+      if (((!bank_path.empty() && !man_path.empty()) || !portrait_path.empty()) &&
+          st->fh_id != kInvalidModelId) {
+        std::string fargs = "{\"entity\":\"" + json::escape(ent) + "\"";
+        if (!bank_path.empty()) fargs += ",\"bank_path\":\"" + json::escape(bank_path) + "\"";
+        if (!man_path.empty()) fargs += ",\"manifest_path\":\"" + json::escape(man_path) + "\"";
+        if (!portrait_path.empty()) {
+          fargs += ",\"portrait_path\":\"" + json::escape(portrait_path) + "\"";
+        }
+        fargs += "}";
         if (!st->host->command(st->fh_id, "register_entity", fargs, &fh_out, nullptr, &err)) {
           ok = false;
         }
       }
-      if (ok && !voice_ref_path.empty() && st->drama_id != kInvalidModelId) {
-        const std::string dargs = "{\"entity\":\"" + json::escape(ent) +
-                                  "\",\"voice_ref_path\":\"" + json::escape(voice_ref_path) + "\"}";
+      if (ok && (!voice_ref_path.empty() || !voice_regs_obj.empty()) &&
+          st->drama_id != kInvalidModelId) {
+        std::string dargs = "{\"entity\":\"" + json::escape(ent) + "\"";
+        if (!voice_ref_path.empty()) {
+          dargs += ",\"voice_ref_path\":\"" + json::escape(voice_ref_path) + "\"";
+        }
+        if (!voice_regs_obj.empty()) {
+          dargs += ",\"voice_registers\":" + std::string(voice_regs_obj);
+        }
+        dargs += "}";
         if (!st->host->command(st->drama_id, "register_entity", dargs, &dr_out, nullptr, &err)) {
           ok = false;
         }

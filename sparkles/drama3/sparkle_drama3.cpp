@@ -190,15 +190,74 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
 
   if (cmd == "register_entity") {
     std::string ent, voice_ref;
-    if (!json::get_string(json_args, "entity", ent) || ent.empty() ||
-        !json::get_string(json_args, "voice_ref_path", voice_ref) || voice_ref.empty()) {
-      if (err_out) *err_out = "Drama3 register_entity requires entity and voice_ref_path";
+    std::string_view regs_obj;
+    std::unordered_map<std::string, std::string> reg_map;
+    if (!json::get_string(json_args, "entity", ent) || ent.empty()) {
+      if (err_out) *err_out = "Drama3 register_entity requires entity";
       return false;
     }
-    const bool existed = prompt_builder_.has_ref(ent);
-    if (!prompt_builder_.load_entity_ref_file(ent, voice_ref, err_out)) return false;
+    (void)json::get_string(json_args, "voice_ref_path", voice_ref);
+    if (voice_ref.empty()) (void)json::get_string(json_args, "voice_ref", voice_ref);
+    if (json::get_object(json_args, "voice_registers", regs_obj)) {
+      if (!json::parse_flat_map(regs_obj, reg_map)) {
+        if (err_out) *err_out = "Drama3 register_entity invalid voice_registers object";
+        return false;
+      }
+    }
+    if (voice_ref.empty() && reg_map.empty()) {
+      if (err_out) {
+        *err_out = "Drama3 register_entity requires voice_ref_path or voice_registers";
+      }
+      return false;
+    }
+    std::string ent_lower = ent;
+    std::transform(ent_lower.begin(), ent_lower.end(), ent_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string ent_prefix = ent_lower + ":";
+    bool existed = prompt_builder_.has_ref(ent_lower);
+    if (!existed) {
+      for (const auto& existing_k : prompt_builder_.entities()) {
+        if (existing_k.rfind(ent_prefix, 0) == 0) {
+          existed = true;
+          break;
+        }
+      }
+    }
+    if (!voice_ref.empty()) {
+      if (!prompt_builder_.load_entity_ref_file(ent_lower, voice_ref, err_out)) return false;
+    }
+    std::vector<std::pair<std::string, std::string>> sorted_regs(reg_map.begin(), reg_map.end());
+    std::sort(sorted_regs.begin(), sorted_regs.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [reg_raw, reg_path] : sorted_regs) {
+      if (reg_raw.empty() || reg_path.empty()) continue;
+      std::string reg = reg_raw;
+      std::transform(reg.begin(), reg.end(), reg.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (reg.rfind(ent_prefix, 0) == 0) reg = reg.substr(ent_prefix.size());
+      if (reg.empty() || reg.find(':') != std::string::npos) {
+        if (err_out) *err_out = "Drama3 register_entity invalid register name: " + reg_raw;
+        return false;
+      }
+      if (!prompt_builder_.load_entity_ref_file(ent_lower + ":" + reg, reg_path, err_out)) {
+        return false;
+      }
+    }
     if (existed) invalidate_prefix_cache();
-    if (json_out) *json_out = "{\"ok\":true,\"entity\":\"" + json::escape(ent) + "\"}";
+    if (json_out) {
+      std::vector<std::string> reg_names;
+      for (const auto& k : prompt_builder_.entities()) {
+        if (k.rfind(ent_prefix, 0) == 0) reg_names.push_back(k.substr(ent_prefix.size()));
+      }
+      std::ostringstream ss;
+      ss << "{\"ok\":true,\"entity\":\"" << json::escape(ent_lower) << "\",\"registers\":[";
+      for (std::size_t i = 0; i < reg_names.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << "\"" << json::escape(reg_names[i]) << "\"";
+      }
+      ss << "]}";
+      *json_out = ss.str();
+    }
     return true;
   }
 

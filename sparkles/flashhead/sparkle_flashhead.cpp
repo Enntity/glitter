@@ -428,10 +428,24 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
   }
 
   if (cmd == "register_entity") {
-    std::string ent, bank_path, man_path;
-    if (!json::get_string(json_args, "entity", ent) || ent.empty() ||
-        !json::get_string(json_args, "bank_path", bank_path) || bank_path.empty() ||
-        !json::get_string(json_args, "manifest_path", man_path) || man_path.empty()) {
+    std::string ent, bank_path, man_path, portrait_path;
+    if (!json::get_string(json_args, "entity", ent) || ent.empty()) {
+      if (err_out) *err_out = "FlashHead register_entity requires entity";
+      return false;
+    }
+    (void)json::get_string(json_args, "bank_path", bank_path);
+    (void)json::get_string(json_args, "manifest_path", man_path);
+    (void)json::get_string(json_args, "portrait_path", portrait_path);
+    if (portrait_path.empty()) (void)json::get_string(json_args, "portrait", portrait_path);
+    if (bank_path.empty() || man_path.empty()) {
+      if (!portrait_path.empty() && owned_banks_.find(ent) != owned_banks_.end()) {
+        registered_portraits_[ent] = portrait_path;
+        if (json_out) {
+          *json_out = "{\"ok\":true,\"entity\":\"" + json::escape(ent) +
+                      "\",\"portrait_registered\":true}";
+        }
+        return true;
+      }
       if (err_out) {
         *err_out = "FlashHead register_entity requires entity, bank_path, and manifest_path";
       }
@@ -442,12 +456,17 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     const std::string tier = b.pack_tier();
     const std::size_t n_clips = b.clip_metas().size();
     owned_banks_[ent] = std::move(b);
+    if (!portrait_path.empty()) {
+      registered_portraits_[ent] = portrait_path;
+    }
     if (ent == entity_) {
       attach_wander_bank(&owned_banks_[ent], mood_);
     }
     if (json_out) {
       *json_out = "{\"ok\":true,\"entity\":\"" + json::escape(ent) + "\",\"pack_tier\":\"" +
-                  json::escape(tier) + "\",\"clips\":" + std::to_string(n_clips) + "}";
+                  json::escape(tier) + "\",\"clips\":" + std::to_string(n_clips) +
+                  ",\"portrait_registered\":" +
+                  (!portrait_path.empty() ? "true" : "false") + "}";
     }
     return true;
   }
@@ -799,11 +818,20 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     if (ent.empty()) ent = entity_;
     std::string ref_path;
     namespace fs = std::filesystem;
-    std::vector<fs::path> roots;
-    if (!dynamic_pack_dir_.empty()) {
-      roots.push_back(fs::path(dynamic_pack_dir_).parent_path());
+    if (auto pit = registered_portraits_.find(ent); pit != registered_portraits_.end() && !pit->second.empty()) {
+      std::error_code ec;
+      const fs::path reg_p(pit->second);
+      if (fs::is_regular_file(reg_p, ec) && fs::file_size(reg_p, ec) > 0) {
+        ref_path = reg_p.string();
+      }
     }
-    roots.emplace_back("/assets");
+    std::vector<fs::path> roots;
+    if (ref_path.empty()) {
+      if (!dynamic_pack_dir_.empty()) {
+        roots.push_back(fs::path(dynamic_pack_dir_).parent_path());
+      }
+      roots.emplace_back("/assets");
+    }
     for (const auto& root : roots) {
       const std::vector<fs::path> cands = {
           root / (ent + "_expr") / "home.png",
