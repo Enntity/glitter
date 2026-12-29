@@ -69,7 +69,9 @@ class Ltx25TextEncoderSlot final : public ModelSlot {
   [[nodiscard]] bool command(std::string_view cmd, std::string_view json_args,
                              std::string* json_out, std::vector<std::byte>* bin_out,
                              std::string* err_out) override;
-  [[nodiscard]] std::size_t resident_weight_bytes() const noexcept override { return 0; }
+  [[nodiscard]] std::size_t resident_weight_bytes() const noexcept override {
+    return weights_.size_bytes();
+  }
 
   [[nodiscard]] bool encode_prompt(std::string_view text, std::vector<std::uint16_t>& v_out_bf16,
                                    std::vector<std::uint16_t>& a_out_bf16,
@@ -78,6 +80,8 @@ class Ltx25TextEncoderSlot final : public ModelSlot {
 
  private:
   void close_embed_mmap() noexcept;
+  bool keep_weights();
+  bool keep_{false};
 
   ModelId id_{kInvalidModelId};
   std::string name_;
@@ -85,6 +89,7 @@ class Ltx25TextEncoderSlot final : public ModelSlot {
   const GpuYieldHook* gpu_yield_{nullptr};
 
   GlitFile enc_glit_;
+  MemorySlab weights_;  // all of them, when the pack asks for it and they fit; else streamed per prompt
   Gemma4BpeTokenizer tok_;
   std::string embed_path_;
   int embed_fd_{-1};

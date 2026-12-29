@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -15,12 +16,26 @@
 #include <thread>
 #include <vector>
 
+#include "../sparkles/flashhead/kernels_flashhead.hpp"
+#include "../sparkles/flashhead/wander_bank.hpp"
+#include "../sparkles/ltx23/adaptive_cut.hpp"
+#include "glitter/aside.hpp"
 #include "glitter/audio_io.hpp"
 #include "glitter/clip_tone.hpp"
 #include "glitter/display_carveout.hpp"
 #include "glitter/dtype.hpp"
+#include "glitter/film_pass.hpp"
+#include "glitter/same_size.hpp"
 #include "glitter/format.hpp"
 #include "glitter/idle_pacing.hpp"
+#include "glitter/live_detail.hpp"
+#include "glitter/motion_history.hpp"
+#include "glitter/pose_join.hpp"
+#include "glitter/border_tone.hpp"
+#include "glitter/portrait_pull.hpp"
+#include "glitter/speech_onset.hpp"
+#include "glitter/tiles.hpp"
+#include "glitter/way_between.hpp"
 #include "glitter/install.hpp"
 #include "glitter/memory.hpp"
 #include "glitter/model.hpp"
@@ -41,6 +56,599 @@
   } while (0)
 
 namespace {
+
+void test_pose_join() {
+  using namespace glitter::pose_join;
+  std::vector<std::uint8_t> old(bytes, 0), clip(24 * bytes, 0);
+  GLIT_CHECK(!join(old.data(), clip));
+  unsigned n = 123;
+  for (int y = 96; y < 400; ++y)
+    for (int x = 96; x < 400; ++x) {
+      if (x % 8 == 0 && y % 8 == 0) n = n * 1664525u + 1013904223u;
+      const auto value = std::uint8_t((y%8 == 0 ? n >> 24 : old[((y-1)*side+x)*3]));
+      for (int c = 0; c < 3; ++c) {
+        old[(y*side+x)*3+c] = value;
+        clip[(y*side+x+24)*3+c] = value;
+      }
+    }
+  for (int i = 1; i < 24; ++i) std::copy_n(clip.data(), bytes, clip.data()+i*bytes);
+  const auto saved = clip;
+  GLIT_CHECK(join(old.data(), clip));
+  GLIT_CHECK(clip.size() == saved.size());
+  GLIT_CHECK(std::equal(clip.begin()+8*bytes, clip.end(), saved.begin()+8*bytes));
+  int initial = 0, corrected = 0;
+  for (int i = 0; i < bytes; i += 3) {
+    initial += std::abs(saved[i]-old[i]);
+    corrected += std::abs(clip[i]-old[i]);
+  }
+  GLIT_CHECK(corrected < initial / 2);
+}
+
+void test_light_is_carried_over_a_join() {
+  constexpr int side = 64, count = 24;
+  constexpr std::size_t bytes = std::size_t(side) * side * 3;
+  // The same picture twice: once lighter on the left and darker on the right, and with one spot elsewhere.
+  std::vector<std::byte> shown(bytes), block(bytes * count);
+  const auto plain = [](int x, int y) { return 100 + (x * 7 + y * 13) % 50; };
+  for (int y = 0; y < side; ++y)
+    for (int x = 0; x < side; ++x)
+      for (int c = 0; c < 3; ++c) {
+        const auto at = std::size_t(y * side + x) * 3 + c;
+        shown[at] = std::byte(plain(x, y));
+        for (int i = 0; i < count; ++i) block[i * bytes + at] = std::byte(plain(x, y) + (x < side / 2 ? 6 : -4));
+      }
+  block[0] = std::byte{255};
+  const auto before = block;
+  glitter::MotionHistory h(bytes);
+  h.carry_light(block.data(), count);
+  GLIT_CHECK(block == before);  // nothing was shown yet
+  h.append(shown.data(), bytes, false);
+  h.carry_light(block.data(), count);
+  const auto off = [&](int i, int x, int y) {
+    const auto at = i * bytes + std::size_t(y * side + x) * 3;
+    return int(block[at]) - plain(x, y);
+  };
+  GLIT_CHECK(std::abs(off(0, 4, 30)) <= 1 && std::abs(off(0, 60, 30)) <= 1);     // it begins in the light of the last one
+  GLIT_CHECK(off(23, 4, 30) == 6 && off(23, 60, 30) == -4);                      // and ends in its own
+  for (int i = 1; i < count; ++i) GLIT_CHECK(std::abs(off(i, 4, 30) - off(i - 1, 4, 30)) <= 1);
+  GLIT_CHECK(int(block[0]) > 240);  // what moved stays what it is
+}
+
+void test_motion_history() {
+  GLIT_CHECK(glitter::MotionHistory::closing_frames(1, 24) == 9);
+  GLIT_CHECK(glitter::MotionHistory::closing_frames(15, 24) == 18);
+  GLIT_CHECK(glitter::MotionHistory::closing_frames(23, 24) == 24);
+  // After a line she has two blocks to come home in, and three when it had barely begun.
+  GLIT_CHECK(glitter::MotionHistory::blocks_home(-1, 24, 0) == 2 && glitter::MotionHistory::blocks_home(60, 24, 0) == 2);
+  GLIT_CHECK(glitter::MotionHistory::blocks_home(14, 24, 0) == 3);
+  // One that nobody saw changes nothing: at rest she stays at rest, and on her way home she goes on.
+  GLIT_CHECK(glitter::MotionHistory::blocks_home(0, 24, 0) == 0 && glitter::MotionHistory::blocks_home(0, 24, 2) == 2);
+  glitter::MotionHistory h(1);
+  std::uint8_t rgb[24];
+  for (unsigned i = 0; i < sizeof(rgb); ++i) rgb[i] = i;
+  auto* frames = reinterpret_cast<const std::byte*>(rgb);
+  std::vector<std::uint8_t> out;
+  GLIT_CHECK(!h.pack(out));
+  GLIT_CHECK(h.append(frames, 3, false));
+  GLIT_CHECK(h.pack(out) && out[6] == 0 && out[7] == 1 && out[8] == 2);
+  GLIT_CHECK(!h.append(frames, 18, true));
+  GLIT_CHECK(h.append(frames + 18, 6, true));
+  GLIT_CHECK(h.pack(out) && std::equal(out.begin(), out.end(), rgb + 15));
+  GLIT_CHECK(h.append(frames, 3, false));
+  GLIT_CHECK(h.pack(out) && out.front() == 18 && out.back() == 2);
+  // An earlier queued frame can become the seam. Never go past what was kept.
+  std::uint8_t queue[90];
+  for (unsigned i = 0; i < sizeof(queue); ++i) queue[i] = i;
+  h.clear();
+  h.append(reinterpret_cast<const std::byte*>(queue), 90, false);
+  std::vector<std::byte> taken;
+  GLIT_CHECK(h.rewind(5, &taken) == 5 && taken.size() == 5);
+  GLIT_CHECK(int(taken.front()) == 85 && int(taken.back()) == 89);
+  GLIT_CHECK(h.pack(out) && out.front() == 76 && out.back() == 84);
+  // What was to take their place never came: they are back as if nothing had been.
+  h.append(taken.data(), taken.size(), false);
+  GLIT_CHECK(h.pack(out) && out.front() == 81 && out.back() == 89 && h.rewind(5) == 5);
+  GLIT_CHECK(h.rewind(99) == int(glitter::MotionHistory::reach) - 5);
+  GLIT_CHECK(h.pack(out) && out.front() == 90 - 9 - int(glitter::MotionHistory::reach));
+  GLIT_CHECK(h.rewind(1) == 0 && h.rewind(-3) == 0);
+  // A gesture starts at home, so it goes on from the first queued frame that shows her there. Any other
+  // would jump, and dropping part of the gesture before would be seen too.
+  glitter::MotionHistory walk(2);
+  std::uint8_t steps[80];
+  for (int i = 0; i < 80; ++i) steps[i] = std::uint8_t(10 + 3 * std::abs(i / 2 - 29));  // at home in the 30th of 40
+  const auto* path = reinterpret_cast<const std::byte*>(steps);
+  const std::byte home[2]{std::byte{10}, std::byte{10}};
+  GLIT_CHECK(walk.rewind_to(home, 20) == -1);
+  walk.append(path, 80, false);
+  GLIT_CHECK(walk.rewind_to(home, 5) == -1 && walk.size() == 40);
+  GLIT_CHECK(walk.rewind_to(home, 20) == 10 && walk.pack(out) && out.back() == 10);
+  GLIT_CHECK(walk.rewind_to(home, 20) == 0 && walk.size() == 30);
+  walk.append(path, 12, false, true);
+  walk.append(path, 6, false);
+  GLIT_CHECK(walk.since_action() == 3 && walk.rewind_to(home, 20) == -1 && walk.size() == 39);
+  GLIT_CHECK(walk.rewind(5) == 5 && walk.since_action() == 0);
+  h.clear();
+  std::vector<std::byte> last(45, std::byte{10}), next(45, std::byte{14});
+  glitter::MotionHistory seam(45);
+  GLIT_CHECK(seam.step(next.data()) == 0.0);
+  seam.append(last.data(), 45, false);
+  GLIT_CHECK(seam.step(next.data()) == 4.0 && seam.step(last.data()) == 0.0);
+  // A smaller one is a jump where it stands alone, and part of a move where the pictures around it change too.
+  const auto block = [](std::initializer_list<int> levels) {
+    std::vector<std::byte> rgb;
+    for (const int level : levels) rgb.insert(rgb.end(), 45, std::byte(level));
+    return rgb;
+  };
+  GLIT_CHECK(seam.snaps(block({13, 13}).data(), 2) && seam.snaps(block({10, 10, 13, 13}).data(), 4));
+  GLIT_CHECK(!seam.snaps(block({13, 15}).data(), 2) && !seam.snaps(block({13}).data(), 1) && !seam.snaps(block({11, 11}).data(), 2));
+  glitter::MotionHistory moving(45);
+  moving.append(block({8, 10}).data(), 90, false);
+  GLIT_CHECK(!moving.snaps(block({13, 13}).data(), 2));
+  // The same change is a jump in a dim picture and none in a bright cartoon.
+  GLIT_CHECK(seam.snaps(next.data(), 1) && !seam.snaps(last.data(), 1) && !glitter::MotionHistory(45).snaps(next.data(), 1));
+  auto vivid = last;
+  for (std::size_t i = 0; i < 45; i += 30) std::fill_n(vivid.begin() + std::ptrdiff_t(i), 15, std::byte{130});
+  GLIT_CHECK(glitter::picture_contrast(last.data(), 45) == 24.0 && glitter::picture_contrast(vivid.data(), 45) > 50.0);
+  auto moved = vivid;
+  for (auto& level : moved) level = std::byte(int(level) + 4);
+  glitter::MotionHistory lively(45);
+  lively.append(vivid.data(), 45, false);
+  GLIT_CHECK(lively.step(moved.data()) == 4.0 && !lively.snaps(moved.data(), 1));
+  // A film may move fast, for as long as it likes. It may not jump, nor end where the next clip has to.
+  std::vector<std::byte> film(45 * 12);
+  for (std::size_t i = 0; i < film.size(); ++i) film[i] = std::byte(7 * std::min(i / 45, 11 - i / 45));
+  // But for its beginning, where she is at rest: it goes on with another picture of her then.
+  GLIT_CHECK(seam.cuts(film.data(), 12) && seam.leaps(film.data(), 12) && !seam.leaps(film.data(), 1));
+  std::fill_n(film.begin(), 45, std::byte{4});
+  std::fill_n(film.end() - 45, 45, std::byte{4});
+  GLIT_CHECK(!seam.cuts(film.data(), 12) && !seam.cuts(film.data(), 2) && !seam.leaps(film.data(), 12));
+  GLIT_CHECK(seam.cuts(film.data(), 8));
+  for (std::size_t i = 0; i < film.size(); ++i) film[i] = std::byte(7 * (i / 45));
+  for (std::size_t i = 45 * 6; i < film.size(); ++i) film[i] = std::byte(7 * (i / 45) + (i < 45 * 7 ? 5 : 10));
+  GLIT_CHECK(seam.cuts(film.data(), 12));  // nor melt
+  std::fill_n(film.begin(), 45, std::byte{60});
+  GLIT_CHECK(seam.cuts(film.data(), 4));
+  GLIT_CHECK(seam.largest_step(film.data(), 12) == 53.0 && seam.largest_step(film.data() + 45, 3) == 7.0);
+  GLIT_CHECK(seam.largest_step(film.data() + 45, 1) == 3.0 && seam.largest_step(film.data(), 0) == 0.0);
+  GLIT_CHECK(glitter::picture_change(film.data(), film.data(), 45) == 0.0);
+  GLIT_CHECK(glitter::picture_change(film.data(), film.data() + 45, 45) == 53.0);
+  GLIT_CHECK(glitter::idle_cache_for(16e9) == 169 && glitter::idle_cache_for(8e9) == 84 && glitter::idle_cache_for(0) == 0);
+  // An interruption can throw away a full speech queue and the block behind it.
+  GLIT_CHECK(glitter::MotionHistory::reach >= 44 + 24);
+  h.clear();
+  GLIT_CHECK(!h.pack(out));
+  constexpr int bytes = 24 * 24 * 3;
+  std::vector<std::uint8_t> rest(3 * 24 * bytes, 90), face(bytes, 42);
+  std::fill_n(rest.data() + 24 * bytes, bytes, 42);
+  GLIT_CHECK(glitter::closest_rest_entry(face.data(), rest.data(), 24, 24, 24, 3, 2) == 1);
+  std::fill(rest.begin(), rest.end(), 42);
+  GLIT_CHECK(glitter::closest_rest_entry(face.data(), rest.data(), 24, 24, 24, 3, 2) == 2);
+}
+
+void test_pose_hold() {
+  // The two motion-prefix latents sit before frame zero and are never held.
+  constexpr glitter::kernels::flashhead::PoseHold hold{{0.8f, 0.4f, 0.2f}};
+  GLIT_CHECK(hold.at(-2) == 0.0f && hold.at(-1) == 0.0f && hold.at(3) == 0.0f);
+  GLIT_CHECK(hold.at(0) == 0.8f && hold.at(2) == 0.2f);
+  GLIT_CHECK(glitter::kernels::flashhead::PoseHold{}.at(0) == 0.0f);
+  // Held in all of them, nothing is left of what the model says.
+  GLIT_CHECK(!hold.whole() && !(glitter::kernels::flashhead::PoseHold{{0.0f, 0.0f, 1.0f}}.whole()));
+  GLIT_CHECK((glitter::kernels::flashhead::PoseHold{{1.0f, 1.0f, 1.0f}}.whole()));
+}
+
+void test_short_speech_onset() {
+  using Onset = glitter::SpeechOnset;
+  // 18 queued frames last 720 ms. A slow voice decode needs them all.
+  GLIT_CHECK(Onset::spare_idle(18, 370.0, 400.0) == 0);
+  GLIT_CHECK(Onset::spare_idle(18, 100.0, 400.0) == 5);
+  // To the nearest one. Standing still for part of a picture shows less than waiting for a whole one.
+  GLIT_CHECK(Onset::spare_idle(18, 0.0, 415.0) == 8 && Onset::spare_idle(18, 0.0, 425.0) == 7);
+  GLIT_CHECK(Onset::spare_idle(18, 0.0, 400.0) == 8);
+  GLIT_CHECK(Onset::spare_idle(18, 0.0, 280.0) == 11);
+  // A line made before its turn keeps the pictures up to that, not that many more.
+  GLIT_CHECK(Onset::spare_idle(25, 250.0, 350.0, 240.0) == Onset::spare_idle(25, 250.0, 350.0));
+  GLIT_CHECK(Onset::spare_idle(25, 0.0, 350.0, 560.0) == 11);
+  GLIT_CHECK(Onset::spare_idle(4, 0.0, 400.0) == 0 && Onset::spare_idle(-1, 0.0, 400.0) == 0);
+  // The quiet before a line's first sound is not worth waiting for.
+  std::deque<float> start(2646, 0.001f);
+  GLIT_CHECK(Onset::quiet_start(start) == start.size() && Onset::quiet_start(std::deque<float>{}) == 0);
+  start.push_back(-0.01f);
+  GLIT_CHECK(Onset::quiet_start(start) == 2646 - 220);
+  GLIT_CHECK(Onset::quiet_start(std::deque<float>{0.0f, 0.5f}) == 0);
+  // One slow render says nothing about the next. A few do, and so do a few quick ones.
+  Onset::UsualTime usual;
+  GLIT_CHECK(usual.took(700.0) == 330.0 && usual.took(340.0) == 330.0);
+  GLIT_CHECK(usual.took(500.0) == 340.0 && usual.took(500.0) == 500.0);
+  for (int i = 0; i < 3; ++i) (void)usual.took(310.0);
+  GLIT_CHECK(usual.took(9000.0) == 310.0);
+  for (int i = 0; i < 3; ++i) (void)usual.took(5.0);
+  GLIT_CHECK(usual.took(5.0) == 200.0);
+  using glitter::SpeechOnset;
+  glitter::LiveSilence guard;
+  std::vector<float> room(44100, 0.001f);
+  GLIT_CHECK(!guard.append(room.data(), room.size()));
+  const float soft = -0.003f;
+  GLIT_CHECK(!guard.append(&soft, 1));
+  GLIT_CHECK(!guard.append(room.data(), room.size()));
+  GLIT_CHECK(!guard.append(room.data(), 8819));
+  GLIT_CHECK(guard.append(room.data(), 1));
+  GLIT_CHECK(!guard.append(&soft, 1));
+  // She said "Yeah.", then nothing for a second and more. The rest is still to be said, in the same voice.
+  const auto rest = [](std::string_view text, double seconds, bool ended = false) {
+    glitter::LiveSilence heard;
+    const std::vector<float> loud(static_cast<std::size_t>(seconds * 44100), 0.1f);
+    (void)heard.append(loud.data(), loud.size());
+    return heard.unsaid(text, ended);
+  };
+  constexpr std::string_view yeah = "[gently] Yeah. That's an awful thing to see.";
+  GLIT_CHECK(rest(yeah, 0.45) == "[gently] That's an awful thing to see.");
+  GLIT_CHECK(rest(yeah, 0.92, true) == "[gently] That's an awful thing to see.");
+  GLIT_CHECK(rest(yeah, 0.0) == yeah);  // not a word of it
+  GLIT_CHECK(rest(yeah, 2.0).empty() && rest(yeah, 1.6, true).empty());
+  GLIT_CHECK(rest("Oh no, I'm sorry. That's scary. Is she okay?", 1.1) == "That's scary. Is she okay?");
+  GLIT_CHECK(rest("It's 2.45 today. Can you believe it?", 1.1) == "Can you believe it?");
+  GLIT_CHECK(rest("[laughs]", 0.8).empty() && rest("Mm.", 0.2, true).empty() && rest("", 0.0).empty());
+  // A breath between words is part of what was said. A long pause is not.
+  glitter::LiveSilence paused;
+  const std::vector<float> word(22050, 0.1f);
+  (void)paused.append(word.data(), word.size());
+  (void)paused.append(room.data(), 4410);
+  (void)paused.append(word.data(), word.size());
+  (void)paused.append(room.data(), room.size());
+  (void)paused.append(word.data(), word.size());
+  GLIT_CHECK(paused.heard == 3 * word.size() + 4410);
+  constexpr std::string_view line = "[softly] That hits deep. What did it sound like?";
+  GLIT_CHECK(line.substr(glitter::soft_sentence_boundary(line)) == " What did it sound like?");
+  GLIT_CHECK(glitter::soft_sentence_boundary("That hits deep. What next?") == line.npos);
+  GLIT_CHECK(glitter::soft_sentence_boundary("[softly] That hits deep... What next?") == line.npos);
+  GLIT_CHECK(glitter::soft_sentence_boundary("[softly] It costs 2.45 today?") == line.npos);
+  for (std::string_view opener : {"[softly] Oh no.", "[gently] I see.", "[concerned] Are you ok."}) {
+    const std::string question = std::string(opener) + " Was that the shelter?";
+    GLIT_CHECK(glitter::soft_sentence_boundary(question) == opener.size());
+    const std::string statement = std::string(opener) + " That takes courage,";
+    GLIT_CHECK(glitter::soft_sentence_boundary(statement) == opener.size());
+  }
+  GLIT_CHECK(glitter::soft_sentence_boundary("[softly] Was it Dr. Jones?") == line.npos);
+  GLIT_CHECK(glitter::soft_sentence_boundary("[softly] Oh no. [pause] Really?") == line.npos);
+  GLIT_CHECK(glitter::soft_sentence_boundary("[excited] Oh no. What now?") == line.npos);
+  GLIT_CHECK(glitter::segment_tail_samples(0) == 4851);
+  GLIT_CHECK(glitter::segment_tail_samples(6900) == 6900);
+  GLIT_CHECK(glitter::segment_tail_samples(44100) == 9702);
+  // What nobody waits for stands still until everybody is silent. Only what opens a scene goes on under a voice.
+  for (const bool opens : {false, true}) {
+    GLIT_CHECK(SpeechOnset::gives_way(opens, 1200, false, false, false));
+    GLIT_CHECK(SpeechOnset::gives_way(opens, 9000, true, false, false));
+    GLIT_CHECK(SpeechOnset::gives_way(opens, 9000, false, true, false));
+    GLIT_CHECK(SpeechOnset::gives_way(opens, 9000, false, true, true) == !opens);
+    GLIT_CHECK(!SpeechOnset::gives_way(opens, 9000, false, false, true));
+  }
+  SpeechOnset onset;
+  GLIT_CHECK(!onset.eligible(0, true, true));
+  onset.start(2, true);
+  GLIT_CHECK(!onset.eligible(3, true, true));  // barge-in
+  GLIT_CHECK(!onset.eligible(2, false, true)); // renderer without motion encoder
+  GLIT_CHECK(!onset.eligible(2, true, false)); // idle, staged or external PCM
+
+  std::size_t played = 0;
+  for (const auto pictures : {14u, 15u, 19u}) {
+    GLIT_CHECK(onset.eligible(2, true, true));
+    GLIT_CHECK(onset.target() == (pictures + 1) * 1764u);
+    GLIT_CHECK(onset.take(onset.target(), true, false));
+    GLIT_CHECK(onset.emit_samples() == pictures * 1764u);
+    played += onset.emit_samples();
+  }
+  GLIT_CHECK(played == 2 * 42336);
+  GLIT_CHECK(SpeechOnset::voice_alone(120, 0, true) == 12);
+  GLIT_CHECK(SpeechOnset::voice_alone(0, 23, true) == 12);   // the voice first
+  GLIT_CHECK(SpeechOnset::voice_alone(0, 24, true) == 0);
+  GLIT_CHECK(SpeechOnset::voice_alone(0, 63, false) == 12);  // nothing painted: never wait for it
+  GLIT_CHECK(SpeechOnset::voice_alone(0, 64, false) == 32);
+  GLIT_CHECK(SpeechOnset::voice_alone(96, 40, true) == 12);  // enough to show
+  GLIT_CHECK(SpeechOnset::painting_ms(12, 0, 40) < 0);
+  GLIT_CHECK(SpeechOnset::painting_ms(30, 200, 40) == 460);
+  GLIT_CHECK(SpeechOnset::painting_ms(41, 450, 650) == 40);
+  GLIT_CHECK(SpeechOnset::painting_ms(41, 600, 650) < 0);  // the long step would outlast the voice
+  GLIT_CHECK(SpeechOnset::protect_video(24, 0));
+  GLIT_CHECK(!SpeechOnset::protect_video(25, 300));
+  GLIT_CHECK(SpeechOnset::protect_video(25, 486));
+  GLIT_CHECK(!SpeechOnset::protect_video(31, 486));
+  GLIT_CHECK(SpeechOnset::protect_video(31, 560));
+  GLIT_CHECK(onset.needs_preview(2, true, 18));
+  GLIT_CHECK(!onset.needs_preview(2, true, 32));
+  GLIT_CHECK(!onset.needs_preview(3, true, 15));
+  GLIT_CHECK(!onset.eligible(2, true, true));
+  onset.start(7, true, true);
+  GLIT_CHECK(onset.target() == 22u * 1764u);
+  GLIT_CHECK(onset.take(onset.target(), true, false));
+  GLIT_CHECK(onset.emit_samples() == 21u * 1764u);
+  GLIT_CHECK(!onset.eligible(7, true, true));
+  GLIT_CHECK(onset.needs_preview(7, true, 21));
+  onset.start(4, false);
+  GLIT_CHECK(!onset.eligible(4, true, true));
+  GLIT_CHECK(!onset.needs_preview(4, true, 0));
+  onset.start(5, true);
+  GLIT_CHECK(!onset.take(432, false, false));  // short final line
+  GLIT_CHECK(!onset.eligible(5, true, true));
+  onset.start(6, true);
+  GLIT_CHECK(onset.take(onset.target(), false, true)); // more text queued
+  GLIT_CHECK(!onset.take(onset.target(), false, false));
+
+  // An early drain sees 15 codes, including the next sampled frame. A
+  // subsequent full 21-code flush must deliver the other six exactly once.
+  std::size_t cursor = 15 * 2048;
+  GLIT_CHECK(glitter::unread_pcm(0, cursor) == 0);
+  const auto tail = glitter::unread_pcm(21 * 2048, cursor);
+  GLIT_CHECK(tail == 6 * 2048);
+  cursor += tail;
+  GLIT_CHECK(glitter::unread_pcm(21 * 2048, cursor) == 0);
+  GLIT_CHECK(glitter::unread_pcm(42 * 2048, cursor) == 21 * 2048);
+}
+
+void a_face_keeps_its_colour(const std::array<int, 3>& skin, int drift, int near,
+                             const std::array<int, 3>& wall = {60, 120, 70}, int half = 32) {
+  // A face in front of a wall, in a render that turns the skin ever more yellow.
+  constexpr int w = 128, h = 128, count = 12;
+  std::vector<std::uint8_t> portrait(w * h * 3);
+  const auto face = [half](int x, int y) { return x >= 64 - half && x < 64 + half && y >= 16 && y < 100; };
+  std::vector<std::uint8_t> clip(count * portrait.size());
+  for (int f = -1; f < count; ++f) {
+    auto* to = f < 0 ? portrait.data() : clip.data() + f * portrait.size();
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x, to += 3) {
+        const auto& c = face(x, y) ? skin : wall;
+        const int off = face(x, y) && f > 0 ? f * drift / 12 : 0;
+        to[0] = c[0], to[1] = c[1] + off / 2, to[2] = c[2] - 2 * off;
+      }
+    }
+  }
+  glitter::match_skin_tone(clip.data(), count, w, h, portrait.data());
+  for (int f = 0; f < count; ++f) {
+    const auto* at = clip.data() + f * portrait.size();
+    const auto* cheek = at + (60 * w + 64) * 3;
+    const auto* back = at + (60 * w + 8) * 3;
+    GLIT_CHECK(std::abs((cheek[0] - cheek[2]) - (skin[0] - skin[2])) <= near);
+    for (int c = 0; c < 3; ++c) GLIT_CHECK(std::abs(back[c] - wall[c]) <= 1);
+  }
+}
+
+/// A head with a face on shoulders, `size` as large as in its own picture and moved. It may hold something low,
+/// and be somewhere else: dark glasses, a hat and a coat on, the light from one side.
+std::vector<std::uint8_t> a_figure(int side, double size, double x, double y, bool holds, bool elsewhere = false) {
+  std::vector<std::uint8_t> rgb(static_cast<std::size_t>(side) * side * 3, 210);
+  for (int v = 0; v < side; ++v) {
+    for (int u = 0; u < side; ++u) {
+      const double a = ((u + .5) / side - x) / size, b = ((v + .5) / side - y) / size;
+      auto* p = &rgb[(static_cast<std::size_t>(v) * side + u) * 3];
+      const auto paint = [&](int r, int g, int bl) { p[0] = r, p[1] = g, p[2] = bl; };
+      const auto within = [&](double cx, double cy, double rx, double ry) { return std::hypot((a - cx) / rx, (b - cy) / ry) < 1; };
+      if (elsewhere) paint(20 + v / 4, 60 + 40 * (u / 16 % 2), 30);
+      if (b > .72 - .25 * std::exp(-20 * (a - .5) * (a - .5))) elsewhere ? paint(150, 20, 30) : paint(240, 235, 230);
+      if (within(.5, .36, .2, .25)) paint(30, 170, 200);
+      if (within(.5, .42, .13, .19)) paint(220, 170, 140);
+      for (const double eye : {.44, .56}) {
+        if (within(eye, .40, .025, .015)) paint(20, 20, 20);
+        if (within(eye, .365, .03, .006)) paint(90, 60, 40);
+        if (elsewhere && within(eye, .40, .055, .035)) paint(10, 10, 15);
+      }
+      if (within(.505, .47, .015, .02)) paint(190, 130, 105);
+      if (within(.5, .53, .05, .012)) paint(180, 70, 80);
+      if (elsewhere && b > .1 && b < .27 && a > .3 && a < .7) paint(120, 120, 125);
+      if (elsewhere) for (int c = 0; c < 3; ++c) p[c] = static_cast<std::uint8_t>(p[c] * (.45 + .5 * u / side));
+      if (holds && b > .7 && b < .8 && a > .1 && a < .9) paint(120, 60, 20);
+    }
+  }
+  return rgb;
+}
+
+static void test_a_painting_is_cut_to_the_size_of_the_figure() {
+  constexpr int kSide = 256;
+  const auto home = a_figure(kSide, 1, 0, 0, false);
+  const auto cut = [&](const std::vector<std::uint8_t>& painting) {
+    return glitter::same_size(home.data(), kSide, kSide, painting.data(), kSide, kSide, 3);
+  };
+  const auto same = cut(home);
+  GLIT_CHECK(same.size == 1 && same.x == 0 && same.y == 0);
+  const auto held = cut(a_figure(kSide, 1, 0, 0, true));
+  GLIT_CHECK(held.size == 1);
+  for (const auto& [size, x, y] : {std::array{.8, .1, .05}, std::array{.62, .2, .02}, std::array{.93, .02, .06}}) {
+    const auto wide = a_figure(kSide, size, x, y, true);
+    const auto part = cut(wide);
+    GLIT_CHECK(std::abs(part.size - size) < .02 && std::abs(part.x - x) < .02 && std::abs(part.y - y) < .02);
+    // What is cut out is the figure at home again, above what it holds.
+    const auto near = glitter::enlarged(wide.data(), kSide, kSide, 3, part);
+    double off = 0, was = 0;
+    for (std::size_t i = 0; i < home.size() / 2; ++i) {
+      off += std::abs(near[i] - home[i]);
+      was += std::abs(wide[i] - home[i]);
+    }
+    GLIT_CHECK(near.size() == home.size() && off < was / 3);
+  }
+}
+
+static void test_a_face_is_found_wherever_the_dream_put_it() {
+  constexpr int kSide = 256;
+  const auto home = a_figure(kSide, 1, 0, 0, false);
+  const auto found = [&](const std::vector<std::uint8_t>& painting) {
+    return glitter::same_face(home.data(), kSide, kSide, painting.data(), kSide, kSide, 3);
+  };
+  for (const auto& [size, x, y] : {std::array{1., 0., 0.}, std::array{.8, .1, .05}, std::array{.62, .3, .1}, std::array{.46, .2, .02}}) {
+    for (const bool elsewhere : {false, true}) {
+      const auto part = found(a_figure(kSide, size, x, y, false, elsewhere));
+      GLIT_CHECK(std::abs(part.size - size) < .04 && std::abs(part.x - x) < .03 && std::abs(part.y - y) < .03);
+    }
+  }
+  // What is cut stays inside the painting, however close to its edge the head is.
+  const auto high = found(a_figure(kSide, .6, .5, -.05, false));
+  GLIT_CHECK(high.y == 0 && high.x + high.size <= 1 && std::abs(high.size - .6) < .04);
+  // A head that is larger than at home, or that is nowhere, leaves the painting whole.
+  GLIT_CHECK(found(a_figure(kSide, 1.08, -.04, -.04, false)).size == 1);
+  GLIT_CHECK(found(std::vector<std::uint8_t>(home.size(), 90)).size == 1);
+}
+
+/// A head with hair, eyes and a mouth, in front of a wall that is lighter on one side.
+std::vector<std::uint8_t> a_head_at(float cx, float cy, float light) {
+  constexpr int n = glitter::WayBetween::kSide;
+  std::vector<std::uint8_t> rgb(static_cast<std::size_t>(n) * n * 3);
+  const auto in = [&](float x, float y, float dx, float dy, float rx, float ry) {
+    const float u = (x - cx - dx) / rx, v = (y - cy - dy) / ry;
+    return std::clamp(8.0f * (1.0f - u * u - v * v), 0.0f, 1.0f);
+  };
+  for (int y = 0; y < n; ++y)
+    for (int x = 0; x < n; ++x) {
+      float c[3]{190.0f + x * 0.05f, 195.0f + x * 0.05f, 200.0f};
+      const auto paint = [&](float a, float r, float g, float b) {
+        c[0] += a * (r - c[0]), c[1] += a * (g - c[1]), c[2] += a * (b - c[2]);
+      };
+      paint(in(x, y, 0, -20, 130, 160), 40, 150, 170);
+      paint(in(x, y, 0, 0, 90, 120), 215, 160, 130);
+      for (const int side : {-40, 40}) paint(in(x, y, side, -20, 16, 9), 40, 25, 20);
+      paint(in(x, y, 0, 60, 34, 10), 170, 60, 70);
+      for (int i = 0; i < 3; ++i) rgb[(y * n + x) * 3 + i] = static_cast<std::uint8_t>(c[i] * light);
+    }
+  return rgb;
+}
+
+double off_by(const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+  double sum = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) sum += std::abs(int{a[i]} - int{b[i]});
+  return sum / static_cast<double>(a.size());
+}
+
+void test_somebody_moves_from_one_picture_to_another() {
+  for (const float light : {1.0f, 0.2f}) {  // and in a dark room
+    const auto from = a_head_at(230, 270, light), to = a_head_at(275, 245, light);
+    const glitter::WayBetween way(from.data(), to.data());
+    std::vector<std::uint8_t> half(from.size()), both(from.size());
+    way.at(0.0f, half.data());
+    GLIT_CHECK(off_by(half, from) < 0.01);
+    way.at(1.0f, half.data());
+    GLIT_CHECK(off_by(half, to) < 0.01);
+    // Half way there is one head between the two, and not both of them.
+    way.at(0.5f, half.data());
+    for (std::size_t i = 0; i < both.size(); ++i) both[i] = static_cast<std::uint8_t>((from[i] + to[i]) / 2);
+    const auto between = a_head_at(252.5f, 257.5f, light);
+    GLIT_CHECK(off_by(half, between) < 0.2 * off_by(both, between));
+
+    const auto pictures = way.pictures(24, 2);
+    const auto at = [&](int i) {
+      const auto p = pictures.begin() + static_cast<std::ptrdiff_t>(i * from.size());
+      return std::vector<std::uint8_t>(p, p + static_cast<std::ptrdiff_t>(from.size()));
+    };
+    GLIT_CHECK(pictures.size() == 24 * from.size());
+    GLIT_CHECK(at(21) == to && at(23) == to);  // she is there before the end
+    // She starts and stops softly.
+    GLIT_CHECK(off_by(from, at(0)) < 0.2 * off_by(at(10), at(11)) && off_by(at(20), at(21)) < 0.2 * off_by(at(10), at(11)));
+
+    // Worked out ahead they are the same ones, and those of another way are not taken for it.
+    glitter::WayAhead ahead;
+    GLIT_CHECK(ahead.take(from.data(), to.data(), 24, 2) == pictures);
+    ahead.begin(from, to, 24, 2);
+    GLIT_CHECK(ahead.take(from.data(), to.data(), 24, 2) == pictures);
+    ahead.begin(to, from, 24, 2);
+    GLIT_CHECK(ahead.take(from.data(), to.data(), 24, 2) == pictures);
+    // Who wants more of them than were begun gets those there are, and she is there by then.
+    ahead.begin(from, to, 16, 2);
+    GLIT_CHECK(ahead.take(from.data(), to.data(), 24, 2) == way.pictures(16, 2));
+  }
+}
+
+void test_a_film_goes_through_its_pose_to_home() {
+  using Picture = glitter::FilmLead::Picture;
+  const auto is = [](glitter::FilmLead lead, int frame, Picture picture) { return lead.frame == frame && lead.picture == picture; };
+  // A gesture is one pass, led by two pictures at once: the pose, and after it the portrait, with enough between them for
+  // the hands to go down. With less they are simply gone. Of what takes more than a pass each part has one.
+  const glitter::FilmPlan film{.frames = 72, .pass = 73, .pose_frame = 40, .home_frame = 64, .ends_home = true};
+  GLIT_CHECK(is(film.lead(0, 0), 40, Picture::Pose) && film.home(0) == 64);
+  const glitter::FilmPlan parts{.frames = 144, .pass = 73, .pose_frame = 40, .home_frame = 64, .ends_home = true};
+  GLIT_CHECK(is(parts.lead(0, 0), 40, Picture::Pose) && parts.home(0) == -1);
+  GLIT_CHECK(is(parts.lead(64, 73), 80, Picture::Pose) && is(parts.lead(128, 137), 15, Picture::Portrait));
+  GLIT_CHECK((glitter::FilmPlan{.frames = 72, .pass = 73, .home_frame = 64, .ends_home = true}.home(0) == -1));
+  GLIT_CHECK(is(glitter::FilmPlan{.frames = 48, .pass = 49, .ends_home = true}.lead(0, 0), 47, Picture::Portrait));
+  GLIT_CHECK(is(glitter::FilmPlan{.frames = 48, .pass = 49}.lead(0, 0), -1, Picture::None));
+
+  // What she rests on is followed by another such film. It is made in two passes, each of them whole, and the portrait
+  // both start from is the picture after its last.
+  const glitter::FilmPlan rest{.frames = 168, .pass = 89, .pose_frame = 40, .ends_home = true, .rests = true};
+  GLIT_CHECK(is(rest.lead(0, 0), 40, Picture::Pose) && rest.home(0) == -1);
+  GLIT_CHECK(is(rest.lead(80, 89), 88, Picture::Home));
+
+  // With 49 of 144 frames made 48 can be played, and then none until there are more. All of a whole one can.
+  GLIT_CHECK(glitter::film_ready(49, 144, 24, 24) == 24 && glitter::film_ready(49, 144, 48, 24) == 0);
+  GLIT_CHECK(glitter::film_ready(89, 144, 72, 24) == 15 && glitter::film_ready(144, 144, 120, 24) == 24);
+  GLIT_CHECK(glitter::film_ready(100, 100, 96, 24) == 4 && glitter::film_ready(48, 144, 60, 24) == 0);
+}
+
+void test_a_face_keeps_its_colour() {
+  a_face_keeps_its_colour({200, 150, 125}, 12, 8);
+  a_face_keeps_its_colour({44, 27, 20}, 4, 2);     // dark skin in a dim room
+  a_face_keeps_its_colour({95, 140, 215}, 12, 8);  // a cartoon can be blue
+  a_face_keeps_its_colour({132, 85, 55}, -8, 8, {145, 131, 114}, 14);  // and a wall nearly as warm as skin
+}
+
+void test_a_worn_block_is_pulled_towards_its_portrait() {
+  constexpr int kChannels = 2, kSteps = 5, kCells = 4;
+  const auto at = [](int c, int f, int i) { return (c * kSteps + f) * kCells + i; };
+  std::vector<std::uint16_t> portrait(kChannels * kSteps * kCells), block(portrait.size());
+  for (int c = 0; c < kChannels; ++c)
+    for (int f = 0; f < kSteps; ++f)
+      for (int i = 0; i < kCells; ++i) {
+        const float v = i % 2 ? 1.0f : -1.0f;  // mean 0, spread 1
+        portrait[at(c, f, i)] = glitter::to_bf16(v);
+        block[at(c, f, i)] = glitter::to_bf16(c ? v : 4.0f * v + 2.0f);  // the first channel is worn
+      }
+  auto out = block;
+  glitter::pull_to_portrait(out.data(), portrait.data(), kChannels, kSteps, kCells, 2);
+  for (int f = 0; f < kSteps; ++f)
+    for (int i = 0; i < kCells; ++i) {
+      GLIT_CHECK(out[at(1, f, i)] == block[at(1, f, i)]);  // nothing worn, nothing changed
+      // What was already on screen stays. The rest goes half the way: mean 2 to 1, spread 4 to 2.
+      const float want = f < 2 ? glitter::from_bf16(block[at(0, f, i)]) : (i % 2 ? 3.0f : -1.0f);
+      GLIT_CHECK(std::abs(glitter::from_bf16(out[at(0, f, i)]) - want) < 0.02f);
+    }
+  // A channel without any detail has nothing to stretch.
+  std::fill(out.begin(), out.end(), glitter::to_bf16(3.0f));
+  glitter::pull_to_portrait(out.data(), portrait.data(), kChannels, kSteps, kCells, 2);
+  for (const auto v : out) GLIT_CHECK(std::isfinite(glitter::from_bf16(v)) && std::abs(glitter::from_bf16(v)) <= 3.0f);
+}
+
+void test_a_new_block_takes_over_the_tones_on_screen() {
+  constexpr int kW = 128, kH = 96, kFrames = 24;
+  constexpr std::size_t kFrame = kW * kH * 3;
+  // A bright bar that moves one pixel per picture. The new pictures are redder on the left.
+  const auto paint = [&](std::uint8_t* out, int f, int red) {
+    for (int y = 0; y < kH; ++y)
+      for (int x = 0; x < kW; ++x)
+        for (int c = 0; c < 3; ++c) {
+          const bool bar = x >= 60 + f && x < 90 + f;
+          out[(y * kW + x) * 3 + c] = static_cast<std::uint8_t>((bar ? 180 : 80) + (c == 0 && x < kW / 2 ? red : 0));
+        }
+  };
+  const auto next = [&](int red) {
+    std::vector<std::uint8_t> v(kFrames * kFrame);
+    for (int f = 0; f < kFrames; ++f) paint(v.data() + f * kFrame, f + 1, red);
+    return v;
+  };
+  std::vector<std::uint8_t> last(kFrame);
+  paint(last.data(), 0, 0);
+  const auto plain = next(0);
+  auto same = plain;
+  glitter::carry_tones(last.data(), same.data(), kFrames, kW, kH);
+  for (std::size_t i = 0; i < same.size(); ++i) GLIT_CHECK(std::abs(same[i] - plain[i]) <= 1);  // moving is not a tone
+
+  const auto redder = next(8);
+  auto eased = redder;
+  glitter::carry_tones(last.data(), eased.data(), kFrames, kW, kH);
+  const std::size_t left = (40 * kW + 8) * 3;
+  GLIT_CHECK(std::abs(eased[left] - last[left]) <= 1);  // it starts from what is on screen
+  for (int f = 1; f < kFrames; ++f) GLIT_CHECK(eased[f * kFrame + left] >= eased[(f - 1) * kFrame + left]);
+  // The next block starts from the last nine pictures, so those are as they were made.
+  GLIT_CHECK(std::equal(eased.begin() + (kFrames - 9) * kFrame, eased.end(), redder.begin() + (kFrames - 9) * kFrame));
+
+  std::fill(last.begin(), last.end(), std::uint8_t{250});  // another picture altogether
+  auto cut = plain;
+  glitter::carry_tones(last.data(), cut.data(), kFrames, kW, kH);
+  for (std::size_t i = 0; i < cut.size(); ++i) GLIT_CHECK(cut[i] - plain[i] <= 12);
+}
 
 void test_clip_tone_follows_the_portrait() {
   // A portrait of flat patches at many levels, with one patch of texture.
@@ -105,8 +713,33 @@ void test_accents_come_sooner_when_the_moment_is_lively() {
   GLIT_CHECK(glitter::accent_pace(-1.0) == glitter::accent_pace(0.0));
 }
 
+void test_idle_activity() {
+  using glitter::idle_accent;
+  GLIT_CHECK(idle_accent({{30, 6}, {36, 6}, {50, 7}, {88, 11}}) == 3);
+  GLIT_CHECK(idle_accent({{90, 9}, {38, 6}, {41, 6}}) == 0);
+  GLIT_CHECK(idle_accent({{84, 16}, {38, 6}, {41, 6}}) == 3);  // long gentle take
+  GLIT_CHECK(idle_accent({{31, 6}, {34, 6}, {39, 6}}) == 3);
+  GLIT_CHECK(idle_accent({{30, 6}, {95, 6}}) == 2);
+  GLIT_CHECK(idle_accent({{0, 6}, {0, 6}, {55, 6}}) == 3);  // sole moving take
+  GLIT_CHECK(idle_accent({{30, 6}, {}, {55, 6}}) == 3);
+  std::vector<std::uint8_t> frames(24 * 32 * 32 * 3, 120);
+  glitter::IdleActivity motion;
+  motion.observe(frames.data(), 32, 32, 24);
+  GLIT_CHECK(motion.travel == 0);
+  std::fill_n(frames.begin() + 6 * 32 * 32 * 3, 6 * 32 * 32 * 3, 150);
+  motion.observe(frames.data(), 32, 32, 24);
+  GLIT_CHECK(motion.blocks == 2 && motion.travel == 20);
+}
+
 void test_rest_clips_come_in_a_shuffled_order() {
   const std::vector<std::string> pool{"a", "b", "c", "d"};
+  glitter::RecentIdles recent;
+  recent.record("accent");
+  recent.record("base-a");
+  recent.record("base-b");
+  GLIT_CHECK(recent.contains("accent"));
+  recent.record("base-c");
+  GLIT_CHECK(!recent.contains("accent"));
   glitter::ClipBag bag;
   std::uint64_t rng = 0;
   std::vector<std::string> played;
@@ -258,6 +891,14 @@ void test_tensor_bus() {
                                  sizeof(buf), 0, false});
   const auto* v2 = bus.latest("scorer/mood");
   GLIT_CHECK(v2 && v2->seq == 2);
+
+  // Hearing uses its topic while others are added and replaced on another thread.
+  std::thread other([&] {
+    for (int i = 0; i < 2000; ++i)
+      bus.publish(glitter::BusTensor{"topic/" + std::to_string(i % 50), glitter::DType::F32, 1, {4, 0, 0, 0}, buf, sizeof(buf), 0, false});
+  });
+  for (int i = 0; i < 2000; ++i) GLIT_CHECK(bus.latest("scorer/mood") == v2 && v2->ptr == buf);
+  other.join();
 }
 
 // --- 5-Model GB10 Entity Presence Scheduler Simulation ---
@@ -658,8 +1299,13 @@ void test_qwen_embedding_sparkle_command(const char* argv0) {
 
   glitter::SparkleHost host;
   host.add_default_search_dirs(argv0);
+  // The CUDA embedding plugin uploads its tensors using cudaMemcpyHostToDevice.
+  // A host-only arena is valid only in the CPU build.
+#if GLITTER_HAS_CUDA
+  GLIT_CHECK(host.init_device(0, &err));
+#endif
   GLIT_CHECK(host.init_arenas(4ull * 1024ull * 1024ull, 16, 65536, 1024 * 1024,
-                              glitter::MemKind::HostAligned, &err));
+                              host.cuda().ready() ? glitter::MemKind::Device : glitter::MemKind::HostAligned, &err));
   glitter::ModelId id = glitter::kInvalidModelId;
   GLIT_CHECK(host.load_sparkle(pack, &id, &err));
   GLIT_CHECK(id != glitter::kInvalidModelId);
@@ -685,7 +1331,285 @@ void test_json_unicode_escapes() {
   GLIT_CHECK(out == "62\xC2\xB0" "F \xE2\x80\x94 don\xE2\x80\x99t blink \xF0\x9F\x91\x8B");
 }
 
+void test_a_reply_answers_a_question_between_two_words() {
+  using namespace std::chrono_literals;
+  using Outcome = glitter::Aside::Outcome;
+  const auto soon = [] { return std::chrono::steady_clock::now() + 2s; };
+  glitter::Aside aside;
+  std::string got, err;
+  // Nobody writes: say so at once, and let the asker find another way.
+  GLIT_CHECK(aside.ask("a", &got, &err, soon()) == Outcome::kUnheard && got.empty());
+
+  std::atomic<bool> writing{true}, resting{false};
+  const auto writer_id = [&] { return std::this_thread::get_id(); };
+  std::thread::id answered_by;
+  std::thread writer([&] {
+    glitter::Aside::Writer reply(aside, [&](std::string_view q, std::string& a, std::string* e) {
+      answered_by = writer_id();
+      if (q == "bad") {
+        *e = "no such question";
+        return false;
+      }
+      a = "answer to " + std::string(q);
+      return true;
+    });
+    while (writing.load()) {
+      if (!resting.load() && aside.waiting()) aside.answer();
+      std::this_thread::sleep_for(1ms);
+    }
+  });
+  const auto id = writer.get_id();
+  while (aside.ask("on or stop?", &got, &err, soon()) == Outcome::kUnheard) std::this_thread::sleep_for(1ms);
+  GLIT_CHECK(got == "answer to on or stop?" && answered_by == id && !aside.waiting());
+  GLIT_CHECK(aside.ask("bad", &got, &err, soon()) == Outcome::kFailed && err == "no such question");
+
+  // A word that takes too long: the question is taken back, and nobody answers it later.
+  resting = true;
+  got.clear();
+  GLIT_CHECK(aside.ask("late", &got, &err, std::chrono::steady_clock::now() + 5ms) == Outcome::kUnheard);
+  resting = false;
+  std::this_thread::sleep_for(5ms);
+  GLIT_CHECK(got.empty() && !aside.waiting());
+  GLIT_CHECK(aside.ask("next", &got, &err, soon()) == Outcome::kAnswered && got == "answer to next");
+
+  // The reply ends while a question waits.
+  resting = true;
+  std::thread end([&] {
+    while (!aside.waiting()) std::this_thread::sleep_for(1ms);
+    writing = false;
+  });
+  const auto before = std::chrono::steady_clock::now();
+  GLIT_CHECK(aside.ask("too late", &got, &err, soon()) == Outcome::kUnheard);
+  GLIT_CHECK(std::chrono::steady_clock::now() - before < 1s);
+  end.join();
+  writer.join();
+}
+
+void test_a_line_keeps_the_chip_between_its_steps() {
+  glitter::PriorityGpuLock lock;
+  std::atomic<int> order{0};
+  int llm_came = 0, block_came = 0;
+  std::thread llm, block;
+  {
+    glitter::PriorityGpuLock::NextStep next(lock);
+    glitter::RtGpuGuard prefill(lock);
+    llm = std::thread([&] {
+      glitter::FgLlmGpuGuard words(lock);
+      llm_came = ++order;
+    });
+    while (!lock.has_fg_llm_waiter()) std::this_thread::yield();
+    next.follows();
+    block = std::thread([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      { glitter::RtGpuGuard picture(lock); }  // another one does not end the wait
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      glitter::RtGpuGuard voice(lock);
+      lock.step_taken();
+      block_came = ++order;
+    });
+  }
+  llm.join();
+  block.join();
+  GLIT_CHECK(block_came == 1 && llm_came == 2 && !lock.has_rt_waiter());
+  // Hearing gets in between two frames of a voice. The mind does not follow it in.
+  std::thread hearing;
+  bool resumed = false, heard_first = false;
+  llm_came = 0;
+  {
+    glitter::RtGpuGuard voice(lock);
+    llm = std::thread([&] {
+      glitter::FgLlmGpuGuard words(lock);
+      llm_came = resumed ? 2 : 1;
+    });
+    hearing = std::thread([&] { glitter::RtGpuGuard ears(lock); heard_first = !resumed; });
+    while (!lock.has_fg_llm_waiter() || !lock.has_rt_waiter()) std::this_thread::yield();
+    voice.yield_briefly();
+    resumed = true;
+  }
+  llm.join();
+  hearing.join();
+  GLIT_CHECK(heard_first && llm_came == 2 && !lock.has_rt_waiter());
+  // A picture nobody waits for stands aside until the voice is made, whoever else comes and goes.
+  std::atomic<bool> made{false};
+  bool voice_first = false;
+  std::thread line;
+  {
+    glitter::RtGpuGuard picture(lock);
+    line = std::thread([&] {
+      for (int step = 0; step < 3; ++step) {
+        glitter::RtGpuGuard voice(lock);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      made = true;
+      lock.wake_waiters();
+    });
+    lock.lend_rt(5000, [&] { return made.load(); });
+    voice_first = made;
+  }
+  line.join();
+  GLIT_CHECK(voice_first && !lock.has_rt_waiter());
+  // It never came. The lane is free again soon.
+  const auto start = std::chrono::steady_clock::now();
+  {
+    glitter::PriorityGpuLock::NextStep next(lock);
+    glitter::RtGpuGuard prefill(lock);
+    next.follows();
+  }
+  GLIT_CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) && lock.try_lock_bg_immediate());
+  lock.unlock_bg();
+}
+
 void test_priority_gpu_lock_exclusivity() {
+  {
+    glitter::PriorityGpuLock lock;
+    std::thread stt;
+    std::atomic<bool> transcribed{false};
+    {
+      glitter::RtGpuGuard video(lock);
+      const bool uncontended = lock.yield_rt_if_waiting();
+      GLIT_CHECK(!uncontended);
+      stt = std::thread([&] {
+        glitter::RtGpuGuard audio(lock);
+        transcribed.store(true);
+      });
+      // Admission is cooperative. The waiter count can be visible just
+      // before the other thread acquires the condition variable mutex.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      bool yielded = false;
+      while (!transcribed.load() && std::chrono::steady_clock::now() < deadline) {
+        yielded |= lock.yield_rt_if_waiting();
+        std::this_thread::yield();
+      }
+      GLIT_CHECK(yielded && transcribed.load());
+    }
+    stt.join();
+  }
+  {
+    glitter::PriorityGpuLock lock;
+    using clock = std::chrono::steady_clock;
+    lock.lock_rt();
+    std::thread score([&] {
+      GLIT_CHECK(!lock.try_lock_fg_llm_until(clock::now() + std::chrono::milliseconds(5)));
+    });
+    score.join();
+    GLIT_CHECK(!lock.has_fg_llm_active_or_waiting());
+    lock.unlock_rt();
+    GLIT_CHECK(!lock.try_lock_fg_llm_until(clock::now()));
+    GLIT_CHECK(lock.try_lock_fg_llm_until(clock::now() + std::chrono::seconds(1)));
+    GLIT_CHECK(lock.has_fg_llm_active_or_waiting());
+    lock.unlock_fg_llm();
+    GLIT_CHECK(lock.try_lock_bg_immediate());
+    lock.unlock_bg();
+  }
+
+  {
+    glitter::PriorityGpuLock lock;
+    using clock = std::chrono::steady_clock;
+    const auto timeout = clock::now() + std::chrono::seconds(2);
+    std::atomic<bool> voted{false};
+    lock.lock_rt();
+    std::thread preview([&] {
+      lock.lock_fg_llm();
+      GLIT_CHECK(voted.load());
+      lock.unlock_fg_llm();
+    });
+    std::thread vote([&] {
+      GLIT_CHECK(lock.try_lock_fg_llm_until(timeout));
+      voted = true;
+      lock.unlock_fg_llm();
+    });
+    while (lock.foreground_queue_depth() < 2 && clock::now() < timeout)
+      std::this_thread::yield();
+    GLIT_CHECK(lock.foreground_queue_depth() == 2);
+    lock.unlock_rt();
+    vote.join();
+    preview.join();
+    GLIT_CHECK(!lock.has_fg_llm_active_or_waiting());
+  }
+
+  // An urgent score over speech: the voice and picture work makes room at the edge of a slice, for the reply
+  // that owns the lane, or for the score itself when nobody does.
+  for (const bool writing : {true, false}) {
+    glitter::PriorityGpuLock lock;
+    using clock = std::chrono::steady_clock;
+    const auto timeout = clock::now() + std::chrono::seconds(2);
+    std::atomic<bool> speaking{true}, spoken{false}, resting{false}, wrote{false}, scored{false};
+    std::thread reply;
+    if (writing) {
+      reply = std::thread([&] {
+        lock.lock_fg_llm();
+        resting = true;
+        while (!spoken.load()) (void)lock.yield_bg_if_rt_waiting([] {});  // gives way, and comes back for the score
+        wrote = true;
+        while (!scored.load() && clock::now() < timeout) std::this_thread::yield();
+        lock.unlock_fg_llm();
+      });
+      while (!resting.load()) std::this_thread::yield();
+    }
+    std::thread speech([&] {
+      lock.lock_rt();
+      spoken = true;
+      while (speaking.load() && clock::now() < timeout) {
+        (void)lock.yield_rt_if_waiting();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+      lock.unlock_rt();
+    });
+    while (!spoken.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    GLIT_CHECK(!wrote.load());
+    GLIT_CHECK(!lock.try_lock_fg_llm_until(clock::now() + std::chrono::milliseconds(10)));
+    {
+      glitter::PriorityGpuLock::UrgentScore urgent(lock);
+      if (writing) {
+        while (!wrote.load() && clock::now() < timeout) std::this_thread::yield();
+        GLIT_CHECK(wrote.load());
+        // The scratch space is the reply's as long as it is being written.
+        GLIT_CHECK(!lock.try_lock_fg_llm_until(clock::now() + std::chrono::milliseconds(10), true));
+      } else {
+        GLIT_CHECK(lock.try_lock_fg_llm_until(timeout, true));
+        lock.unlock_fg_llm();
+      }
+      scored = true;
+    }
+    GLIT_CHECK(clock::now() < timeout);
+    speaking = false;
+    speech.join();
+    if (reply.joinable()) reply.join();
+    GLIT_CHECK(!lock.has_rt_waiter() && !lock.has_fg_llm_active_or_waiting() && lock.try_lock_bg_immediate());
+    lock.unlock_bg();
+  }
+
+  // Who never gives the GPU back is noticed: only a time without any break counts, and no loading of models.
+  {
+    using namespace std::chrono_literals;
+    glitter::PriorityGpuLock lock;
+    const auto some_time = [] { std::this_thread::sleep_for(30ms); };
+    some_time();
+    GLIT_CHECK(lock.held_for() == 0ms);
+    lock.lock_fg_llm();
+    some_time();
+    GLIT_CHECK(lock.held_for() >= 30ms);
+    lock.unlock_fg_llm();
+    GLIT_CHECK(lock.held_for() == 0ms);
+    lock.lock_rt();
+    some_time();
+    lock.yield_rt_briefly();
+    GLIT_CHECK(lock.held_for() < 30ms);
+    lock.unlock_rt();
+    lock.gpu_answered();
+    GLIT_CHECK(lock.held_for() == 0ms);
+    lock.lock_rt();
+    some_time();
+    lock.gpu_answered();
+    GLIT_CHECK(lock.held_for() < 30ms);
+    lock.unlock_rt();
+    lock.lock_exclusive();
+    some_time();
+    GLIT_CHECK(lock.held_for() == 0ms);
+    lock.unlock_exclusive();
+  }
+
   // 1. Exact reproduction of the BG + RT-yield + FG arrival race:
   //    While BG yields physical GPU access to Hard-RT, FG MUST wait until BG
   //    resumes, observes `is_bg_preempted()`, and completely unwinds `unlock_bg()`.
@@ -1391,6 +2315,61 @@ void test_display_carveout_and_ephemeral_nvme_swap() {
   GLIT_CHECK(host.dynamic_swap_stats().total_swap_outs == 1);
 }
 
+void test_adaptive_portrait_cuts() {
+  using namespace glitter::studio;
+  for (const bool accent : {false, true}) {
+    for (const int rest : {80, 120, 152}) {
+      const int n = accent ? 185 : 249;
+      constexpr int side = 32, fb = side * side * 3;
+      std::vector<std::uint8_t> frames(n * fb, 140);
+      // A single-frame crossing at 64 is identical to home but still in motion.
+      for (int t = 0; t < n; ++t) {
+        if (t == 0 || t == 64 || std::abs(t - rest) < 7)
+          std::fill_n(frames.data() + t * fb, fb, 80);
+      }
+      const auto cuts = rank_cuts(frames, side, side, accent);
+      GLIT_CHECK(cuts.size() == 2);
+      GLIT_CHECK(cuts[0].keep == rest + 1);
+      GLIT_CHECK(std::abs(cuts[1].keep - cuts[0].keep) >= 24);
+      for (const auto c : cuts) {
+        GLIT_CHECK((c.keep - 1) % 8 == 0 && c.keep + 8 <= n);
+        GLIT_CHECK((c.keep + c.bridge) % 24 == 0);
+        GLIT_CHECK(c.bridge >= (accent ? 47 : 71) && c.bridge <= (accent ? 63 : 87));
+      }
+    }
+  }
+  GLIT_CHECK(rank_cuts({}, 32, 32, false).empty());
+  for (int bridge : {47, 55, 63, 71, 79, 87}) {
+    GLIT_CHECK(landing_index(bridge, 0) == bridge - 1);
+    GLIT_CHECK(landing_index(bridge, 10) == bridge - 12);
+  }
+}
+
+void test_a_picture_is_finished_in_pieces_that_fit_together() {
+  for (const int whole : {16, 24, 25, 40, 64, 96}) {
+    const auto tiles = glitter::tiles_along(whole, 16, 4);
+    GLIT_CHECK(tiles.front().keep_from == 0 && tiles.back().keep_to == whole);
+    GLIT_CHECK((tiles.size() == 1) == (whole <= 24));
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+      const auto& t = tiles[i];
+      GLIT_CHECK(t.from >= 0 && t.to <= whole && t.to - t.from <= 24 && t.to - t.from >= 16);
+      GLIT_CHECK(t.from == std::max(0, t.keep_from - 4) && t.to == std::min(whole, t.keep_to + 4));
+      GLIT_CHECK(i == 0 || t.keep_from == tiles[i - 1].keep_to);
+    }
+    // At every point of the finished picture they add up to exactly one, and only what a piece has made counts.
+    for (int at = 0; at < whole * 16; ++at) {
+      float sum = 0;
+      for (const auto& small : tiles) {
+        const auto t = small.scaled(16);
+        const float w = t.weight(at, whole * 16, 16);
+        GLIT_CHECK(w == 0.0f || (at >= t.from && at < t.to));
+        sum += w;
+      }
+      GLIT_CHECK(std::fabs(sum - 1.0f) < 1e-5f);
+    }
+  }
+}
+
 void test_qwen_image_and_ltx23_discovery(const char* argv0) {
   namespace fs = std::filesystem;
   glitter::SparkleHost host;
@@ -1486,6 +2465,7 @@ void test_bg_yield_preemption_for_rt() {
     if (ctx->first->yield_bg_if_rt_waiting([]() noexcept {})) {
       ctx->second->fetch_add(1, std::memory_order_relaxed);
     }
+    return true;
   };
   std::pair<glitter::PriorityGpuLock*, std::atomic<int>*> yctx{&lock, &yield_count};
   glitter::GpuYieldHook hook{yield_fn, &yctx};
@@ -1517,6 +2497,58 @@ void test_bg_yield_preemption_for_rt() {
   GLIT_CHECK(bg_slices_done.load() == 12);
   GLIT_CHECK(yield_count.load() >= 1);
   GLIT_CHECK(rt_ran_before_bg_done.load());
+}
+
+void test_a_workspace_that_is_large_enough_stays() {
+  glitter::MemorySlab slab;
+  GLIT_CHECK(slab.at_least(8192, glitter::MemKind::HostAligned));
+  const auto* place = slab.data();
+  slab.data()[8191] = std::byte{7};
+  GLIT_CHECK(slab.at_least(4096, glitter::MemKind::HostAligned) && slab.at_least(8192, glitter::MemKind::HostAligned));
+  GLIT_CHECK(slab.data() == place && slab.data()[8191] == std::byte{7} && slab.size_bytes() >= 8192);
+  GLIT_CHECK(slab.at_least(1 << 20, glitter::MemKind::HostAligned) && slab.size_bytes() >= 1 << 20);
+}
+
+void test_media_sees_that_other_media_waits() {
+  glitter::PriorityGpuLock lock;
+  std::thread other;
+  {
+    glitter::BgMediaGpuGuard film(lock);
+    GLIT_CHECK(!lock.has_media_waiting());
+    other = std::thread([&] { glitter::BgMediaGpuGuard picture(lock); });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!lock.has_media_waiting() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    GLIT_CHECK(lock.has_media_waiting());
+  }
+  other.join();
+  GLIT_CHECK(!lock.has_media_waiting());
+}
+
+void test_a_thought_uses_the_time_while_media_stands_still() {
+  glitter::PriorityGpuLock lock;
+  std::atomic<bool> thinking{false}, thought{false};
+  std::thread mind;
+  {
+    glitter::BgMediaGpuGuard film(lock);
+    GLIT_CHECK(lock.suspend_bg_media_for_io([] {}));
+    GLIT_CHECK(!lock.try_lock_bg_immediate());  // it only reads its weights
+    lock.resume_bg_media_after_io();
+    GLIT_CHECK(lock.suspend_bg_media_for_io([] {}, true));
+    mind = std::thread([&] {
+      GLIT_CHECK(lock.try_lock_bg_cancellable(lock.bg_epoch(), [] { return false; }));
+      thinking = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      GLIT_CHECK(!lock.is_bg_preempted(lock.bg_epoch()));
+      thought = true;
+      lock.unlock_bg();
+    });
+    while (!thinking) std::this_thread::yield();
+    lock.resume_bg_media_after_io();
+    GLIT_CHECK(thought && !lock.try_lock_bg_immediate());
+  }
+  mind.join();
+  GLIT_CHECK(lock.try_lock_bg_immediate());
+  lock.unlock_bg();
 }
 
 void test_bg_media_priority_over_bg_llm() {
@@ -1567,6 +2599,80 @@ void test_bg_media_priority_over_bg_llm() {
   GLIT_CHECK(!bg_stole_lock.load());
 }
 
+// What someone waits to see is made before the LLM writes on. The voice still comes first.
+void test_awaited_media_goes_ahead_of_the_llm() {
+  for (const bool caller_speaks : {false, true}) {
+    glitter::PriorityGpuLock lock;
+    const auto nap = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    const auto slice = [&]() { nap(1); (void)lock.yield_bg_if_rt_waiting([]() noexcept {}); };
+    std::atomic<int> tokens{0};
+    std::atomic<bool> stop{false}, replied{false};
+    std::thread llm([&]() {
+      glitter::FgLlmGpuGuard g(lock);
+      while (!stop.load()) { ++tokens; slice(); }
+    });
+    while (tokens.load() < 3) nap(1);
+    std::thread reply;
+    int written = -1;
+    {
+      glitter::AwaitedMedia awaited(lock);
+      GLIT_CHECK(lock.has_awaited_media());
+      for (int part = 0; part < 2; ++part) {
+        glitter::BgMediaGpuGuard g(lock);
+        if (!part) {
+          written = tokens.load();
+          reply = std::thread([&]() { glitter::FgLlmGpuGuard r(lock); replied.store(true); });
+        }
+        std::atomic<bool> spoken{false};
+        std::thread voice([&]() { glitter::RtGpuGuard v(lock); spoken.store(true); });
+        while (!spoken.load()) slice();
+        voice.join();
+      }
+      nap(5);  // between two parts the LLM does not slip in either, nor begins another reply
+      GLIT_CHECK(tokens.load() == written && !replied.load());
+      if (caller_speaks) {
+        lock.media_can_wait();
+        GLIT_CHECK(!lock.has_awaited_media());
+        while (tokens.load() == written) nap(1);
+      }
+    }
+    while (tokens.load() == written) nap(1);
+    stop.store(true);
+    llm.join();
+    reply.join();
+    GLIT_CHECK(replied.load());
+  }
+}
+
+// Media that is halfway done waits for the LLM. Another that is awaited must not make them wait for each other.
+void test_awaited_media_does_not_lock_up_behind_other_media() {
+  glitter::PriorityGpuLock lock;
+  const auto slice = [&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    (void)lock.yield_bg_if_rt_waiting([]() noexcept {});
+  };
+  std::atomic<int> tokens{0}, slices{0};
+  std::atomic<bool> stop{false};
+  std::thread picture([&]() {
+    glitter::BgMediaGpuGuard g(lock);
+    for (; slices.load() < 20; ++slices) slice();
+  });
+  while (slices.load() < 3) std::this_thread::yield();
+  std::thread llm([&]() {
+    glitter::FgLlmGpuGuard g(lock);
+    for (; !stop.load() && tokens.load() < 40; ++tokens) slice();
+  });
+  while (tokens.load() < 3) std::this_thread::yield();
+  {
+    glitter::AwaitedMedia awaited(lock);
+    glitter::BgMediaGpuGuard g(lock);
+    GLIT_CHECK(slices.load() == 20);
+  }
+  stop.store(true);
+  picture.join();
+  llm.join();
+}
+
 // ---------------------------------------------------------------------------
 // Installing packs
 // ---------------------------------------------------------------------------
@@ -1588,6 +2694,143 @@ fs_t::path fresh_dir(const char* name) {
   fs_t::remove_all(d);
   fs_t::create_directories(d);
   return d;
+}
+
+void test_shared_home_speech_reference() {
+  const auto d = fresh_dir("shared_home");
+  const auto manifest = d / "manifest.json";
+  const auto bank_file = d / "test.safetensors";
+  // Two different portraits plus one idle. A real latent shape exercises
+  // pure_anchor's per-channel temporal slicing, not just mood resolution.
+  std::string header = "{";
+  std::string data;
+  auto add = [&](const std::string& name, bool rgb, char value) {
+    const auto start = data.size();
+    data.append(rgb ? 512 * 512 * 3 : 2 * glitter::kLatentElems, value);
+    if (start) header += ",";
+    header += "\"" + name + "\":{";
+    header += rgb ? R"("dtype":"U8","shape":[512,512,3])"
+                  : R"("dtype":"BF16","shape":[128,5,16,16])";
+    header += ",\"data_offsets\":[" + std::to_string(start) + "," +
+              std::to_string(data.size()) + "]}";
+  };
+  add("anchor.neutral", false, 1);
+  add("anchor.calm", false, 2);
+  add("color.neutral", true, 50);
+  add("color.calm", true, 120);
+  add("clip.listen", false, 3);
+  add("face.calm", false, 4);
+  header += "}";
+  while (header.size() % 8) header += ' ';
+  const std::uint64_t len = header.size();
+  write_file(bank_file, std::string(reinterpret_cast<const char*>(&len), 8) + header + data);
+  glitter::WanderBank bank;
+  auto check = [&](const std::string& fields, bool shared, bool chunked = true) {
+    write_file(manifest, std::string("{\"chunked_bookends\":") + (chunked ? "true" : "false") +
+        R"(,"clips":[{"id":"listen","mood":"calm","is_base_idle":true,)" + fields + "}]}");
+    GLIT_CHECK(bank.load(bank_file.string(), manifest.string()));
+    // register_entity loads into a temporary before moving into owned_banks_.
+    // The RGB views must move with their mmap, just like the latent views.
+    const auto* portrait = bank.color_rgb("calm");
+    GLIT_CHECK(portrait != nullptr);
+    glitter::WanderBank staged(std::move(bank));
+    GLIT_CHECK(staged.color_rgb("calm") == portrait);
+    bank = std::move(staged);
+    GLIT_CHECK(bank.color_rgb("calm") == portrait);
+    GLIT_CHECK(bank.canonicalize_mood("calm") == "calm");
+    GLIT_CHECK(bank.clip("listen")->bf16_data[0] == 0x0303);
+    GLIT_CHECK(bank.pure_anchor("calm")[0] == (shared ? 0x0101 : 0x0202));
+    // The look she speaks with in a mood is its own, wherever she rests.
+    GLIT_CHECK(bank.speaking_face("calm")[0] == 0x0404);
+    GLIT_CHECK(bank.speaking_face("neutral")[0] == 0x0101);
+    GLIT_CHECK(bank.color_rgb("calm")[0] == (shared ? 50 : 120));
+    float home[6], speech[6];
+    GLIT_CHECK(bank.color_lab("neutral", home) && bank.color_lab("calm", speech));
+    GLIT_CHECK((home[0] == speech[0]) == shared);
+  };
+  check(R"("bookended":true)", true);
+  check(R"("bookended":true,"anchor_mood":"neutral")", true);
+  check(R"("bookended":true,"anchor_mood":"calm")", false);
+  check(R"("bookended":false)", false);
+  check(R"("bookended":true,"one_shot":true)", false);
+  check(R"("bookended":true)", false, false);
+}
+
+void test_a_learned_gesture_leaves_rest_alone() {
+  const auto d = fresh_dir("learned_gesture");
+  struct Entry { const char* name; char value; };
+  int made = 0;
+  auto load = [&](const std::vector<Entry>& entries, const std::string& clips) {
+    const auto stem = (d / std::to_string(made++)).string();
+    std::string header = "{", data;
+    for (const auto& [name, value] : entries) {
+      if (!data.empty()) header += ",";
+      header += "\"" + std::string(name) + R"(":{"dtype":"BF16","shape":[128,5,16,16],"data_offsets":[)" +
+                std::to_string(data.size()) + ",";
+      data.append(2 * glitter::kLatentElems, value);
+      header += std::to_string(data.size()) + "]}";
+    }
+    header += "}";
+    while (header.size() % 8) header += ' ';
+    const std::uint64_t len = header.size();
+    write_file(stem + ".st", std::string(reinterpret_cast<const char*>(&len), 8) + header + data);
+    write_file(stem + ".json", "{\"chunked_bookends\":true,\"clips\":[" + clips + "]}");
+    glitter::WanderBank bank;
+    GLIT_CHECK(bank.load(stem + ".st", stem + ".json"));
+    return bank;
+  };
+  const std::string rest = R"({"id":"idle-warm","mood":"warm","is_base_idle":true})";
+  const std::string nod = R"({"id":"nod","mood":"nod","one_shot":true})";
+  const std::string bow = R"({"id":"bow","mood":"bow","one_shot":true})";
+  const auto was = load({{"anchor.neutral", 1}, {"clip.idle-warm", 2}, {"clip.nod", 3}}, rest + "," + nod);
+  GLIT_CHECK(load({{"anchor.neutral", 1}, {"clip.idle-warm", 2}, {"clip.nod", 3}, {"clip.bow", 4}},
+                  rest + "," + nod + "," + bow).rests_like(was));
+  GLIT_CHECK(load({{"anchor.neutral", 1}, {"clip.idle-warm", 2}}, rest).rests_like(was));
+  GLIT_CHECK(!load({{"anchor.neutral", 1}, {"clip.idle-warm", 9}, {"clip.nod", 3}}, rest + "," + nod).rests_like(was));
+  GLIT_CHECK(!load({{"anchor.neutral", 9}, {"clip.idle-warm", 2}, {"clip.nod", 3}}, rest + "," + nod).rests_like(was));
+  GLIT_CHECK(!load({{"anchor.neutral", 1}, {"clip.nod", 3}}, nod).rests_like(was));
+}
+
+void test_mood_is_not_a_gesture() {
+  const auto d = fresh_dir("mood_actions");
+  const auto manifest = d / "manifest.json";
+  const auto bank_file = d / "test.safetensors";
+  write_file(manifest, R"({"idle_mood_families":{"smile":["smile","warm"]},"clips":[
+    {"id":"laugh","mood":"laugh","one_shot":true},
+    {"id":"idle-smile","mood":"smile","bookended":true},
+    {"id":"nod","mood":"warm","one_shot":true},
+    {"id":"head-shake","mood":"warm","one_shot":true},
+    {"id":"idle-warm","mood":"warm","is_base_idle":true},
+    {"id":"shrug-1","mood":"shrug","one_shot":true}]})");
+  std::string header = "{";
+  int offset = 0;
+  for (const auto* name : {"anchor.warm", "clip.nod", "clip.head-shake", "clip.idle-warm",
+                           "clip.shrug-1", "clip.laugh", "clip.idle-smile"}) {
+    if (offset) header += ",";
+    header += "\"" + std::string(name) + R"(":{"dtype":"BF16","shape":[1,1,1,1],"data_offsets":[)" +
+              std::to_string(offset) + "," + std::to_string(offset + 2) + "]}";
+    offset += 2;
+  }
+  header += "}";
+  const std::uint64_t len = header.size();
+  write_file(bank_file, std::string(reinterpret_cast<const char*>(&len), 8) + header +
+                         std::string(offset, 0));
+  glitter::WanderBank bank;
+  GLIT_CHECK(bank.load(bank_file.string(), manifest.string()));
+  GLIT_CHECK(bank.canonicalize_mood("smile") == "smile");
+  GLIT_CHECK(bank.canonicalize_mood("smiling") == "smile");
+  GLIT_CHECK(!bank.is_oneshot_mood("smile"));
+  const auto moods = bank.available_moods();
+  GLIT_CHECK(std::count(moods.begin(), moods.end(), "smile") == 1);
+  GLIT_CHECK(std::count(moods.begin(), moods.end(), "laugh") == 0);
+  GLIT_CHECK(bank.is_oneshot_mood("laugh"));
+  GLIT_CHECK(!bank.is_oneshot_mood("warm"));
+  GLIT_CHECK(bank.resolve_gesture_clip("warm") == "idle-warm");
+  GLIT_CHECK(bank.is_oneshot_mood("nod"));
+  GLIT_CHECK(bank.resolve_gesture_clip("yes") == "nod");
+  GLIT_CHECK(bank.resolve_gesture_clip("head-shake") == "head-shake");
+  GLIT_CHECK(bank.is_oneshot_mood("shrug"));
+  GLIT_CHECK(bank.resolve_gesture_clip("shrug") == "shrug-1");
 }
 
 // A sealed pack on disk: two files, and a manifest that lists them with their checksums.
@@ -1838,11 +3081,66 @@ void test_catalog_installs_names_and_bundles() {
 
 }  // namespace
 
+#if GLITTER_HAS_CUDA
+static void test_live_detail() {
+  using glitter::LiveDetail;
+  LiveDetail detail;
+  constexpr auto size = LiveDetail::frame_bytes;
+  constexpr int frames = 24;
+  glitter::MemorySlab slab;
+  GLIT_CHECK(slab.allocate(size*(5*frames+4), glitter::MemKind::HostLocked));
+  auto* input = reinterpret_cast<unsigned char*>(slab.data());
+  auto* output = input + size*frames, *single = output + 4*size*frames;
+  std::memset(input, 67, size);
+  // Distinct texture across tile boundaries and distinct adjacent frames.
+  for (std::size_t i = size; i < size*frames; ++i)
+    input[i] = static_cast<unsigned char>((i/23+i/1536)%256);
+  float elapsed = 0;
+  GLIT_CHECK(!detail.run(nullptr, input, output, 0, elapsed));
+  GLIT_CHECK(detail.run(nullptr, input, output, frames, elapsed));
+  for (std::size_t i = 0; i < 4*size; ++i) GLIT_CHECK(output[i] == 67);
+  for (int i = frames - 1; i >= 0; --i) {
+    GLIT_CHECK(detail.run(nullptr, input+i*size, single, 1, elapsed));
+    GLIT_CHECK(std::memcmp(single, output+4*i*size, 4*size) == 0);
+  }
+  // A film's hair is a weave of the finest detail. Made stronger it turns to wire, so it only gets
+  // calmer. What is coarser, such as an eyelid, still gets a little clearer than cubic scaling has it.
+  const auto swing = [&](int period) {
+    for (std::size_t i = 0; i < size; ++i) input[i] = (i / 3 % 512 / (period / 2)) % 2 ? 140 : 116;
+    GLIT_CHECK(detail.run(nullptr, input, single, 1, elapsed));
+    const auto* row = single + 512 * 1024 * 3 + 300;
+    const auto [low, high] = std::minmax_element(row, row + 300);
+    return *high - *low;
+  };
+  GLIT_CHECK(swing(2) <= 24);
+  GLIT_CHECK(swing(8) >= 30);
+}
+#endif
+
 int main(int argc, char** argv) {
+#if GLITTER_HAS_CUDA
+  test_live_detail();
+#endif
   (void)argc;
   test_dtypes();
+  test_pose_join();
+  test_motion_history();
+  test_light_is_carried_over_a_join();
+  test_pose_hold();
+  test_short_speech_onset();
   test_clip_tone_follows_the_portrait();
+  test_a_worn_block_is_pulled_towards_its_portrait();
+  test_a_new_block_takes_over_the_tones_on_screen();
+  test_a_film_goes_through_its_pose_to_home();
+  test_somebody_moves_from_one_picture_to_another();
+  test_a_painting_is_cut_to_the_size_of_the_figure();
+  test_a_face_is_found_wherever_the_dream_put_it();
+  test_a_face_keeps_its_colour();
   test_accents_come_sooner_when_the_moment_is_lively();
+  test_idle_activity();
+  test_shared_home_speech_reference();
+  test_a_learned_gesture_leaves_rest_alone();
+  test_mood_is_not_a_gesture();
   test_rest_clips_come_in_a_shuffled_order();
   test_arenas_and_kv_pool();
   test_glit_format_roundtrip();
@@ -1859,13 +3157,22 @@ int main(int argc, char** argv) {
   test_pack_listing_refuses_what_it_cannot_install_safely();
   test_install_fetches_checks_and_carries_on();
   test_catalog_installs_names_and_bundles();
+  test_a_reply_answers_a_question_between_two_words();
   test_priority_gpu_lock_exclusivity();
+  test_a_line_keeps_the_chip_between_its_steps();
   test_sampling_and_opener_penalties();
   test_tool_choice_state();
   test_display_carveout_and_ephemeral_nvme_swap();
+  test_adaptive_portrait_cuts();
+  test_a_picture_is_finished_in_pieces_that_fit_together();
   test_qwen_image_and_ltx23_discovery(argv[0]);
   test_bg_yield_preemption_for_rt();
+  test_a_workspace_that_is_large_enough_stays();
+  test_media_sees_that_other_media_waits();
+  test_a_thought_uses_the_time_while_media_stands_still();
   test_bg_media_priority_over_bg_llm();
+  test_awaited_media_goes_ahead_of_the_llm();
+  test_awaited_media_does_not_lock_up_behind_other_media();
   std::printf("ALL GLITTER TESTS PASSED\n");
   return 0;
 }

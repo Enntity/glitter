@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "dflash2_qwen4.hpp"
 #include "glitter/format.hpp"
+#include "glitter/opening_shelf.hpp"
 #include "glitter/prefix_ckpt_plan.hpp"
 #include "glitter/sparkle.hpp"
 #include "copy_drafter.hpp"
+#include "prediction.hpp"
 #include "hot_vocab_qwen4_49k.hpp"
 #include "qwen4_chat.hpp"
 #include "qwen4_ple.hpp"
@@ -186,6 +191,28 @@ void test_qwen4_tokenizer_and_chat() {
   SQ_CHECK(prompt_ids.back() == 248068u);  // ends with <think> when effort != off
   SQ_CHECK(!ckpt_lens.empty() && ckpt_lens[0] > 0 && ckpt_lens[0] < prompt_ids.size());
 
+  // What the caller is still saying can be read so far: the whole message then begins with the same tokens.
+  {
+    auto so_far = msgs, said = msgs;
+    so_far.back().content = "The rules for this turn.\nCaller:";
+    said.back().content = so_far.back().content + " \u00bfhello world?";
+    const auto tokens = [&](const auto& messages, bool complete) {
+      return glitter::sparkqwen::tokenize_qwen4_segments(
+          tok, glitter::sparkqwen::build_qwen4_chat_segments(messages, tools, "off", complete));
+    };
+    const auto open = tokens(so_far, false), whole = tokens(said, true);
+    SQ_CHECK(open.size() > ckpt_lens[0] && open.size() < whole.size());
+    SQ_CHECK(std::equal(open.begin(), open.end(), whole.begin()));
+
+    // An answer that was cut off goes on where it ended, to the last space.
+    auto cut = said;
+    cut.push_back({"assistant", "hello ", {}, {}, {}, {}, {}});
+    auto rest = tokens(said, true);
+    const auto half = tok.encode("hello ", /*allow_special=*/false);
+    rest.insert(rest.end(), half.begin(), half.end());
+    SQ_CHECK(tokens(cut, false) == rest);
+  }
+
   // Off effort does NOT open <think>.
   const auto segs_off =
       glitter::sparkqwen::build_qwen4_chat_segments(msgs, {}, "off", true, nullptr, nullptr);
@@ -223,6 +250,81 @@ void test_qwen4_tokenizer_and_chat() {
     SQ_CHECK(tc.saw_tool_invoke());
     SQ_CHECK(!forced.empty() && forced.front() == 248058u);
     SQ_CHECK(tok.decode(forced, /*skip_special=*/false) == "<tool_call>\n<function=lookup>\n");
+  }
+
+  // Opt-in required mode forces one token only. Tool selection stays open.
+  {
+    using glitter::inkling::ToolChoiceMode;
+    using glitter::sparkqwen::Qwen4ToolChoiceState;
+    std::uint32_t id = 0;
+    Qwen4ToolChoiceState call(ToolChoiceMode::Required, "", tok, false, true, true);
+    SQ_CHECK(call.next_forced_token(id) && id == tok.tool_call_open_id());
+    SQ_CHECK(call.saw_tool_invoke() && !call.next_forced_token(id));
+    SQ_CHECK(call.intercept_sampled_token(100u, false) == 100u);
+    Qwen4ToolChoiceState ordinary(ToolChoiceMode::Required, "", tok, false, true);
+    SQ_CHECK(!ordinary.next_forced_token(id));
+    SQ_CHECK(ordinary.intercept_sampled_token(100u, false) == 100u);
+    Qwen4ToolChoiceState thinking(ToolChoiceMode::Required, "", tok, true, false, true);
+    SQ_CHECK(!thinking.next_forced_token(id));
+    thinking.on_thinking_closed();
+    SQ_CHECK(!thinking.next_forced_token(id));
+    for (auto mode : {ToolChoiceMode::Auto, ToolChoiceMode::None}) {
+      Qwen4ToolChoiceState other(mode, "", tok, false, true, true);
+      SQ_CHECK(!other.next_forced_token(id));
+    }
+  }
+
+  // A reply can be made to open with a mark. A tool call or silence still may come instead.
+  {
+    using glitter::inkling::ToolChoiceMode;
+    using glitter::sparkqwen::Qwen4ToolChoiceState;
+    const std::uint32_t mark = tok.encode("[", false).front();
+    for (const std::uint32_t other : {tok.tool_call_open_id(), tok.im_end_id(), tok.eot_id(), mark}) {
+      Qwen4ToolChoiceState tc(ToolChoiceMode::Auto, "", tok, false, true, false, "[");
+      SQ_CHECK(tc.intercept_sampled_token(other, false) == other);
+      SQ_CHECK(tc.intercept_sampled_token(100u, false) == 100u);  // only the first word
+    }
+    Qwen4ToolChoiceState spoken(ToolChoiceMode::Auto, "", tok, false, true, false, "[");
+    SQ_CHECK(spoken.intercept_sampled_token(100u, false) == mark);
+    SQ_CHECK(spoken.intercept_sampled_token(100u, false) == 100u);
+    Qwen4ToolChoiceState thinking(ToolChoiceMode::Auto, "", tok, true, false, false, "[");
+    SQ_CHECK(thinking.intercept_sampled_token(100u, true) == 100u);
+    SQ_CHECK(thinking.intercept_sampled_token(tok.think_close_id(), true) == tok.think_close_id());
+    SQ_CHECK(thinking.intercept_sampled_token(100u, false) == mark);
+    Qwen4ToolChoiceState named(ToolChoiceMode::Named, "lookup", tok, false, true, false, "[");
+    std::uint32_t id = 0;
+    while (named.next_forced_token(id)) {}
+    SQ_CHECK(named.intercept_sampled_token(100u, false) == 100u);
+  }
+
+  // A tool's first argument can be made to come first, however the call began. The rest is the model's.
+  {
+    using glitter::inkling::ToolChoiceMode;
+    using glitter::sparkqwen::Qwen4ToolChoiceState;
+    const std::map<std::string, std::string, std::less<>> first{{"draw", "comment"}};
+    const auto follow = [&](Qwen4ToolChoiceState& tc, std::string_view name) {
+      tc.picked(tok.tool_call_open_id());
+      std::uint32_t id = 0;
+      for (const auto piece : tok.encode("\n<function=" + std::string(name) + ">\n", false)) {
+        SQ_CHECK(!tc.next_forced_token(id));
+        tc.picked(piece);
+      }
+      std::vector<std::uint32_t> forced;
+      while (tc.next_forced_token(id)) { forced.push_back(id); tc.picked(id); }
+      return tok.decode(forced);
+    };
+    Qwen4ToolChoiceState open(ToolChoiceMode::Auto, "", tok, false, true, false, {}, first);
+    SQ_CHECK(follow(open, "draw") == "<parameter=comment>\n");
+    SQ_CHECK(follow(open, "clock").empty());
+    SQ_CHECK(follow(open, "draw") == "<parameter=comment>\n");  // and in a second call
+    Qwen4ToolChoiceState named(ToolChoiceMode::Named, "draw", tok, false, true, false, {}, first);
+    std::vector<std::uint32_t> forced;
+    for (std::uint32_t id = 0; named.next_forced_token(id);) { forced.push_back(id); named.picked(id); }
+    SQ_CHECK(tok.decode(forced, /*skip_special=*/false) == "<tool_call>\n<function=draw>\n<parameter=comment>\n");
+    Qwen4ToolChoiceState words(ToolChoiceMode::Auto, "", tok, false, true, false, {}, first);
+    for (const auto piece : tok.encode("\n<function=draw>\n", false)) words.picked(piece);  // only said, not called
+    std::uint32_t id = 0;
+    SQ_CHECK(!words.next_forced_token(id));
   }
 
   // Qwen4ToolChoiceState: None suppresses `<tool_call>`.
@@ -624,6 +726,27 @@ void test_dflash2_taps_and_conf_policy() {
   }
   SQ_CHECK(found_emoji);
 
+  // Whoever says the words need not wait for the name of the tool to know that they end here.
+  {
+    std::string sent;
+    glitter::StreamSink words{};
+    words.user = &sent;
+    words.emit = [](void* u, const char* data, std::size_t len) noexcept -> bool {
+      static_cast<std::string*>(u)->append(data, len);
+      return true;
+    };
+    glitter::sparkqwen::Qwen4SseStreamer said(words, "qwen4-35b-a3b", false);
+    SQ_CHECK(said.on_token(20u, "Here I go.", tok));
+    sent.clear();
+    SQ_CHECK(said.on_token(tok.tool_call_open_id(), "<tool_call>", tok));
+    SQ_CHECK(sent.find("\"content\":\"\\n\"") != std::string::npos);
+    sent.clear();
+    SQ_CHECK(said.on_token(21u, "\n<function=wave>\n</function>\n", tok));
+    SQ_CHECK(said.on_token(tok.tool_call_close_id(), "</tool_call>", tok));
+    SQ_CHECK(said.on_token(tok.tool_call_open_id(), "<tool_call>", tok));
+    SQ_CHECK(sent.find("content") == std::string::npos);  // nothing was said between the two
+  }
+
   // Verify Qwen4SseStreamer streams tool_call headers and string parameter arguments incrementally
   // BEFORE `</tool_call>` arrives, preserves UTF-8 across splits, and matches JSON-typed params.
   {
@@ -766,6 +889,20 @@ void test_ple_table_move_and_swap() {
   SQ_CHECK(out[0] == 5u);
   SQ_CHECK(out[128] == 17u);
 
+  // Exercise parallel GatherPool path (32 tokens x 16 heads = 512 reads, incl. out-of-bounds)
+  std::vector<std::uint32_t> big_ids(32 * 16);
+  for (std::size_t i = 0; i < big_ids.size(); ++i) {
+    big_ids[i] = (i % 19 == 0) ? 999u : static_cast<std::uint32_t>((i * 7u) % 64u);
+  }
+  std::vector<std::uint8_t> big_out(big_ids.size() * 128, 0xFFu);
+  SQ_CHECK(b.gather_mmap_rows(big_ids.data(), 32, 16, big_out.data()));
+  for (std::size_t i = 0; i < big_ids.size(); ++i) {
+    const std::uint8_t expect0 = (big_ids[i] < 64u) ? static_cast<std::uint8_t>(big_ids[i]) : 0u;
+    const std::uint8_t expect1 = (big_ids[i] < 64u) ? 0x3Cu : 0u;
+    SQ_CHECK(big_out[i * 128] == expect0);
+    SQ_CHECK(big_out[i * 128 + 1] == expect1);
+  }
+
   b.close();
   std::remove(tmp_path.c_str());
 }
@@ -791,6 +928,46 @@ void test_prefix_ckpt_warm_and_replay() {
     if (slot >= 2 && len == 32768u) has_dec_ring_full = true;
   }
   SQ_CHECK(has_dec_ring_full);
+
+  // What everything up to the words of a caller ends with is kept, however many versions of those are read.
+  struct Snapshot { std::vector<std::uint32_t> tokens; };
+  std::vector<Snapshot> kept(6);
+  kept[0].tokens.resize(2767), kept[1].tokens.resize(2992), kept[3].tokens.resize(3044);
+  for (int version = 0; version < 9; ++version) {
+    const auto slot = glitter::inkling::ring_slot(kept);
+    SQ_CHECK(slot >= 2 && slot != 3);
+    for (std::size_t i = 2; i < kept.size(); ++i)
+      if (kept[i].tokens.size() > 3044) kept[i].tokens.clear();  // as the next version goes back to there
+    kept[slot].tokens.resize(3054);
+  }
+  for (std::size_t i = 2; i < kept.size(); ++i) kept[i].tokens.resize(3000 + (i ^ 1));
+  SQ_CHECK(glitter::inkling::ring_slot(kept) == 3);  // none is free: the least is lost with the shortest
+}
+
+void test_openings_are_read_once() {
+  using Tokens = std::vector<std::uint32_t>;
+  const auto opening = [](std::uint32_t whose, std::size_t n = 2000) { return Tokens(n, whose); };
+  const auto call = [](Tokens t) { return t.push_back(7), t; };
+  glitter::OpeningShelf<int> shelf;
+  const auto keep = [&](const Tokens& t, int state) {
+    auto* o = shelf.place(t);
+    if (o) o->state = state, o->tokens = t;
+    return o != nullptr;
+  };
+  SQ_CHECK(!shelf.find(call(opening(1)), 0));
+  SQ_CHECK(keep(opening(1), 11) && keep(opening(2), 22));
+  SQ_CHECK(!keep(opening(1), 99));       // here already
+  SQ_CHECK(!keep(opening(3, 500), 33));  // read in no time
+  auto* o = shelf.find(call(opening(1)), 0);
+  SQ_CHECK(o && o->state == 11);
+  SQ_CHECK(!shelf.find(call(opening(1)), 2000));  // the bank has as much
+  SQ_CHECK(!shelf.find(opening(1), 0));           // nothing would be left to read, and so nothing to answer from
+  SQ_CHECK(keep(opening(1, 3000), 111));
+  SQ_CHECK(shelf.find(call(opening(1, 3000)), 0)->state == 111);  // the longest
+  SQ_CHECK(keep(opening(4), 44));  // a place is taken from the one not needed the longest: 2
+  SQ_CHECK(!shelf.find(call(opening(2)), 0) && shelf.find(call(opening(1)), 0) && shelf.find(call(opening(4)), 0));
+  SQ_CHECK(shelf.place(opening(5)));  // that of 1, 3000 long, whose copy then failed: it is not there
+  SQ_CHECK(!shelf.find(call(opening(5)), 0) && shelf.find(call(opening(1, 3000)), 0)->tokens.size() == 2000);
 }
 
 void test_hot_vocab_49k() {
@@ -809,6 +986,75 @@ void test_hot_vocab_49k() {
   SQ_CHECK(ids.size() == 49152u);
   SQ_CHECK(!glitter::sparkqwen::decode_qwen4_hot_vocab_49k(151936u, ids));
   SQ_CHECK(!glitter::sparkqwen::decode_qwen4_hot_vocab_49k(32000u, ids));
+}
+
+void test_a_reply_keeps_what_chance_allows() {
+  using glitter::sparkqwen::Odds;
+  std::mt19937_64 rng(7);
+  std::uniform_real_distribution<double> uniform(0.0, 1.0);
+  const auto random = [&] { return uniform(rng); };
+  const auto drawn = [&](const Odds& odds) { return glitter::sparkqwen::draw(odds, odds.front().first, {}, random); };
+  // First it was mostly word 1. The caller's next words make that rare, word 3 likely, and rule out word 2.
+  const Odds before{{1, 0.7}, {2, 0.2}, {3, 0.1}}, after{{3, 0.6}, {4, 0.3}, {1, 0.1}};
+  constexpr int kTimes = 200000;
+  std::map<std::uint32_t, double> plain, kept;
+  int same = 0, unchanged = 0;
+  for (int i = 0; i < kTimes; ++i) {
+    const auto first = drawn(before), then = glitter::sparkqwen::draw(after, first, before, random);
+    plain[first] += 1.0 / kTimes;
+    kept[then] += 1.0 / kTimes;
+    same += first == then;
+    unchanged += glitter::sparkqwen::draw(before, first, before, random) == first;
+  }
+  for (const auto& [token, likely] : before) SQ_CHECK(std::abs(plain[token] - likely) < 0.01);
+  // Every word comes up as often as if nothing had been written before, and none that is ruled out.
+  for (const auto& [token, likely] : after) SQ_CHECK(std::abs(kept[token] - likely) < 0.01);
+  SQ_CHECK(kept.size() == after.size());
+  SQ_CHECK(std::abs(static_cast<double>(same) / kTimes - 0.2) < 0.01);  // all that both have in common
+  SQ_CHECK(unchanged == kTimes);  // and nothing changes for no reason
+  // A guess nobody drew stands as often as it is likely.
+  int stood = 0;
+  for (int i = 0; i < kTimes; ++i) stood += glitter::sparkqwen::draw(after, 4, {}, random) == 4u;
+  SQ_CHECK(std::abs(static_cast<double>(stood) / kTimes - 0.3) < 0.01);
+}
+
+void test_a_reply_goes_on_where_an_earlier_one_was() {
+  using glitter::sparkqwen::Prediction;
+  std::uint32_t block[4]{};
+  const std::vector<std::uint32_t> began{10, 11, 12, 13, 14, 99};  // 99 may be half a word
+  Prediction none, known(began, {});
+  SQ_CHECK(!none.pending() && none.propose(1, 4, block) == 0);
+  SQ_CHECK(!Prediction({5}, {}).pending());
+  SQ_CHECK(known.pending() && known.next().id == 10);
+  known.said(10);
+  SQ_CHECK(known.propose(10, 4, block) == 4 && block[0] == 10 && block[1] == 11 && block[3] == 13);
+  for (const std::uint32_t token : {11u, 12u, 13u}) known.said(token);
+  SQ_CHECK(known.propose(13, 4, block) == 2 && block[1] == 14);
+  SQ_CHECK(known.propose(13, 1, block) == 0);
+  known.said(20);  // it goes on another way
+  SQ_CHECK(!known.pending() && known.propose(20, 4, block) == 0);
+  known.said(14);
+  SQ_CHECK(!known.pending());  // there is no more of it
+
+  // What the words were drawn from is known as far as they are those of the last reply.
+  const std::vector<Prediction::Token> written{{10, {{10, 0.4}, {30, 0.6}}}, {11, {{11, 1.0}}}, {40, {{40, 1.0}}}, {41, {}}};
+  Prediction drawn(began, written);
+  SQ_CHECK(drawn.next().drawn.size() == 2);
+  drawn.said(10);
+  SQ_CHECK(drawn.next().id == 11 && drawn.next().drawn.size() == 1);
+  drawn.said(11);
+  SQ_CHECK(drawn.next().id == 12 && drawn.next().drawn.empty());
+
+  // Another tone, or none, is no reason to look for other words.
+  Prediction tone(began, written);
+  tone.said(77);
+  SQ_CHECK(!tone.pending());
+  tone.said(12);
+  SQ_CHECK(tone.pending() && tone.next().id == 13);
+  Prediction gone(began, written);
+  for (std::uint32_t token = 40; token < 50; ++token) gone.said(token);
+  gone.said(10);
+  SQ_CHECK(!gone.pending());
 }
 
 void test_dual_sam_copy_drafter() {
@@ -850,8 +1096,11 @@ int main(int argc, char** argv) {
   test_sparkqwen_dynamic_discovery_and_alias(argv[0]);
   test_ple_table_move_and_swap();
   test_prefix_ckpt_warm_and_replay();
+  test_openings_are_read_once();
   test_hot_vocab_49k();
   test_dual_sam_copy_drafter();
+  test_a_reply_keeps_what_chance_allows();
+  test_a_reply_goes_on_where_an_earlier_one_was();
   std::printf("ALL SPARKQWEN UNIT TESTS PASSED\n");
   return 0;
 }

@@ -1,4 +1,5 @@
 #include "wander_bank.hpp"
+#include "glitter/pose_join.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -38,6 +39,8 @@ float lab_f(float t) {
   return (t > 0.008856f) ? std::cbrt(t) : ((903.3f * t + 16.0f) / 116.0f);
 }
 
+}  // namespace
+
 std::array<float, 6> compute_rgb_lab_stats(const std::uint8_t* rgb, std::size_t num_pixels) {
   double sL = 0, sa = 0, sb = 0, qL = 0, qa = 0, qb = 0;
   for (std::size_t i = 0; i < num_pixels; ++i) {
@@ -65,6 +68,7 @@ std::array<float, 6> compute_rgb_lab_stats(const std::uint8_t* rgb, std::size_t 
           static_cast<float>(std::sqrt(std::max(qb / n - mb * mb, 1e-6)))};
 }
 
+namespace {
 // Tiny JSON scanner for safetensors header & manifest clips.
 struct TinyJson {
   const char* p;
@@ -225,7 +229,9 @@ WanderBank::WanderBank(WanderBank&& o) noexcept
       metas_(std::move(o.metas_)),
       idle_mood_families_(std::move(o.idle_mood_families_)),
       anchors_(std::move(o.anchors_)),
+      faces_(std::move(o.faces_)),
       color_labs_(std::move(o.color_labs_)),
+      color_rgbs_(std::move(o.color_rgbs_)),
       clips_(std::move(o.clips_)) {}
 
 WanderBank& WanderBank::operator=(WanderBank&& o) noexcept {
@@ -238,7 +244,9 @@ WanderBank& WanderBank::operator=(WanderBank&& o) noexcept {
     metas_ = std::move(o.metas_);
     idle_mood_families_ = std::move(o.idle_mood_families_);
     anchors_ = std::move(o.anchors_);
+    faces_ = std::move(o.faces_);
     color_labs_ = std::move(o.color_labs_);
+    color_rgbs_ = std::move(o.color_rgbs_);
     clips_ = std::move(o.clips_);
   }
   return *this;
@@ -253,6 +261,7 @@ void WanderBank::close() noexcept {
   metas_.clear();
   idle_mood_families_.clear();
   anchors_.clear();
+  faces_.clear();
   color_labs_.clear();
   color_rgbs_.clear();
   clips_.clear();
@@ -261,7 +270,9 @@ void WanderBank::close() noexcept {
 bool WanderBank::load(const std::string& safetensors_path, const std::string& manifest_path,
                       std::string* err_out) {
   close();
-  // 1. Parse manifest JSON (entity, chunked_bookends, clips)
+  // Only apply the shared-home contract to packs that declare chunked bookends.
+  bool declared_bookends = false;
+  chunked_bookends_ = true;
   const std::string mraw = slurp(manifest_path);
   if (mraw.empty()) {
     if (err_out) *err_out = "failed to read wander manifest: " + manifest_path;
@@ -278,6 +289,7 @@ bool WanderBank::load(const std::string& safetensors_path, const std::string& ma
           cur.str(entity_);
         } else if (k == "chunked_bookends") {
           cur.boolean(chunked_bookends_);
+          declared_bookends = chunked_bookends_;
         } else if (k == "idle_mood_families") {
           if (cur.ch('{') && !cur.ch('}')) {
             while (cur.p < cur.end) {
@@ -349,13 +361,20 @@ bool WanderBank::load(const std::string& safetensors_path, const std::string& ma
     return false;
   }
   file_bytes_ = static_cast<std::size_t>(st.st_size);
-  mapped_ = ::mmap(nullptr, file_bytes_, PROT_READ, MAP_PRIVATE, fd, 0);
+#ifdef MAP_POPULATE  // Linux: read it now, not in the middle of a call
+  constexpr int kMap = MAP_PRIVATE | MAP_POPULATE;
+#else
+  constexpr int kMap = MAP_PRIVATE;
+#endif
+  mapped_ = ::mmap(nullptr, file_bytes_, PROT_READ, kMap, fd, 0);
   ::close(fd);
   if (mapped_ == MAP_FAILED) {
     mapped_ = nullptr;
     if (err_out) *err_out = "mmap failed on wander bank";
     return false;
   }
+  // Read a clip from the disk only here. She would stand still while a slow one is waited for.
+  (void)::mlock(mapped_, file_bytes_);  // as far as the system lets us
 
   const auto* base = static_cast<const std::uint8_t*>(mapped_);
   std::uint64_t hdr_len = 0;
@@ -418,6 +437,9 @@ bool WanderBank::load(const std::string& safetensors_path, const std::string& ma
         if (tname.rfind("anchor.", 0) == 0 && dtype == "BF16" && shape.size() == 4) {
           anchors_[tname.substr(7)] = LatentClip{
               static_cast<int>(shape[1]), reinterpret_cast<const std::uint16_t*>(ptr)};
+        } else if (tname.rfind("face.", 0) == 0 && dtype == "BF16" && shape.size() == 4) {
+          faces_[tname.substr(5)] = LatentClip{
+              static_cast<int>(shape[1]), reinterpret_cast<const std::uint16_t*>(ptr)};
         } else if (tname.rfind("clip.", 0) == 0 && dtype == "BF16" && shape.size() == 4) {
           clips_[tname.substr(5)] = LatentClip{
               static_cast<int>(shape[1]), reinterpret_cast<const std::uint16_t*>(ptr)};
@@ -438,6 +460,35 @@ bool WanderBank::load(const std::string& safetensors_path, const std::string& ma
     if (err_out) *err_out = "wander bank contains no anchor.* tensors";
     return false;
   }
+
+  // Older Studio compilers captured the middle of an idle as anchor.<mood>.
+  // FlashHead then changed both portrait and Lab target at the first silent
+  // frame, even though that idle starts and ends at the neutral bookend.
+  // Resolve once, without rewriting the sealed pack or changing mood routing.
+  // Preserve named homes and unbookended material, including mixed banks.
+  if (declared_bookends && anchors_.count("neutral")) {
+    for (auto& [mood, anchor] : anchors_) {
+      if (mood == "neutral") continue;
+      bool shared_idle = false;
+      bool independent = false;
+      for (const auto& m : metas_) {
+        if (!clips_.count(m.id)) continue;
+        if (m.anchor_mood == mood) independent = true;
+        if (m.one_shot || m.mood != mood) continue;
+        if (!m.bookended || (!m.anchor_mood.empty() && m.anchor_mood != "neutral")) {
+          independent = true;
+        } else {
+          shared_idle = true;
+        }
+      }
+      if (!shared_idle || independent) continue;
+      anchor = anchors_.at("neutral");
+      // Lookup already falls back to neutral. Never retain the old pose's
+      // exposure when only the neutral latent was provided.
+      color_labs_.erase(mood);
+      color_rgbs_.erase(mood);
+    }
+  }
   return true;
 }
 
@@ -455,25 +506,22 @@ std::string WanderBank::canonicalize_mood(const std::string& requested) const {
   if (q.empty() || q == "none") return {};
 
   auto has_mood = [&](const std::string& m) {
-    return anchors_.count(m) > 0 || clips_.count(m) > 0 || idle_mood_families_.count(m) > 0;
+    return anchors_.count(m) > 0 || faces_.count(m) > 0 || clips_.count(m) > 0 || idle_mood_families_.count(m) > 0;
   };
   auto first_available = [&](std::initializer_list<const char*> cands) -> std::string {
     for (const char* c : cands) {
-      if (anchors_.count(c) > 0 || clips_.count(c) > 0) return c;
-    }
-    for (const char* c : cands) {
-      if (idle_mood_families_.count(c) > 0) return c;
+      if (has_mood(c)) return c;
     }
     return {};
   };
 
-  if (anchors_.count(q) > 0 || clips_.count(q) > 0) return q;
+  if (has_mood(q)) return q;
 
   // Resolve common semantic aliases and natural emotion/gesture words to real pack moods
   if (q == "smile" || q == "smiling" || q == "smiles" || q == "big-smile" || q == "grin" ||
       q == "grinning" || q == "happy" || q == "cheerful" || q == "joy" || q == "joyful" ||
       q == "beaming" || q == "beam" || q == "delighted") {
-    if (auto m = first_available({"smile", "laugh", "warm"}); !m.empty()) return m;
+    if (auto m = first_available({"smile", "warm"}); !m.empty()) return m;
   }
   if (q == "laugh" || q == "laughs" || q == "laughing" || q == "chuckle" || q == "chuckles" ||
       q == "chuckling" || q == "giggle" || q == "giggles" || q == "giggling" || q == "haha") {
@@ -494,7 +542,7 @@ std::string WanderBank::canonicalize_mood(const std::string& requested) const {
   if (q == "surprised" || q == "surprise" || q == "shocked" || q == "amazed" ||
       q == "astonished" || q == "wow" || q == "whoa" || q == "gasp" || q == "gasps" ||
       q == "startled" || q == "excited" || q == "amped" || q == "wide-eyed") {
-    if (auto m = first_available({"surprised", "amped", "curious"}); !m.empty()) return m;
+    if (auto m = first_available({"surprised", "amped", "smile", "curious"}); !m.empty()) return m;
   }
   if (q == "wry" || q == "amused" || q == "playful" || q == "smirk" || q == "smirks" ||
       q == "smirking" || q == "cheeky" || q == "mischievous" || q == "sarcastic" ||
@@ -563,10 +611,20 @@ std::string WanderBank::canonicalize_mood(const std::string& requested) const {
 bool WanderBank::is_oneshot_mood(const std::string& requested) const {
   const std::string canon = canonicalize_mood(requested);
   if (canon.empty()) return false;
-  for (const auto& m : metas_) {
-    if (m.one_shot && clips_.count(m.id) && (m.id == canon || m.mood == canon)) return true;
+  // Studio labels actions with the expression they return to. That does
+  // not make "warm" (or another base mood) an alias for the first action.
+  if (clips_.count(canon)) {
+    for (const auto& m : metas_)
+      if (m.id == canon) return m.one_shot;
   }
-  return false;
+  if (anchors_.count(canon) || faces_.count(canon) || idle_mood_families_.count(canon)) return false;
+  bool action = false;
+  for (const auto& m : metas_) {
+    if (m.mood != canon || !clips_.count(m.id)) continue;
+    if (!m.one_shot) return false;
+    action = true;  // Legacy banks can have several takes of one gesture.
+  }
+  return action;
 }
 
 std::vector<std::uint16_t> WanderBank::pure_anchor(const std::string& mood) const {
@@ -577,6 +635,11 @@ std::vector<std::uint16_t> WanderBank::pure_anchor(const std::string& mood) cons
   if (it == anchors_.end()) it = anchors_.begin();
   const LatentClip& a = it->second;
   return a.slice_temporal(0, std::min(5, a.t_lat));
+}
+
+std::vector<std::uint16_t> WanderBank::speaking_face(const std::string& mood) const {
+  const auto it = faces_.find(canonicalize_mood(mood));
+  return it == faces_.end() ? pure_anchor(mood) : it->second.slice_temporal(0, std::min(5, it->second.t_lat));
 }
 
 bool WanderBank::color_lab(const std::string& mood, float out_lab[6]) const {
@@ -607,10 +670,43 @@ const LatentClip* WanderBank::clip(const std::string& id) const {
   return (it != clips_.end()) ? &it->second : nullptr;
 }
 
+bool WanderBank::rests_like(const WanderBank& was) const {
+  const auto same = [](const LatentClip& a, const LatentClip& b) {
+    return a.t_lat == b.t_lat &&
+           std::equal(a.bf16_data, a.bf16_data + static_cast<std::size_t>(a.t_lat) * kLtxLatentC * kLtxSpatial,
+                      b.bf16_data);
+  };
+  if (chunked_bookends_ != was.chunked_bookends_ || idle_mood_families_ != was.idle_mood_families_ ||
+      color_labs_ != was.color_labs_ || anchors_.size() != was.anchors_.size())
+    return false;
+  for (const auto& [mood, anchor] : anchors_) {
+    const auto it = was.anchors_.find(mood);
+    if (it == was.anchors_.end() || !same(anchor, it->second)) return false;
+  }
+  // The scheduler deals idles in the order they are listed.
+  const auto rests = [](const WanderBank& bank) {
+    std::vector<const WanderClipMeta*> out;
+    for (const auto& meta : bank.metas_)
+      if (!meta.one_shot && bank.clip(meta.id)) out.push_back(&meta);
+    return out;
+  };
+  const auto now = rests(*this), before = rests(was);
+  return std::equal(now.begin(), now.end(), before.begin(), before.end(),
+                    [&](const WanderClipMeta* a, const WanderClipMeta* b) {
+                      return a->id == b->id && a->mood == b->mood && a->is_base_idle == b->is_base_idle &&
+                             a->playback_style == b->playback_style && same(*clip(a->id), *was.clip(b->id));
+                    });
+}
+
 std::vector<std::string> WanderBank::available_moods() const {
   std::vector<std::string> out;
   for (const auto& [m, _] : anchors_) out.push_back(m);
+  for (const auto& m : metas_) {
+    if (!m.one_shot && m.bookended && clips_.count(m.id) && idle_mood_families_.count(m.mood))
+      out.push_back(m.mood);
+  }
   std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
 }
 
@@ -707,14 +803,10 @@ std::string WanderBank::resolve_gesture_clip(const std::string& requested) const
   if (clips_.count(q)) return q;
 
   const std::string canon = canonicalize_mood(q);
+  if (clips_.count(canon)) return canon;
+  const bool action = is_oneshot_mood(canon);
   for (const auto& m : metas_) {
-    if (m.one_shot && clips_.count(m.id) &&
-        (m.id == canon || m.mood == canon || m.id == q || m.mood == q)) {
-      return m.id;
-    }
-  }
-  for (const auto& m : metas_) {
-    if (clips_.count(m.id) && (m.id == canon || m.mood == canon || m.id == q || m.mood == q)) {
+    if (m.one_shot == action && clips_.count(m.id) && (m.mood == canon || m.mood == q)) {
       return m.id;
     }
   }
@@ -725,6 +817,9 @@ void blend_home_seam(const std::uint8_t* prev_frame, std::vector<std::uint8_t>& 
                      int n_blend) {
   constexpr std::size_t kFrameBytes = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
   if (!prev_frame || rgb_chunk.size() < kFrameBytes || n_blend <= 0) return;
+  // Four-frame home feathers are silent transitions. Explicit scene
+  // crossfades and speech blends keep their requested timing.
+  if (n_blend == 4 && pose_join::join(prev_frame, rgb_chunk)) return;
   const int total_frames = static_cast<int>(rgb_chunk.size() / kFrameBytes);
   const int frames = std::min(total_frames, n_blend);
   constexpr float kPi = 3.14159265358979323846f;

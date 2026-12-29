@@ -122,8 +122,20 @@ QwenImage21ModelSlot::~QwenImage21ModelSlot() {
   resident_dit_slab_.release();
 }
 
-std::vector<float> QwenImage21ModelSlot::turbo_sigmas() {
-  return {1.0f, 0.978453f, 0.95418f, 0.926626f, 0.89508f, 0.845148f, 0.704534f, 0.414568f, 0.0f};
+std::vector<float> QwenImage21ModelSlot::turbo_sigmas(int steps) {
+  // The eight official Turbo steps. A picture wanted sooner merges the first six, which only settle noise;
+  // one there is time for takes the same way in smaller steps.
+  constexpr float kTurbo[] = {1.0f, 0.978453f, 0.95418f, 0.926626f, 0.89508f, 0.845148f, 0.704534f, 0.414568f, 0.0f};
+  const int n = std::clamp(steps, 3, 32);
+  std::vector<float> out;
+  if (n > 8) {
+    for (int i = 0; i < n; ++i) out.push_back(std::lerp(kTurbo[8 * i / n], kTurbo[8 * i / n + 1], 8 * i % n / static_cast<float>(n)));
+    out.push_back(0.0f);
+    return out;
+  }
+  for (int i = 0; i <= n - 2; ++i) out.push_back(kTurbo[std::lround(6.0 * i / (n - 2))]);
+  out.insert(out.end(), {kTurbo[7], kTurbo[8]});
+  return out;
 }
 
 void QwenImage21ModelSlot::compute_edit_resize(int orig_w, int orig_h, int resolution, int& out_w,
@@ -800,12 +812,12 @@ bool QwenImage21ModelSlot::run_stage1_encoder(
   const auto t_vit0 = std::chrono::steady_clock::now();
 
   // Keep merged & 3 deepstack features on device (tiny: ~256..1024 tokens * 4096 * 2B = ~8 MB/ref)
-  MemorySlab vis_out_slab;
+  auto& vis_out_slab = side_;
   void* d_vis_merged = nullptr;
   void* d_vis_ds[3]{nullptr, nullptr, nullptr};
   if (total_vis_toks > 0) {
     const std::size_t feat_bytes = static_cast<std::size_t>(total_vis_toks) * 4096 * 2;
-    if (!vis_out_slab.allocate(align_up(feat_bytes * 4, 256), MemKind::Device)) {
+    if (!vis_out_slab.at_least(feat_bytes * 4, MemKind::Device)) {
       if (err_out) *err_out = "failed to allocate ViT output slab";
       return false;
     }
@@ -829,8 +841,8 @@ bool QwenImage21ModelSlot::run_stage1_encoder(
         align_up(p_sz * kVi * 2, 256) * 2 +       // mlp_h1, mlp_h2
         align_up(m_sz * 4608 * 2, 256) * 3 +      // merge_ln, merge_fc1, merge_act
         align_up(p_sz * 36 * 4, 256) * 2;         // cos_h, sin_h
-    MemorySlab vit_ws;
-    if (!vit_ws.allocate(vit_ws_bytes, MemKind::Device)) {
+    auto& vit_ws = work_;
+    if (!vit_ws.at_least(vit_ws_bytes, MemKind::Device)) {
       if (err_out) *err_out = "failed to allocate ViT workspace";
       return false;
     }
@@ -978,7 +990,7 @@ bool QwenImage21ModelSlot::run_stage1_encoder(
       // 27 ViT transformer blocks
       static constexpr int kDsLayers[3] = {8, 16, 24};
       for (int bi = 0; bi < 27; ++bi) {
-        if (gpu_yield_ && gpu_yield_->fn) gpu_yield_->fn(gpu_yield_->user);
+        if (!give_way(err_out)) return false;
         const std::string bp = "model.visual.blocks." + std::to_string(bi);
         launch_layernorm_bf16(d_vx, get_ptr(bp + ".norm1.weight"), get_ptr(bp + ".norm1.bias"),
                               d_vnorm, np, kVh, 1e-6f, stream);
@@ -1118,8 +1130,8 @@ bool QwenImage21ModelSlot::run_stage1_encoder(
       align_up(static_cast<std::size_t>(m_pad) * (kI / 16), 256) +  // act_sf
       align_up(static_cast<std::size_t>(seq) * 64 * 4, 256) * 2 +   // cos, sin
       align_up(static_cast<std::size_t>(seq) * 4, 256) * 2;         // ids, vis_idxs
-  MemorySlab llm_ws;
-  if (!llm_ws.allocate(llm_ws_bytes, MemKind::Device)) {
+  auto& llm_ws = work_;
+  if (!llm_ws.at_least(llm_ws_bytes, MemKind::Device)) {
     if (err_out) *err_out = "failed to allocate Stage 1 LLM workspace";
     return false;
   }
@@ -1210,7 +1222,7 @@ bool QwenImage21ModelSlot::run_stage1_encoder(
       active_layer_disk_lo = layer_ranges[static_cast<std::size_t>(li)].lo;
       active_layer_disk_hi = layer_ranges[static_cast<std::size_t>(li)].hi;
     }
-    if (gpu_yield_ && gpu_yield_->fn) gpu_yield_->fn(gpu_yield_->user);
+    if (!give_way(err_out)) return false;
     const std::string lp = "model.layers." + std::to_string(li);
     launch_rmsnorm_bf16(d_x, get_ptr(lp + ".input_layernorm.weight"), d_norm, seq, kH, 1e-6f, false,
                         stream);
@@ -1315,8 +1327,56 @@ bool QwenImage21ModelSlot::run_stage1_encoder(
       0.0,
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_llm0).count() -
           llm_io_ms);
-  // temp_enc_slab, vis_out_slab, llm_ws ALL free here -> 0 GiB GPU RAM left from Stage 1!
   return true;
+}
+
+bool QwenImage21ModelSlot::give_way(std::string* err_out) {
+  if (!gpu_yield_ || !gpu_yield_->fn) return true;
+  if (const cudaError_t ce = cudaStreamSynchronize(cuda_ref_->stream()); ce != cudaSuccess) {
+    if (err_out) *err_out = std::string("qwen_image CUDA error: ") + cudaGetErrorString(ce);
+    return false;
+  }
+  if (gpu_yield_->fn(gpu_yield_->user)) return true;
+  if (err_out) *err_out = kGaveWay;
+  return false;
+}
+
+bool QwenImage21ModelSlot::decode(TrtPlanRunner& plan, float* latent, float* image, int height, int width,
+                                  std::string* err_out) {
+  constexpr int kChannels = 64, kColours = 4, kPixels = 16, kKeep = 16, kMargin = 4;
+  const bool live = gpu_yield_ && gpu_yield_->fn;
+  const auto rows = tiles_along(height, live ? kKeep : height, kMargin);
+  const auto columns = tiles_along(width, live ? kKeep : width, kMargin);
+  const bool whole = rows.size() * columns.size() == 1u;
+  const auto stream = cuda_ref_->stream();
+  float *piece_in = latent, *piece_out = image;
+  if (!whole) {
+    constexpr std::size_t kMost = (kKeep + 2 * kMargin) * (kKeep + 2 * kMargin) * sizeof(float);
+    const std::size_t in_b = align_up(kChannels * kMost);
+    if (!side_.at_least(in_b + kColours * kPixels * kPixels * kMost, MemKind::Device)) {
+      if (err_out) *err_out = "qwen_image failed to allocate the pieces of a picture";
+      return false;
+    }
+    piece_in = reinterpret_cast<float*>(side_.data());
+    piece_out = reinterpret_cast<float*>(side_.data() + in_b);
+    cudaMemsetAsync(image, 0, sizeof(float) * kColours * kPixels * kPixels * height * width, stream);
+  }
+  for (const Tile& y : rows) {
+    for (const Tile& x : columns) {
+      if (!give_way(err_out)) return false;
+      if (!whole) kernels::qwen_image::launch_cut_tile_f32(latent, piece_in, kChannels, y, x, width, height, stream);
+      if (!plan.set_input_shape("latent", {1, kChannels, y.to - y.from, x.to - x.from}, err_out) ||
+          !plan.set_tensor("latent", piece_in, err_out) || !plan.set_tensor("image", piece_out, err_out) ||
+          !plan.enqueue(stream, err_out)) {
+        return false;
+      }
+      if (!whole) {
+        kernels::qwen_image::launch_lay_tile_f32(piece_out, image, kColours, y.scaled(kPixels), x.scaled(kPixels),
+                                                 width * kPixels, height * kPixels, kPixels, stream);
+      }
+    }
+  }
+  return give_way(err_out);
 }
 
 bool QwenImage21ModelSlot::run_stage2a_vae_encode(
@@ -1330,18 +1390,12 @@ bool QwenImage21ModelSlot::run_stage2a_vae_encode(
   cudaStream_t stream = cuda_ref_->stream();
   const auto t0 = std::chrono::steady_clock::now();
 
-  TrtPlanRunner vae_enc;
-  {
+  TrtPlanRunner temp_enc;
+  auto& vae_enc = resident_vae_enc_.valid() ? resident_vae_enc_ : temp_enc;
+  if (!vae_enc.valid()) {
     ScopedGpuIoSuspend io_guard(gpu_yield_);
     if (!vae_enc.load(vae_enc_plan_path_, err_out)) return false;
   }
-
-  MemorySlab mean_std_slab;
-  if (!mean_std_slab.allocate(512, MemKind::Device)) return false;
-  auto* d_mean = reinterpret_cast<float*>(mean_std_slab.data());
-  auto* d_std = reinterpret_cast<float*>(mean_std_slab.data() + 256);
-  cudaMemcpyAsync(d_mean, kLatentsMean, sizeof(kLatentsMean), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_std, kLatentsStd, sizeof(kLatentsStd), cudaMemcpyHostToDevice, stream);
 
   ref_lat_toks_host.resize(resized_refs.size());
   for (std::size_t r = 0; r < resized_refs.size(); ++r) {
@@ -1351,24 +1405,27 @@ bool QwenImage21ModelSlot::run_stage2a_vae_encode(
     const std::size_t in_b = u8_b * 4;
     const std::size_t out_b = static_cast<std::size_t>(64) * hl * wl * 4;
     const std::size_t tok_b = static_cast<std::size_t>(hl) * wl * 64 * 2;
-    MemorySlab io;
-    if (!io.allocate(align_up(u8_b, 256) + align_up(in_b, 256) + align_up(out_b, 256) +
-                         align_up(tok_b, 256),
-                     MemKind::Device)) {
+    auto& io = work_;
+    if (!io.at_least(align_up(u8_b, 256) + align_up(in_b, 256) + align_up(out_b, 256) + align_up(tok_b, 256) + 512, MemKind::Device)) {
       if (err_out) *err_out = "failed to allocate VAE encode I/O slab";
       return false;
     }
     auto* d_u8 = reinterpret_cast<std::uint8_t*>(io.data());
     auto* d_in = reinterpret_cast<float*>(io.data() + align_up(u8_b, 256));
     auto* d_out = reinterpret_cast<float*>(io.data() + align_up(u8_b, 256) + align_up(in_b, 256));
-    void* d_tok = io.data() + align_up(u8_b, 256) + align_up(in_b, 256) + align_up(out_b, 256);
+    auto* d_tok = io.data() + align_up(u8_b, 256) + align_up(in_b, 256) + align_up(out_b, 256);
+    auto* d_mean = reinterpret_cast<float*>(d_tok + align_up(tok_b, 256));
+    auto* d_std = d_mean + 64;
+    cudaMemcpyAsync(d_mean, kLatentsMean, sizeof(kLatentsMean), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_std, kLatentsStd, sizeof(kLatentsStd), cudaMemcpyHostToDevice, stream);
 
     cudaMemcpyAsync(d_u8, resized_refs[r].data(), u8_b, cudaMemcpyHostToDevice, stream);
     launch_rgba_u8_to_nchw_f32(d_u8, d_in, H, W, stream);
 
-    if (!vae_enc.set_input_shape("image", {1, 4, H, W}, err_out) ||
-        !vae_enc.set_tensor("image", d_in, err_out) ||
-        !vae_enc.set_tensor("latent", d_out, err_out) || !vae_enc.enqueue(stream, err_out)) {
+    // Whole: a seam in what it is shown comes out as a stripe in what is painted.
+    if (!give_way(err_out) || !vae_enc.set_input_shape("image", {1, 4, H, W}, err_out) ||
+        !vae_enc.set_tensor("image", d_in, err_out) || !vae_enc.set_tensor("latent", d_out, err_out) ||
+        !vae_enc.enqueue(stream, err_out)) {
       return false;
     }
     launch_vae_latent_in_f32_to_tokens_bf16(d_out, d_mean, d_std, d_tok, hl, wl, stream);
@@ -1391,7 +1448,7 @@ bool QwenImage21ModelSlot::run_stage2b_dit(
     const std::vector<std::uint16_t>& ctx_bf16_host, int s_ctx,
     const std::vector<std::vector<std::uint16_t>>& ref_lat_toks_host, const std::vector<int>& rw,
     const std::vector<int>& rh, const std::vector<int>& image_slots, int tgt_w, int tgt_h,
-    std::uint64_t seed, std::vector<float>& denoised_z_chw_host, QwenImage21Timings& tm,
+    std::uint64_t seed, int steps, std::vector<float>& denoised_z_chw_host, QwenImage21Timings& tm,
     std::string* err_out) {
   using namespace kernels::qwen_image;
   cudaStream_t stream = cuda_ref_->stream();
@@ -1507,26 +1564,8 @@ bool QwenImage21ModelSlot::run_stage2b_dit(
   constexpr int kI = 12288;
   const int m_pad = (total_len + 127) & ~127;
   const std::size_t kv_pref_layer_b = static_cast<std::size_t>(prefix_len) * kH * 2;
-  const std::size_t dit_ws_bytes =
-      align_up(static_cast<std::size_t>(std::max(s_ctx, 1)) * kH * 2, 256) * 3 +  // ctx_in, txt_n, txt_h
-      align_up(static_cast<std::size_t>(tgt_n) * 64 * 4, 256) +                   // x_f32
-      align_up(static_cast<std::size_t>(tgt_n) * 64 * 2, 256) * 2 +               // x_bf16, vel_bf16
-      align_up(static_cast<std::size_t>(total_len) * kH * 2, 256) * 7 +           // h, h_pref_base, norm, q, k, v, attn
-      align_up(static_cast<std::size_t>(total_len) * (2 * kI) * 2, 256) +         // gate_up
-      align_up(static_cast<std::size_t>(total_len) * kI * 2, 256) +               // swiglu_out
-      align_up(static_cast<std::size_t>(m_pad) * (kI / 2), 256) +                 // act_fp4
-      align_up(static_cast<std::size_t>(m_pad) * (kI / 16), 256) +                // act_sf
-      align_up(static_cast<std::size_t>(total_len) * 64 * 4, 256) * 2 +           // cos, sin
-      align_up(static_cast<std::size_t>(total_len) * 4, 256) * 2 +                // seg_end, seg_causal
-      align_up(256 * 2 * 2, 256) +                                                // sin_t [2, 256]
-      align_up(kH * 2 * 2, 256) * 4 +                                             // temb1, temb_act, temb, out_sc
-      align_up(16384 * 2 * 2, 256) +                                              // mod [2, 16384]
-      align_up(static_cast<std::size_t>(tgt_n) * 64 * 4, 256) +                   // z_chw_out
-      align_up(512, 256) +                                                        // mean_std
-      (prefix_len > 0 ? align_up(kv_pref_layer_b * 64, 256) : 0ull);              // 32*(K+V) prefix cache!
-
-  MemorySlab dit_ws;
-  if (!dit_ws.allocate(dit_ws_bytes, MemKind::Device)) {
+  auto& dit_ws = work_;
+  if (!dit_ws.at_least(dit_work_bytes(tgt_n, total_len, s_ctx), MemKind::Device)) {
     if (err_out) *err_out = "failed to allocate Stage 2 DiT workspace";
     return false;
   }
@@ -1603,11 +1642,9 @@ bool QwenImage21ModelSlot::run_stage2b_dit(
                       static_cast<std::size_t>(cs.len) * kH * 2, cudaMemcpyDeviceToDevice, stream);
     } else if (cs.ref_idx >= 0) {
       const auto& rlat = ref_lat_toks_host[cs.ref_idx];
-      MemorySlab rtmp;
-      if (!rtmp.allocate(rlat.size() * 2, MemKind::Device)) return false;
-      cudaMemcpyAsync(rtmp.data(), rlat.data(), rlat.size() * 2, cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(d_q, rlat.data(), rlat.size() * 2, cudaMemcpyHostToDevice, stream);
       void* dst_h = static_cast<std::uint8_t*>(d_h_prefix) + static_cast<std::size_t>(cs.dst_off) * kH * 2;
-      if (!gemm_bf16_tn(rtmp.data(), img_in_w, dst_h, cs.len, kH, 64, stream)) return false;
+      if (!gemm_bf16_tn(d_q, img_in_w, dst_h, cs.len, kH, 64, stream)) return false;
       cudaStreamSynchronize(stream);
     }
   }
@@ -1625,8 +1662,8 @@ bool QwenImage21ModelSlot::run_stage2b_dit(
   cudaMemcpyAsync(d_x_f32, x_init_f32.data(), x_init_f32.size() * 4, cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_x_bf16, x_init_bf16.data(), x_init_bf16.size() * 2, cudaMemcpyHostToDevice, stream);
 
-  const auto sigmas = turbo_sigmas();
-  const int n_steps = static_cast<int>(sigmas.size()) - 1;  // 8 official Turbo steps
+  const auto sigmas = turbo_sigmas(steps);
+  const int n_steps = static_cast<int>(sigmas.size()) - 1;
   double sin_freqs[128];
   for (int i = 0; i < 128; ++i) {
     sin_freqs[i] = std::exp(-std::log(10000.0) * static_cast<double>(i) / 128.0);
@@ -1716,7 +1753,7 @@ bool QwenImage21ModelSlot::run_stage2b_dit(
     }
 
     for (int b = 0; b < 32; ++b) {
-      if (gpu_yield_ && gpu_yield_->fn) gpu_yield_->fn(gpu_yield_->user);
+      if (!give_way(err_out)) return false;
       const auto& blk = blks[b];
 
       // 1. Modulated LN + QKV
@@ -1820,8 +1857,9 @@ bool QwenImage21ModelSlot::run_stage3_vae_decode(const std::vector<float>& denoi
   cudaStream_t stream = cuda_ref_->stream();
   const auto t0 = std::chrono::steady_clock::now();
 
-  TrtPlanRunner vae_dec;
-  {
+  TrtPlanRunner temp_dec;
+  auto& vae_dec = resident_vae_dec_.valid() ? resident_vae_dec_ : temp_dec;
+  if (!vae_dec.valid()) {
     ScopedGpuIoSuspend io_guard(gpu_yield_);
     if (!vae_dec.load(vae_dec_plan_path_, err_out)) return false;
   }
@@ -1831,9 +1869,8 @@ bool QwenImage21ModelSlot::run_stage3_vae_decode(const std::vector<float>& denoi
   const std::size_t z_b = static_cast<std::size_t>(64) * th * tw * 4;
   const std::size_t img_f32_b = static_cast<std::size_t>(4) * tgt_h * tgt_w * 4;
   const std::size_t img_u8_b = static_cast<std::size_t>(4) * tgt_h * tgt_w;
-  MemorySlab io;
-  if (!io.allocate(align_up(z_b, 256) + align_up(img_f32_b, 256) + align_up(img_u8_b, 256),
-                   MemKind::Device)) {
+  auto& io = work_;
+  if (!io.at_least(align_up(z_b, 256) + align_up(img_f32_b, 256) + align_up(img_u8_b, 256), MemKind::Device)) {
     if (err_out) *err_out = "failed to allocate VAE decode I/O slab";
     return false;
   }
@@ -1843,11 +1880,7 @@ bool QwenImage21ModelSlot::run_stage3_vae_decode(const std::vector<float>& denoi
       reinterpret_cast<std::uint8_t*>(io.data() + align_up(z_b, 256) + align_up(img_f32_b, 256));
 
   cudaMemcpyAsync(d_z, denoised_z_chw_host.data(), z_b, cudaMemcpyHostToDevice, stream);
-  if (!vae_dec.set_input_shape("latent", {1, 64, th, tw}, err_out) ||
-      !vae_dec.set_tensor("latent", d_z, err_out) ||
-      !vae_dec.set_tensor("image", d_img_f32, err_out) || !vae_dec.enqueue(stream, err_out)) {
-    return false;
-  }
+  if (!decode(vae_dec, d_z, d_img_f32, th, tw, err_out)) return false;
   launch_nchw_f32_to_rgba_u8(d_img_f32, d_img_u8, tgt_h, tgt_w, stream);
   out_rgba.resize(img_u8_b);
   cudaMemcpyAsync(out_rgba.data(), d_img_u8, img_u8_b, cudaMemcpyDeviceToHost, stream);
@@ -1890,6 +1923,14 @@ bool QwenImage21ModelSlot::run(const QwenImage21Request& req, std::vector<std::u
   }
   const auto t_all0 = std::chrono::steady_clock::now();
   QwenImage21Timings tm{};
+  struct Tidy {
+    QwenImage21ModelSlot& m;
+    ~Tidy() {
+      if (!m.staged_nvme_) return;
+      m.work_.release();
+      m.side_.release();
+    }
+  } const tidy{*this};
 
   // Resize reference images (multiples of 32) and resolve target output dimensions
   int tgt_w = std::max(256, (req.width / 16) * 16);
@@ -1925,9 +1966,9 @@ bool QwenImage21ModelSlot::run(const QwenImage21Request& req, std::vector<std::u
     return false;
   }
 
-  // Stage 2b: 32L DiT 8-step Euler CFG=1 with prefix KV cache -> denoised latent on host, then DiT freed!
+  // Stage 2b: 32L DiT Euler CFG=1 with prefix KV cache -> denoised latent on host, then DiT freed!
   std::vector<float> denoised_z;
-  if (!run_stage2b_dit(ctx_bf16, s_ctx, ref_lat_toks, rw, rh, image_slots, tgt_w, tgt_h, req.seed,
+  if (!run_stage2b_dit(ctx_bf16, s_ctx, ref_lat_toks, rw, rh, image_slots, tgt_w, tgt_h, req.seed, req.steps,
                        denoised_z, tm, err_out)) {
     return false;
   }
@@ -1944,6 +1985,28 @@ bool QwenImage21ModelSlot::run(const QwenImage21Request& req, std::vector<std::u
   if (timings_out) *timings_out = tm;
   return true;
 #endif
+}
+
+std::size_t QwenImage21ModelSlot::dit_work_bytes(int tgt_n, int total_len, int s_ctx) {
+  constexpr std::size_t kH = 4096, kI = 12288;
+  const std::size_t target = tgt_n, total = total_len, words = std::max(s_ctx, 1);
+  const std::size_t m_pad = (total + 127) & ~std::size_t{127};
+  return align_up(words * kH * 2, 256) * 3 +               // ctx_in, txt_n, txt_h
+         align_up(target * 64 * 4, 256) +                  // x_f32
+         align_up(target * 64 * 2, 256) * 2 +              // x_bf16, vel_bf16
+         align_up(total * kH * 2, 256) * 7 +               // h, h_pref_base, norm, q, k, v, attn
+         align_up(total * (2 * kI) * 2, 256) +             // gate_up
+         align_up(total * kI * 2, 256) +                   // swiglu_out
+         align_up(m_pad * (kI / 2), 256) +                 // act_fp4
+         align_up(m_pad * (kI / 16), 256) +                // act_sf
+         align_up(total * 64 * 4, 256) * 2 +               // cos, sin
+         align_up(total * 4, 256) * 2 +                    // seg_end, seg_causal
+         align_up(256 * 2 * 2, 256) +                      // sin_t [2, 256]
+         align_up(kH * 2 * 2, 256) * 4 +                   // temb1, temb_act, temb, out_sc
+         align_up(16384 * 2 * 2, 256) +                    // mod [2, 16384]
+         align_up(target * 64 * 4, 256) +                  // z_chw_out
+         align_up(512, 256) +                              // mean_std
+         align_up((total - target) * kH * 2 * 64, 256);    // 32*(K+V) prefix cache!
 }
 
 }  // namespace glitter

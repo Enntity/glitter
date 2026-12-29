@@ -82,7 +82,7 @@ class QwenImage21ModelSlot final : public ModelSlot {
                          std::string* err_out = nullptr);
 
   // Pure CPU helpers (unit-testable on host-only macOS!)
-  static std::vector<float> turbo_sigmas();
+  static std::vector<float> turbo_sigmas(int steps);
   static void compute_edit_resize(int orig_w, int orig_h, int resolution, int& out_w, int& out_h);
   static void resize_rgba_bilinear(const std::uint8_t* src, int sw, int sh, int dw, int dh,
                                    std::vector<std::uint8_t>& dst);
@@ -116,6 +116,13 @@ class QwenImage21ModelSlot final : public ModelSlot {
                      const MixedLin& l, void* out_bf16, int m, std::uint8_t* tmp_fp4,
                      std::uint8_t* tmp_sf, cudaStream_t stream);
 
+  /// Let whoever has waited go first. Called often enough that nobody waits long: what is already under way
+  /// cannot be taken back, so there must be little of it.
+  bool give_way(std::string* err_out);
+
+  /// `height` x `width` latents to a picture. At once it holds the GPU for seconds, so on a call it goes piece by piece.
+  bool decode(TrtPlanRunner& plan, float* latent, float* image, int height, int width, std::string* err_out);
+
   // Stage 1: Qwen3-VL-8B ViT + 36L LLM -> filtered context [S_ctx, 4096] BF16 on host + image_slots
   bool run_stage1_encoder(const QwenImage21Request& req,
                           const std::vector<std::vector<std::uint8_t>>& resized_refs,
@@ -130,12 +137,12 @@ class QwenImage21ModelSlot final : public ModelSlot {
                               std::vector<std::vector<std::uint16_t>>& ref_lat_toks_host,
                               QwenImage21Timings& tm, std::string* err_out);
 
-  // Stage 2b: 32L Qwen-Image-2.1-Turbo DiT (8-step Euler CFG=1, Step 0 prefix KV cache!)
+  // Stage 2b: 32L Qwen-Image-2.1-Turbo DiT (Euler CFG=1, Step 0 prefix KV cache!)
   bool run_stage2b_dit(const std::vector<std::uint16_t>& ctx_bf16_host, int s_ctx,
                        const std::vector<std::vector<std::uint16_t>>& ref_lat_toks_host,
                        const std::vector<int>& rw, const std::vector<int>& rh,
                        const std::vector<int>& image_slots, int tgt_w, int tgt_h,
-                       std::uint64_t seed, std::vector<float>& denoised_z_chw_host,
+                       std::uint64_t seed, int steps, std::vector<float>& denoised_z_chw_host,
                        QwenImage21Timings& tm, std::string* err_out);
 
   // Stage 3: TRT RGBA VAE decode -> RGBA8 [H, W, 4]
@@ -169,6 +176,12 @@ class QwenImage21ModelSlot final : public ModelSlot {
   // Optional resident weight slabs when `staged_nvme_ == false`
   MemorySlab resident_enc_slab_;
   MemorySlab resident_dit_slab_;
+  // Taking or giving back memory stops everybody's work on the GPU, at worst for seconds. A resident model keeps
+  // what a picture needed for the next one: `side_` for what is still there while a stage uses `work_`.
+  MemorySlab work_, side_;
+  /// What the painting itself takes, for pictures of so many latents, those of its references and words included.
+  [[nodiscard]] static std::size_t dit_work_bytes(int tgt_n, int total_len, int s_ctx);
+  TrtPlanRunner resident_vae_enc_, resident_vae_dec_;
 };
 
 }  // namespace glitter

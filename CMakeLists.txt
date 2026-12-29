@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.22)
-project(glitter VERSION 0.3.0 LANGUAGES CXX)
+project(glitter VERSION 0.4.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -141,6 +141,7 @@ set(GLITTER_RUNTIME_SOURCES
 if(GLITTER_ENABLE_CUDA)
   list(APPEND GLITTER_RUNTIME_SOURCES
     src/cuda/cuda_ctx.cu
+    src/cuda/live_detail.cu
     src/cuda/kernels_sm121.cu
   )
 endif()
@@ -274,6 +275,22 @@ glitter_add_sparkle(parakeet
   sparkles/parakeet/sparkle_parakeet.cpp
 )
 target_link_libraries(glitter_sparkle_parakeet PRIVATE glitter_trt)
+
+# 3d1. Live pictures to twice their size through a small TRT network
+glitter_add_sparkle(upscale
+  sparkles/upscale/sparkle_upscale.cpp
+)
+target_link_libraries(glitter_sparkle_upscale PRIVATE glitter_trt)
+
+# 3d2. Fish Audio Realtime1-Mini-ATD Turn Detector Sparkle (pure SM121 CUDA + cuBLAS, ZERO TRT!)
+set(ATD_SOURCES
+  sparkles/atd/atd.cpp
+  sparkles/atd/sparkle_atd.cpp
+)
+if(GLITTER_ENABLE_CUDA)
+  list(APPEND ATD_SOURCES sparkles/atd/kernels_atd.cu)
+endif()
+glitter_add_sparkle(atd IEEE_CUDA ${ATD_SOURCES})
 
 # 3e. SparkScore d3-ultra 27B NVFP4/FP8 Scorer Sparkle — pure SM121 CUDA + cuBLASLt + TMA!
 find_package(JPEG QUIET)
@@ -524,6 +541,8 @@ add_custom_target(sparkles ALL DEPENDS
   glitter_sparkle_drama3
   glitter_sparkle_flashhead
   glitter_sparkle_parakeet
+  glitter_sparkle_upscale
+  glitter_sparkle_atd
   glitter_sparkle_sparkscore
   glitter_sparkle_inkling
   glitter_sparkle_sparkqwen
@@ -550,7 +569,7 @@ set_target_properties(glitter PROPERTIES
 # `glitter install <name>` reads the catalog from beside the binary.
 configure_file(sparkles/catalog.json "${CMAKE_BINARY_DIR}/catalog.json" COPYONLY)
 
-add_executable(glitter_tests tests/test_glitter.cpp)
+add_executable(glitter_tests tests/test_glitter.cpp sparkles/flashhead/wander_bank.cpp)
 glitter_apply_compile_flags(glitter_tests)
 target_link_libraries(glitter_tests PRIVATE glitter_runtime)
 add_dependencies(glitter_tests sparkles)
@@ -615,6 +634,19 @@ set_target_properties(parakeet_tests PROPERTIES
   INSTALL_RPATH "${GLITTER_RPATH_BIN}"
 )
 
+add_executable(atd_tests
+  tests/test_atd.cpp
+  ${ATD_SOURCES}
+)
+target_include_directories(atd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sparkles/atd")
+glitter_apply_compile_flags(atd_tests IEEE_CUDA)
+target_link_libraries(atd_tests PRIVATE glitter_runtime)
+add_dependencies(atd_tests glitter_sparkle_atd)
+set_target_properties(atd_tests PROPERTIES
+  BUILD_RPATH "${GLITTER_RPATH_BIN}"
+  INSTALL_RPATH "${GLITTER_RPATH_BIN}"
+)
+
 # ---------------------------------------------------------------------------
 # 5. Install SDK (`cmake --install` -> `find_package(Glitter)` for out-of-tree Sparkles)
 # ---------------------------------------------------------------------------
@@ -650,3 +682,17 @@ install(FILES
   "${CMAKE_CURRENT_BINARY_DIR}/GlitterConfigVersion.cmake"
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Glitter"
 )
+
+# Offline Studio renderer. No adapter dependencies in the serving executable.
+if(GLITTER_ENABLE_CUDA AND GLITTER_ENABLE_TRT)
+  add_executable(glitter-guided-motion tools/guided/render.cpp tools/guided/unpack.cu)
+  glitter_apply_compile_flags(glitter-guided-motion IEEE_CUDA)
+  target_include_directories(glitter-guided-motion PRIVATE sparkles/ltx23)
+  target_link_libraries(glitter-guided-motion PRIVATE glitter_sparkle_ltx25 glitter_runtime
+                        glitter_trt CUDA::cublas CUDA::cudart)
+  set_target_properties(glitter-guided-motion PROPERTIES
+    BUILD_RPATH "${GLITTER_RPATH_BIN};${GLITTER_RPATH_BIN}/sparkles"
+    INSTALL_RPATH "${GLITTER_RPATH_BIN}/../${CMAKE_INSTALL_LIBDIR};${GLITTER_RPATH_BIN}/sparkles")
+  install(TARGETS glitter-guided-motion RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  install(TARGETS glitter_sparkle_ltx25 LIBRARY DESTINATION "${CMAKE_INSTALL_BINDIR}/sparkles")
+endif()

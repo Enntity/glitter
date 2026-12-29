@@ -24,6 +24,16 @@ void launch_swizzle_sf_nvfp4(const std::uint8_t* src_nk_fp8, std::uint8_t* dst_s
                              cudaStream_t stream);
 void launch_quant_fp4_swizzled_bf16(const void* act_bf16, std::uint8_t* q_out,
                                     std::uint8_t* sf_swz_out, int m, int k, cudaStream_t stream);
+// MXFP8: E4M3 with one power of two for each 32 values.
+// `launch_swizzle_sf_nvfp4` places its scales too, when told half the columns. In `nvfp4_cublaslt_prewarm` a shape
+// is MXFP8 with 0x80 in its fourth number.
+void launch_quant_fp8_swizzled_bf16(const void* x_bf16, std::uint8_t* q_out, std::uint8_t* sf_swz_out,
+                                    int rows, int k, cudaStream_t stream);
+bool mxfp8_cublaslt_gemm_tn(const void* act_bf16, std::uint8_t* act_fp8_ws, std::uint8_t* act_sf_ws,
+                            const std::uint8_t* weight_fp8, const std::uint8_t* weight_sf_swizzled,
+                            void* out_bf16, int m, int n, int k, cudaStream_t stream);
+/// For the self-test: how far an MXFP8 product is from the BF16 one, as a share of it. Below 0 is a failure.
+float mxfp8_gemm_error();
 // 2-level NVFP4 weight quantizer (matches tools/pack_ltx23.py scale2 convention; for load-time gate weights).
 void launch_quant_fp4_weight_2level_bf16(const void* w_bf16, std::uint8_t* q_out,
                                          std::uint8_t* sf_swz_out, float inv_scale2, int n, int k,
@@ -242,6 +252,8 @@ void launch_gaussian_noise_bf16(void* out_bf16, std::uint64_t seed, int total_el
                                 cudaStream_t stream);
 void launch_copy_clean_prefix_bf16(const void* clean_seq_bf16, void* latent_seq_bf16, int n_tokens,
                                    int channels, cudaStream_t stream);
+/// `vel` becomes `scale` times as far from itself towards `wanted`.
+void launch_guide_velocity_bf16(void* vel_bf16, const void* wanted_bf16, float scale, int n, cudaStream_t stream);
 void launch_euler_rf_step_bf16(void* sample_seq_bf16, const void* vel_seq_bf16, float sigma,
                                float sigma_next, int n_clean_toks, int total_toks, int channels,
                                cudaStream_t stream);

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -82,7 +83,7 @@ class Qwen4PleTable {
     Resident = 2,
   };
 
-  Qwen4PleTable() = default;
+  Qwen4PleTable();
   ~Qwen4PleTable();
 
   Qwen4PleTable(const Qwen4PleTable&) = delete;
@@ -136,6 +137,8 @@ class Qwen4PleTable {
   std::uint64_t total_rows_{0};
   std::uint32_t head_dim_{128};
   float weight_scale_{1.0f};
+  struct GatherPool;
+  std::unique_ptr<GatherPool> gather_pool_;
 };
 
 }  // namespace glitter::sparkqwen

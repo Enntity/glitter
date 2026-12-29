@@ -59,8 +59,7 @@ bool ParakeetModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt,
 }
 
 void ParakeetModelSlot::unload(SparkleRuntime& /*rt*/) noexcept {
-  enc_trt_.release();
-  io_slab_.release();
+  release();
   cuda_ref_ = nullptr;
   bus_ref_ = nullptr;
 }
@@ -92,6 +91,9 @@ bool ParakeetModelSlot::command(std::string_view cmd, std::string_view json_args
     std::string wav_path, topic;
     (void)json::get_string(json_args, "wav_path", wav_path);
     (void)json::get_string(json_args, "topic", topic);
+    std::vector<std::string> words;
+    (void)json::get_string_array(json_args, "words", words);
+    expect(words);
 
     if (!wav_path.empty()) {
       std::ifstream f(wav_path, std::ios::binary | std::ios::ate);

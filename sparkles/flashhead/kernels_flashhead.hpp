@@ -3,6 +3,22 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace glitter::kernels::flashhead {
+
+/// Weight in the clean estimate of each new latent frame of the last visible one, or of that frame of the way
+/// she is to go, if there is one.
+struct PoseHold {
+  float w[3]{};
+#if defined(__CUDACC__)
+  __host__ __device__
+#endif
+  constexpr float at(int f) const { return f >= 0 && f < 3 ? w[f] : 0.0f; }
+  /// Nothing is left of what the model says.
+  [[nodiscard]] constexpr bool whole() const { return w[0] == 1.0f && w[1] == 1.0f && w[2] == 1.0f; }
+};
+
+}  // namespace glitter::kernels::flashhead
+
 #if GLITTER_HAS_CUDA
 #include <cuda_runtime.h>
 
@@ -79,7 +95,8 @@ void launch_flash_attn_d128_bf16(const void* q, const void* k, const void* v, vo
 void launch_lab_match_to_rgb_and_tail9_fp16(const void* cthw_in, const float* src_stats,
                                             const float ref_lab[6], float strength,
                                             std::uint8_t* rgb_u8_out, void* tail9_fp16_opt,
-                                            int frames, int hw_len, cudaStream_t stream);
+                                            int frames, int hw_len, cudaStream_t stream,
+                                            const float* from_lab = nullptr);
 
 void launch_patchify_cat_bf16(const void* x, const void* y, void* out, int c_ch, int spatial_len,
                               cudaStream_t stream);
@@ -106,7 +123,8 @@ void launch_epilogue_bf16(const void* gemm_out, const void* bias, const void* bl
                           int residual_mode, int gate_slot, cudaStream_t stream);
 void launch_euler_step_bf16(void* noise, const void* flow_pred, const void* next_eps,
                             const void* motion_prefix, float t_cur, float t_next, int grid_f,
-                            int hw_len, int motion_f, int total_elems, cudaStream_t stream);
+                            int hw_len, int motion_f, int total_elems, cudaStream_t stream,
+                            const void* way = nullptr, PoseHold hold = {});
 
 /// GPU-native Wav2Vec2 window packer: `[50, 12, 768]` FP16 -> `first[46080]` + `latter[4*110592]` BF16.
 /// Eliminates Atlas's 920 KB D2H + CPU repack + 980 KB H2D stall every video chunk!

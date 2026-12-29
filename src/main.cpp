@@ -1240,7 +1240,12 @@ int main(int argc, char** argv) {
     return cmd_call(argv[0], argv[2], argv[3], argc >= 5 ? argv[4] : "{}");
   }
   if (cmd == "serve-sparkscore") return cmd_serve_sparkscore(argc, argv);
-  if (cmd == "serve-avatar" || cmd == "serve-presence") return cmd_serve_avatar(argc, argv);
+  if (cmd == "serve-avatar" || cmd == "serve-presence") {
+    // By default a kernel is loaded when it is first used. That takes memory from the driver, which can
+    // hold everything on a busy GPU up for seconds. Nobody waits for it here.
+    ::setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    return cmd_serve_avatar(argc, argv);
+  }
   if (cmd == "bench-drama3") return cmd_bench_drama3(argc, argv);
   if (cmd == "bench-flashhead") return cmd_bench_flashhead(argc, argv);
   if (cmd == "avatar-unified") return cmd_avatar_unified(argc, argv);

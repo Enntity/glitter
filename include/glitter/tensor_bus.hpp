@@ -3,9 +3,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "glitter/dtype.hpp"
 
@@ -28,6 +29,7 @@ struct BusTensor {
 class TensorBus {
  public:
   void publish(BusTensor tensor) {
+    std::lock_guard<std::mutex> lk(mu_);
     for (auto& slot : slots_) {
       if (slot.topic == tensor.topic) {
         tensor.seq = slot.seq + 1;
@@ -39,17 +41,23 @@ class TensorBus {
     slots_.push_back(std::move(tensor));
   }
 
+  /// Valid until something else is published on this topic, which only its own users do.
   [[nodiscard]] const BusTensor* latest(std::string_view topic) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
     for (const auto& slot : slots_) {
       if (slot.topic == topic) return &slot;
     }
     return nullptr;
   }
 
-  void clear() noexcept { slots_.clear(); }
+  void clear() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    slots_.clear();
+  }
 
  private:
-  std::vector<BusTensor> slots_;
+  mutable std::mutex mu_;
+  std::deque<BusTensor> slots_;  // topics keep their place when another is added
 };
 
 }  // namespace glitter

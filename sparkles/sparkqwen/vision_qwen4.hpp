@@ -74,6 +74,10 @@ struct DecodedImage {
                                       std::string_view declared_fmt, const Qwen4VisionConfig& cfg,
                                       DecodedImage& out, std::string* err_out = nullptr);
 
+/// How a picture of this width and height is cut into patches.
+[[nodiscard]] bool fit_qwen4_image(DecodedImage& image, const Qwen4VisionConfig& cfg,
+                                   std::string* err_out = nullptr);
+
 /// Convenience wrapper: decode `data:image/...;base64,...` directly into `DecodedImage`.
 [[nodiscard]] bool decode_qwen4_image_url(std::string_view url, const Qwen4VisionConfig& cfg,
                                           DecodedImage& out, std::string* err_out = nullptr);

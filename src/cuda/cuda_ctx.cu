@@ -31,12 +31,16 @@ std::byte* cuda_alloc_slab(std::size_t bytes, MemKind kind) {
     }
     return static_cast<std::byte*>(ptr);
   }
+  if (kind == MemKind::HostLocked) {
+    if (cudaMallocHost(&ptr, bytes) != cudaSuccess) return nullptr;
+    return static_cast<std::byte*>(ptr);
+  }
   return nullptr;
 }
 
-void cuda_free_slab(std::byte* ptr, MemKind /*kind*/) noexcept {
+void cuda_free_slab(std::byte* ptr, MemKind kind) noexcept {
   if (ptr) {
-    cudaFree(ptr);
+    kind == MemKind::HostLocked ? cudaFreeHost(ptr) : cudaFree(ptr);
   }
 }
 

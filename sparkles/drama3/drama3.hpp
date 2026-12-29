@@ -1,10 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "bpe.hpp"
@@ -95,6 +98,15 @@ struct Drama3SamplingParams {
   int ras_top_k{30};
 };
 
+/// Whether stopping, the first of `logits`, is the likeliest thing to do. Drawn by chance it can lose even then,
+/// and a voice with nothing left to say makes words up.
+inline bool line_is_over(const std::vector<float>& logits) {
+  return std::max_element(logits.begin(), logits.end()) == logits.begin();
+}
+
+/// The most codec frames that `text` can take, read slowly: digits take the longest for what they are.
+inline int longest_speech(std::string_view text) { return 64 + 4 * static_cast<int>(text.size()); }
+
 struct Drama3Report {
   double load_secs{0.0};
   std::size_t prompt_len{0};
@@ -115,6 +127,11 @@ struct Drama3Report {
 ///
 /// Shares Glitter's WeightArena, KvPagePool (for the 10 FullAttn layers),
 /// Scratchpad, and primary CUDA stream with all co-resident models.
+/// Of a layer in 8 bits with a BF16 scale per 32 weights. 0: it is only read as it is.
+constexpr std::size_t q8_bytes(std::size_t rows, std::size_t cols) {
+  return rows % 2 || cols % 32 ? 0 : (rows * cols + rows * cols / 16 + 255) & ~std::size_t{255};
+}
+
 class Drama3ModelSlot final : public ModelSlot {
  public:
   Drama3ModelSlot(ModelId id, std::string name);
@@ -215,7 +232,7 @@ class Drama3ModelSlot final : public ModelSlot {
   void consume_audio_ms(double ms) noexcept { buffered_audio_ms_ = std::max(0.0, buffered_audio_ms_ - ms); }
   [[nodiscard]] double buffered_audio_ms() const noexcept { return buffered_audio_ms_; }
   [[nodiscard]] bool utterance_active() const noexcept { return active_; }
-  [[nodiscard]] bool graph_captured() const noexcept { return graph_captured_ || cfg_graph_captured_; }
+  [[nodiscard]] bool graph_captured() const noexcept { return graph_captured_; }
   [[nodiscard]] bool tower_graph_captured() const noexcept { return tower_graph_captured_; }
   [[nodiscard]] bool cfg_active() const noexcept { return cfg_active_; }
   [[nodiscard]] float active_cfg_gamma() const noexcept { return cfg_active_ ? cfg_gamma_ : 1.0f; }
@@ -236,14 +253,14 @@ class Drama3ModelSlot final : public ModelSlot {
  private:
   struct DramaLinW {
     bool is_nvfp4{false};
-    bool is_fp8{false};
     int rows{0};
     int cols{0};
     const void* bf16{nullptr};
     const std::uint8_t* w{nullptr};
     const std::uint8_t* s{nullptr};
-    const float* fp8_row_scale{nullptr};
     float s2{1.0f};
+    const std::int8_t* q8{nullptr};  // the same weights again, for one row at a time
+    const void* q8_scale{nullptr};
   };
   struct MoeSlabW {
     const std::uint8_t* w{nullptr};
@@ -298,17 +315,26 @@ class Drama3ModelSlot final : public ModelSlot {
   void launch_lin_swiglu(void* out_bf16, const void* x_bf16, const DramaLinW& gate,
                          const DramaLinW& up, void* scratch_up_bf16, int rows, int M, int K,
                          cudaStream_t stream);
-  void run_backbone_layers(int rows, int pos_start, const int* pos_dev, void* x_in_out,
-                           void* act_buf, float* gdn_h, float* gdn_conv,
-                           const std::uint32_t* fa_bt, cudaStream_t stream);
-  void run_backbone_cfg_pair(void* x_in_out, void* act_buf, cudaStream_t stream);
+  /// Consecutive rows of one text, with what was there before them. In a recorded graph its place is on the device.
+  struct Sequence {
+    int rows;
+    float *gdn_h, *gdn_conv;
+    const std::uint32_t* pages;
+    int pos_start;
+    const int* pos_dev;
+  };
+  void run_backbone_layers(std::initializer_list<Sequence> sequences, void* x_in_out, void* act_buf,
+                           cudaStream_t stream);
   void run_tower_layer(const TowerLayerW& l, int layer_idx, const void* h_in, void* h_out,
                        int rows, int pos_start, const int* pos_dev, bool has_shared,
                        const std::uint32_t* code_ids_dev, const std::uint32_t* is_sem_dev,
                        const void* shared_in_dev, void* act_buf, std::size_t act_cap,
                        cudaStream_t stream);
+  // One frame's work. It reads all that changes from the GPU, so it can be recorded once.
+  void run_decode_body(cudaStream_t stream);
+  void run_cfg_decode_body(cudaStream_t stream);
   void run_tower_decode_body(cudaStream_t stream);
-  bool sample_sem_and_run_tower(bool can_capture_graph, std::array<std::uint32_t, 11>& out_frame,
+  bool sample_sem_and_run_tower(std::array<std::uint32_t, 11>& out_frame,
                                 cudaStream_t stream);
 #endif
   bool ensure_pages_for(std::vector<std::vector<std::uint32_t>>& pages,
@@ -339,6 +365,7 @@ class Drama3ModelSlot final : public ModelSlot {
   std::vector<DramaLinW> cb_heads_;
 
   // Persistent GPU state (GDN states, FullAttn block tables, Tower KV, decode graph slab, DAC)
+  MemorySlab tower_q8_slab_;
   MemorySlab state_slab_;
   float* gdn_h_state_{nullptr};          // 30 x [32, 128, 128] FP32 (conditioned seq 0)
   float* gdn_conv_state_{nullptr};       // 30 x [8192, 4] FP32 (conditioned seq 0)
@@ -386,7 +413,6 @@ class Drama3ModelSlot final : public ModelSlot {
   TowerStepArgs* pinned_tower_args_{nullptr};
 #endif
   bool graph_captured_{false};
-  bool cfg_graph_captured_{false};
   bool tower_graph_captured_{false};
 
   // Active utterance state
@@ -442,6 +468,8 @@ class Drama3ModelSlot final : public ModelSlot {
   };
   std::array<PrefixCacheSlot, kMaxPrefixCacheSlots> prefix_cache_{};
   std::uint64_t prefix_cache_clock_{0};
+  /// What was kept of the first `len` frames of this prompt, which counts as a use of it.
+  PrefixCacheSlot* kept_prefix(const std::vector<std::array<std::uint32_t, 11>>& prompt, int len);
   bool last_prefix_cache_hit_{false};
 
   // Sparkle runtime & prompt state
@@ -453,6 +481,7 @@ class Drama3ModelSlot final : public ModelSlot {
   const GpuYieldHook* gpu_yield_{nullptr};
   std::size_t pcm_read_cursor_{0};
   std::size_t last_prompt_frames_{0};
+  bool staged_paused_{false};
 };
 
 }  // namespace glitter

@@ -1190,6 +1190,35 @@ void launch_euler_step_f32_vel_bf16(float* x_f32, const void* vel_bf16, void* x_
       static_cast<__nv_bfloat16*>(x_bf16_out), n, dt);
 }
 
+__global__ void k_cut_tile(const float* whole, float* tile, int channels, Tile y, Tile x, int width, int height) {
+  const int h = y.to - y.from, w = x.to - x.from;
+  const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<long>(channels) * h * w) return;
+  const int c = static_cast<int>(i / (h * w)), row = static_cast<int>(i / w % h), col = static_cast<int>(i % w);
+  tile[i] = whole[(static_cast<long>(c) * height + y.from + row) * width + x.from + col];
+}
+
+__global__ void k_lay_tile(const float* tile, float* whole, int channels, Tile y, Tile x, int width, int height, int fade) {
+  const int h = y.to - y.from, w = x.to - x.from;
+  const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<long>(channels) * h * w) return;
+  const int c = static_cast<int>(i / (h * w)), row = y.from + static_cast<int>(i / w % h), col = x.from + static_cast<int>(i % w);
+  whole[(static_cast<long>(c) * height + row) * width + col] +=
+      y.weight(row, height, fade) * x.weight(col, width, fade) * tile[i];
+}
+
+void launch_cut_tile_f32(const float* whole, float* tile, int channels, const Tile& y, const Tile& x, int width,
+                         int height, cudaStream_t stream) {
+  const long n = static_cast<long>(channels) * (y.to - y.from) * (x.to - x.from);
+  k_cut_tile<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(whole, tile, channels, y, x, width, height);
+}
+
+void launch_lay_tile_f32(const float* tile, float* whole, int channels, const Tile& y, const Tile& x, int width,
+                         int height, int fade, cudaStream_t stream) {
+  const long n = static_cast<long>(channels) * (y.to - y.from) * (x.to - x.from);
+  k_lay_tile<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(tile, whole, channels, y, x, width, height, fade);
+}
+
 void launch_vae_latent_in_f32_to_tokens_bf16(const float* z_chw, const float* mean_64,
                                              const float* std_64, void* tok_bf16, int h_lat,
                                              int w_lat, cudaStream_t stream) {

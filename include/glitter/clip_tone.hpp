@@ -2,12 +2,28 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 namespace glitter {
+
+/// Runs `work(frame)` for every frame of a clip, on several cores at once.
+template <typename Work>
+void each_frame(int count, const Work& work) {
+  const int cores = static_cast<int>(std::thread::hardware_concurrency()) / 2;
+  std::atomic<int> next{0};
+  const auto run = [&] {
+    for (int f; (f = next++) < count;) work(f);
+  };
+  std::vector<std::thread> others;
+  for (int i = 1; i < std::min({cores, count, 8}); ++i) others.emplace_back(run);
+  run();
+  for (auto& t : others) t.join();
+}
 
 /// Brings every frame of a filmed clip onto the tones of the portrait it was filmed from.
 ///
@@ -71,16 +87,19 @@ inline void match_clip_tone(std::uint8_t* frames, int count, int width, int heig
     }
   };
 
-  std::vector<Block> home, now;
+  std::vector<Block> home;
   measure(portrait, nullptr, nullptr, home, nullptr);
-  std::vector<float> corr(blocks), xs, ys, miss;
-  std::vector<int> still;
-  std::array<std::array<float, 2>, 3> tone{{{1, 0}, {1, 0}, {1, 0}}};  // gain, offset per channel
+  struct Fit {
+    std::array<std::array<float, 2>, 3> tone{{{1, 0}, {1, 0}, {1, 0}}};  // gain, offset per channel
+    bool ok = false;
+  };
+  std::vector<Fit> fits(count);
 
-  for (int f = 0; f < count; ++f) {
-    std::uint8_t* frame = frames + static_cast<std::size_t>(f) * frame_bytes;
-    measure(frame, portrait, &home, now, &corr);
-    still.clear();
+  each_frame(count, [&](int f) {
+    std::vector<Block> now;
+    std::vector<float> corr(blocks), xs, ys, miss;
+    std::vector<int> still;
+    measure(frames + static_cast<std::size_t>(f) * frame_bytes, portrait, &home, now, &corr);
     for (int b = 0; b < blocks; ++b) {
       const bool flat = now[b].grey_dev < kFlat && home[b].grey_dev < kFlat &&
                         std::fabs(now[b].grey_mean - home[b].grey_mean) < kSameLevel;
@@ -88,7 +107,7 @@ inline void match_clip_tone(std::uint8_t* frames, int count, int width, int heig
         still.push_back(b);
       }
     }
-    auto fitted = tone;
+    auto& fitted = fits[f].tone;
     bool ok = static_cast<int>(still.size()) >= std::max(8, blocks / 10);
     for (int c = 0; c < 3 && ok; ++c) {
       xs.clear(), ys.clear();
@@ -124,8 +143,15 @@ inline void match_clip_tone(std::uint8_t* frames, int count, int width, int heig
       ok = ok && gain >= kMinGain && gain <= kMaxGain;
       fitted[c] = {gain, offset};
     }
-    if (ok) tone = fitted;
+    fits[f].ok = ok;
+  });
+  for (int f = 0; f < count; ++f) {
+    if (!fits[f].ok) fits[f].tone = f ? fits[f - 1].tone : Fit{}.tone;
+  }
 
+  each_frame(count, [&](int f) {
+    std::uint8_t* frame = frames + static_cast<std::size_t>(f) * frame_bytes;
+    const auto& tone = fits[f].tone;
     std::array<std::array<std::uint8_t, 256>, 3> lut;
     for (int c = 0; c < 3; ++c) {
       for (int v = 0; v < 256; ++v) {
@@ -136,7 +162,132 @@ inline void match_clip_tone(std::uint8_t* frames, int count, int width, int heig
     for (std::size_t p = 0; p < frame_bytes; p += 3) {
       frame[p] = lut[0][frame[p]], frame[p + 1] = lut[1][frame[p + 1]], frame[p + 2] = lut[2][frame[p + 2]];
     }
+  });
+}
+
+/// Keeps the face the colour it has in the portrait. What stands still says nothing about skin,
+/// which a video model lets drift to grey, pink or yellow within a clip. The colour a face centres
+/// on is followed from frame to frame, and pixels near it are shifted by what it strayed. Their
+/// brightness stays, and so does every other colour. The colour in the upper corners of the portrait
+/// is the backdrop's, and no skin, however warm a wall may be.
+inline void match_skin_tone(std::uint8_t* frames, int count, int width, int height,
+                            const std::uint8_t* portrait) {
+  using Colour = std::array<float, 2>;     // blue and red difference
+  constexpr float kNear = 7.0f;            // how far around the centre a colour still counts for it
+  constexpr float kShift = 9.0f;           // and is shifted with it
+  constexpr float kWall = 4.0f;            // how far around the backdrop's colour nothing is taken for skin
+  constexpr float kLost = 16.0f;           // further than any drift: something else fills the view
+  constexpr int kSmooth = 3;               // frames to either side, so the shift does not flicker
+  if (count <= 0 || width < 64 || height < 64) return;
+  const std::size_t frame_bytes = static_cast<std::size_t>(width) * height * 3;
+  const auto split = [](const std::uint8_t* p, float& y) {
+    y = 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
+    return Colour{0.564f * (p[2] - y), 0.713f * (p[0] - y)};
+  };
+  // Darker than this is hair, a pupil or a shadow, which says little about colour. Half the light on the
+  // face is enough for one that is dark itself.
+  float dark = 35.0f;
+  const auto middle = [](std::vector<float> of) {
+    std::nth_element(of.begin(), of.begin() + of.size() / 2, of.end());
+    return of[of.size() / 2];
+  };
+  Colour wall{};
+  {
+    std::vector<float> blue, red;
+    for (int y = 0; y < height / 8; y += 2) {
+      for (int x = 0; x < width / 5; x += 2) {
+        for (const int at : {x, width - 1 - x}) {
+          float light = 0;
+          const Colour c = split(portrait + (static_cast<std::size_t>(y) * width + at) * 3, light);
+          blue.push_back(c[0]), red.push_back(c[1]);
+        }
+      }
+    }
+    wall = {middle(blue), middle(red)};
   }
+  const auto near = [](const Colour& c, const Colour& at, float how) {
+    const float db = c[0] - at[0], dr = c[1] - at[1];
+    return std::exp(-(db * db + dr * dr) / (2 * how * how));
+  };
+  // The centre of the colours around `at`, within the given part of a frame.
+  const auto centre = [&](const std::uint8_t* rgb, float x0, float x1, float y0, float y1, Colour& at) {
+    std::vector<Colour> seen;
+    for (int y = static_cast<int>(height * y0); y < static_cast<int>(height * y1); y += 2) {
+      for (int x = static_cast<int>(width * x0); x < static_cast<int>(width * x1); x += 2) {
+        float light = 0;
+        const Colour c = split(rgb + (static_cast<std::size_t>(y) * width + x) * 3, light);
+        if (light > dark) seen.push_back(c);
+      }
+    }
+    for (int round = 0; round < 6; ++round) {
+      double total = 0, blue = 0, red = 0;
+      for (const Colour& c : seen) {
+        const double w = near(c, at, kNear) * (1 - near(c, wall, kWall));
+        total += w, blue += w * c[0], red += w * c[1];
+      }
+      if (total < seen.size() * 0.05 || total < 50) return false;
+      at = {static_cast<float>(blue / total), static_cast<float>(red / total)};
+    }
+    return true;
+  };
+
+  // Start from the middle colour of the middle of the portrait's face.
+  Colour home{};
+  {
+    std::vector<Colour> face;
+    std::vector<float> lights, blue, red;
+    for (int y = height * 22 / 100; y < height * 55 / 100; y += 2) {
+      for (int x = width * 38 / 100; x < width * 62 / 100; x += 2) {
+        face.push_back(split(portrait + (static_cast<std::size_t>(y) * width + x) * 3, lights.emplace_back()));
+      }
+    }
+    dark = std::clamp(middle(lights) / 2, 4.0f, dark);
+    for (std::size_t i = 0; i < face.size(); ++i) {
+      if (lights[i] > dark) blue.push_back(face[i][0]), red.push_back(face[i][1]);
+    }
+    if (blue.empty()) return;
+    home = {middle(blue), middle(red)};
+    if (!centre(portrait, 0.38f, 0.62f, 0.22f, 0.55f, home)) return;
+  }
+  std::vector<Colour> track(count);
+  Colour at = home;
+  for (int f = 0; f < count; ++f) {
+    Colour found = at;
+    if (centre(frames + f * frame_bytes, 0.28f, 0.72f, 0.15f, 0.65f, found) &&
+        std::hypot(found[0] - home[0], found[1] - home[1]) < kLost) {
+      at = found;
+    }
+    track[f] = at;
+  }
+  each_frame(count, [&](int f) {
+    Colour now{};
+    for (int k = -kSmooth; k <= kSmooth; ++k) {
+      const Colour& c = track[std::clamp(f + k, 0, count - 1)];
+      now[0] += c[0] / (2 * kSmooth + 1), now[1] += c[1] / (2 * kSmooth + 1);
+    }
+    const float blue = home[0] - now[0], red = home[1] - now[1];
+    if (std::hypot(blue, red) < 0.5f) return;
+    std::vector<float> weight(256 * 256);  // of a colour difference, each from -128 to 127
+    for (int b = 0; b < 256; ++b) {
+      for (int r = 0; r < 256; ++r) {
+        const Colour c{b - 128.0f, r - 128.0f};
+        weight[b * 256 + r] = near(c, now, kShift) * (1 - near(c, wall, kWall));
+      }
+    }
+    std::uint8_t* frame = frames + f * frame_bytes;
+    for (std::size_t i = 0; i < frame_bytes; i += 3) {
+      std::uint8_t* p = frame + i;
+      float light = 0;
+      const Colour c = split(p, light);
+      const int bin = (static_cast<int>(std::lround(c[0])) + 128) * 256 + static_cast<int>(std::lround(c[1])) + 128;
+      const float w = weight[bin] * std::clamp((light / dark - 0.57f) / 0.86f, 0.0f, 1.0f);
+      const float db = w * blue / 0.564f, dr = w * red / 0.713f;
+      const float dg = -(0.299f * dr + 0.114f * db) / 0.587f;
+      p[0] = static_cast<std::uint8_t>(std::clamp(std::lround(p[0] + dr), 0L, 255L));
+      p[1] = static_cast<std::uint8_t>(std::clamp(std::lround(p[1] + dg), 0L, 255L));
+      p[2] = static_cast<std::uint8_t>(std::clamp(std::lround(p[2] + db), 0L, 255L));
+    }
+  });
 }
 
 }  // namespace glitter

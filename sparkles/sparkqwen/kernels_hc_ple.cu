@@ -176,6 +176,67 @@ __global__ void ple_conv_state_advance_kernel(float* __restrict__ conv_state,
   }
 }
 
+// Multi-branch read-only dilated causal PLE conv matching `kernels/ple.cu:ple_conv` (`state` layout
+// `[state_len, channels]`), without mutating `state`. Grid `(ceil(channels / 256), num_branches)`.
+__global__ void ple_conv_varlen_readonly_kernel(const float* __restrict__ x,
+                                                const float* __restrict__ gated,
+                                                const __nv_bfloat16* __restrict__ weight,
+                                                const float* __restrict__ state,
+                                                float* __restrict__ out,
+                                                const int* __restrict__ cu_seqlens,
+                                                std::uint32_t num_branches,
+                                                std::uint32_t channels, std::uint32_t k_size,
+                                                std::uint32_t dilation) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t b = blockIdx.y;
+  if (c >= channels || b >= num_branches) return;
+  const std::uint32_t tok0 = static_cast<std::uint32_t>(cu_seqlens[b]);
+  const std::uint32_t len = static_cast<std::uint32_t>(cu_seqlens[b + 1]) - tok0;
+  const std::uint32_t state_len = (k_size - 1u) * dilation;
+
+  for (std::uint32_t t = 0u; t < len; ++t) {
+    float acc = 0.0f;
+    for (std::uint32_t j = 0u; j < k_size; ++j) {
+      const int back = static_cast<int>((k_size - 1u - j) * dilation);
+      const int src = static_cast<int>(t) - back;
+      float xv = 0.0f;
+      if (src >= 0) {
+        xv = x[static_cast<std::size_t>(tok0 + static_cast<std::uint32_t>(src)) * channels + c];
+      } else {
+        const int si = static_cast<int>(state_len) + src;
+        if (si >= 0) xv = state[static_cast<std::size_t>(si) * channels + c];
+      }
+      acc += xv * __bfloat162float(weight[static_cast<std::size_t>(c) * k_size + j]);
+    }
+    const std::size_t row_off = static_cast<std::size_t>(tok0 + t) * channels + c;
+    const float sig = 1.0f / (1.0f + expf(-acc));
+    out[row_off] = gated[row_off] + acc * sig;
+  }
+}
+
+__global__ void gather_rows_f32_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                       const std::uint32_t* __restrict__ row_indices,
+                                       std::uint32_t num_rows, std::uint32_t row_elems) {
+  const std::uint32_t r = blockIdx.y;
+  const std::uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= num_rows || col >= row_elems) return;
+  const std::uint32_t src_r = row_indices[r];
+  dst[static_cast<std::size_t>(r) * row_elems + col] =
+      src[static_cast<std::size_t>(src_r) * row_elems + col];
+}
+
+__global__ void gather_rows_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src,
+                                               float* __restrict__ dst,
+                                               const std::uint32_t* __restrict__ row_indices,
+                                               std::uint32_t num_rows, std::uint32_t row_elems) {
+  const std::uint32_t r = blockIdx.y;
+  const std::uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= num_rows || col >= row_elems) return;
+  const std::uint32_t src_r = row_indices[r];
+  dst[static_cast<std::size_t>(r) * row_elems + col] =
+      __bfloat162float(src[static_cast<std::size_t>(src_r) * row_elems + col]);
+}
+
 // ── Exact Single-DRAM-Pass 2-Read Threshold Top-K (k <= 64, ~100x faster than 64-pass scan!) ──
 
 constexpr int kTopKBlocks = 64;
@@ -920,6 +981,47 @@ void launch_ple_gate_conv_add(float* hidden_f32, const void* key_bf16, const voi
       conv_state_f32, scratch_out_f32, num_tokens, channels, conv_k, dilation);
   const std::uint32_t total = num_tokens * channels;
   ple_add_highway<<<(total + 255u) / 256u, 256, 0, s>>>(scratch_out_f32, hidden_f32, total);
+}
+
+void launch_ple_gate_conv_add_varlen_readonly(
+    float* hidden_f32, const void* key_bf16, const void* value_bf16,
+    const float* norm_query_w_f32, const float* norm_key_w_f32, const float* norm_conv_w_f32,
+    const void* conv_w_bf16, const float* conv_state_f32, float* scratch_gated_f32,
+    float* scratch_normed_f32, float* scratch_out_f32, const int* d_cu_seqlens,
+    std::uint32_t num_branches, std::uint32_t total_tokens, std::uint32_t hidden_size,
+    std::uint32_t hc_mult, std::uint32_t conv_k, std::uint32_t dilation, float eps, void* stream) {
+  if (total_tokens == 0 || num_branches == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t channels = hc_mult * hidden_size;
+  ple_gate<<<total_tokens, PLE_BLOCK, 0, s>>>(
+      hidden_f32, static_cast<const __nv_bfloat16*>(key_bf16),
+      static_cast<const __nv_bfloat16*>(value_bf16), norm_query_w_f32, norm_key_w_f32,
+      norm_conv_w_f32, scratch_gated_f32, scratch_normed_f32, hidden_size, hc_mult, eps);
+  dim3 cgrid((channels + 255u) / 256u, num_branches, 1u);
+  ple_conv_varlen_readonly_kernel<<<cgrid, 256, 0, s>>>(
+      scratch_normed_f32, scratch_gated_f32, static_cast<const __nv_bfloat16*>(conv_w_bf16),
+      conv_state_f32, scratch_out_f32, d_cu_seqlens, num_branches, channels, conv_k, dilation);
+  const std::uint32_t total = total_tokens * channels;
+  ple_add_highway<<<(total + 255u) / 256u, 256, 0, s>>>(scratch_out_f32, hidden_f32, total);
+}
+
+void launch_gather_rows_f32(const float* src_f32, float* dst_f32,
+                            const std::uint32_t* d_row_indices, std::uint32_t num_rows,
+                            std::uint32_t row_elems, void* stream) {
+  if (num_rows == 0 || row_elems == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  dim3 grid((row_elems + 255u) / 256u, num_rows, 1u);
+  gather_rows_f32_kernel<<<grid, 256, 0, s>>>(src_f32, dst_f32, d_row_indices, num_rows, row_elems);
+}
+
+void launch_gather_rows_bf16_to_f32(const void* src_bf16, float* dst_f32,
+                                    const std::uint32_t* d_row_indices, std::uint32_t num_rows,
+                                    std::uint32_t row_elems, void* stream) {
+  if (num_rows == 0 || row_elems == 0) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  dim3 grid((row_elems + 255u) / 256u, num_rows, 1u);
+  gather_rows_bf16_to_f32_kernel<<<grid, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(src_bf16),
+                                                      dst_f32, d_row_indices, num_rows, row_elems);
 }
 
 void launch_ple_conv_state_advance(float* conv_state_f32, const float* saved_normed_f32,

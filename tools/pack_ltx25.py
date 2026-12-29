@@ -35,6 +35,7 @@ from pack_avatarlive import (  # noqa: E402
     SafetensorsFile,
     StreamingGlitWriter,
     f32_to_bf16_bytes,
+    quantize_mxfp8_b32,
     quantize_nvfp4_b16,
 )
 
@@ -189,6 +190,10 @@ def pack_dit(
             pw, ps, psc = quantize_nvfp4_b16(w_f32, use_cuda)
             writer.add(f"{dst_p}.w", DTYPE_NVFP4_E2M1, (M, K // 2), pw, psc)
             writer.add(f"{dst_p}.s", DTYPE_FP8_E4M3, (M, K // 16), ps, 1.0)
+        elif prec == "mxfp8":
+            pw, ps = quantize_mxfp8_b32(w_f32, use_cuda)
+            writer.add(f"{dst_p}.w", DTYPE_FP8_E4M3, (M, K), pw)
+            writer.add(f"{dst_p}.s", DTYPE_FP8_E4M3, (M, K // 32), ps)  # the bytes are E8M0
         else:
             writer.add(f"{dst_p}.w", DTYPE_BF16, (M, K), f32_to_bf16_bytes(w_f32))
         writer.add(f"{dst_p}.b", DTYPE_BF16, (M,), f32_to_bf16_bytes(b_f32))
@@ -601,7 +606,7 @@ def main() -> None:
     p_dit = sub.add_parser("dit", help="Pack LTX-2.5 22B transformer into .glit")
     p_dit.add_argument("--ckpt", type=Path, required=True)
     p_dit.add_argument("--out", type=Path, required=True)
-    p_dit.add_argument("--precision", choices=["nvfp4", "bf16"], default="nvfp4")
+    p_dit.add_argument("--precision", choices=["nvfp4", "mxfp8", "bf16"], default="nvfp4")
     p_dit.add_argument("--bf16-last-blocks", type=int, default=0,
                        help="Keep last N transformer blocks in full BF16 (6 = Lightricks official NVFP4 recipe)")
     p_dit.add_argument("--cpu", action="store_true")

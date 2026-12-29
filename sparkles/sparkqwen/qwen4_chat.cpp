@@ -396,7 +396,7 @@ std::vector<EncodeSegment> build_qwen4_chat_segments(
     } else if (m.role == "user") {
       sp("<|im_start|>user\n");
       emit_content(m, false);
-      sp("<|im_end|>\n");
+      if (add_generation_prompt || i + 1 < msgs.size()) sp("<|im_end|>\n");
     } else if (m.role == "tool") {
       sp("<|im_start|>tool\n");
       emit_content(m, false);
@@ -407,7 +407,9 @@ std::vector<EncodeSegment> build_qwen4_chat_segments(
       const std::string tr = trim_copy(m.reasoning_content);
       if (!tr.empty()) dt(tr);
       sp("</think>");
-      emit_content(m, true);
+      const bool open = !add_generation_prompt && i + 1 == msgs.size();
+      emit_content(m, !open);
+      if (open) break;
       for (const auto& tc : m.tool_calls) {
         const auto pairs = parse_flat_json_args(tc.arguments_json);
         std::ostringstream body;
@@ -541,12 +543,16 @@ void parse_qwen4_turn(std::string_view raw, bool prefilled_think_open,
 Qwen4ToolChoiceState::Qwen4ToolChoiceState(inkling::ToolChoiceMode mode,
                                            std::string_view forced_tool_name,
                                            const Qwen4Tokenizer& tok, bool start_in_thinking,
-                                           bool skip_thinking)
+                                           bool skip_thinking, bool tool_first,
+                                           std::string_view opens_with,
+                                           const std::map<std::string, std::string, std::less<>>& first_arguments)
     : mode_(mode),
       think_close_id_(tok.think_close_id()),
       tool_open_id_(tok.tool_call_open_id()),
       im_end_id_(tok.im_end_id()),
-      eot_id_(tok.eot_id()) {
+      eot_id_(tok.eot_id()),
+      tok_(&tok),
+      first_arguments_(first_arguments) {
   if (mode_ == inkling::ToolChoiceMode::Named && !forced_tool_name.empty()) {
     // Force canonical Qwen4 XML tool invocation prefix: `<tool_call>\n<function=NAME>\n`
     force_seq_.push_back(tool_open_id_);
@@ -556,8 +562,16 @@ Qwen4ToolChoiceState::Qwen4ToolChoiceState(inkling::ToolChoiceMode mode,
   } else if (mode_ == inkling::ToolChoiceMode::Named) {
     mode_ = inkling::ToolChoiceMode::Auto;
   }
+  if (mode_ != inkling::ToolChoiceMode::Named && !opens_with.empty()) {
+    opening_ = tok.encode(std::string(opens_with), false).front();
+  }
 
-  if (start_in_thinking && !skip_thinking) {
+  // For a low-latency action round, start the existing XML tool grammar
+  // immediately. The name, arguments and any later calls are still sampled.
+  if (tool_first && skip_thinking && mode_ == inkling::ToolChoiceMode::Required) {
+    force_seq_.push_back(tool_open_id_);
+    state_ = State::PendingForce;
+  } else if (start_in_thinking && !skip_thinking) {
     state_ = State::InThinking;
   } else if (mode_ == inkling::ToolChoiceMode::Named) {
     state_ = State::PendingForce;
@@ -575,7 +589,6 @@ void Qwen4ToolChoiceState::on_thinking_closed() noexcept {
 }
 
 bool Qwen4ToolChoiceState::next_forced_token(std::uint32_t& out_id) noexcept {
-  if (mode_ != inkling::ToolChoiceMode::Named) return false;
   if (state_ == State::PendingForce) {
     if (force_seq_.empty()) {
       state_ = State::Done;
@@ -591,6 +604,25 @@ bool Qwen4ToolChoiceState::next_forced_token(std::uint32_t& out_id) noexcept {
     return true;
   }
   return false;
+}
+
+void Qwen4ToolChoiceState::picked(std::uint32_t id) {
+  if (first_arguments_.empty()) return;
+  if (id == tool_open_id_) {
+    calling_.emplace();
+  } else if (calling_) {
+    *calling_ += tok_->decode_token(id);
+    if (!calling_->ends_with(">\n")) return;
+    const std::string call = *std::exchange(calling_, std::nullopt);
+    constexpr std::string_view kOpen = "<function=";
+    const auto at = call.find(kOpen);
+    if (at == std::string::npos) return;
+    const auto name = std::string_view(call).substr(at + kOpen.size(), call.size() - at - kOpen.size() - 2);
+    if (const auto it = first_arguments_.find(name); it != first_arguments_.end()) {
+      force_seq_ = tok_->encode("<parameter=" + it->second + ">\n", false);
+      state_ = State::PendingForce;
+    }
+  }
 }
 
 void Qwen4ToolChoiceState::filter_candidates(std::vector<std::pair<float, std::uint32_t>>& topk,
@@ -636,6 +668,10 @@ std::uint32_t Qwen4ToolChoiceState::start_forcing() noexcept {
 std::uint32_t Qwen4ToolChoiceState::intercept_sampled_token(std::uint32_t sampled_id,
                                                             bool in_thinking_before) noexcept {
   if (sampled_id == tool_open_id_) saw_tool_invoke_ = true;
+  if (!in_thinking_before) {
+    const auto opening = std::exchange(opening_, std::nullopt);
+    if (opening && sampled_id != tool_open_id_ && sampled_id != im_end_id_ && sampled_id != eot_id_) return *opening;
+  }
 
   if (mode_ == inkling::ToolChoiceMode::Required && !in_thinking_before && !saw_tool_invoke_) {
     if (sampled_id == im_end_id_ || sampled_id == eot_id_) {
@@ -997,6 +1033,8 @@ bool Qwen4SseStreamer::on_token(std::uint32_t tok_id, std::string_view piece,
   }
   if (tok_id == tok.tool_call_open_id()) {
     if (!flush_utf8_carry(in_thinking_ ? "reasoning_content" : "content")) return false;
+    // The name of the tool can take a while. What was said before it is complete now.
+    if (std::exchange(saying_, false) && !emit_delta("content", "\n")) return false;
     in_tool_call_ = true;
     tool_state_ = ToolStreamState::WaitFn;
     tool_header_emitted_ = false;
@@ -1018,6 +1056,7 @@ bool Qwen4SseStreamer::on_token(std::uint32_t tok_id, std::string_view piece,
   if (in_thinking_) {
     return emit_buffered_text("reasoning_content", piece);
   }
+  saying_ = true;
   return emit_buffered_text("content", piece);
 }
 

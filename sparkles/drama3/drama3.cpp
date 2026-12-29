@@ -97,6 +97,7 @@ int sample_semantic_ras(const std::vector<float>& logits, std::deque<int>& win,
                         const Drama3SamplingParams& sp, std::uint64_t& rng) {
   const float u1 = next_u01(rng);
   const float u2 = next_u01(rng);
+  if (line_is_over(logits)) return 0;
   int chosen = sample_top_k_top_p(logits, sp.temperature, sp.top_k, sp.top_p, u1);
   // Redraw only repeated semantic tokens (never redraw EOS = 0), matching official Drama 3 RAS.
   if (sp.ras_window > 0) {
@@ -228,26 +229,22 @@ bool Drama3ModelSlot::load(const std::string& glit_path, const std::string& dac_
     }
     if (tv->dtype == DType::BF16) {
       out.is_nvfp4 = false;
-      out.is_fp8 = false;
       out.rows = tv->rank >= 1 ? static_cast<int>(tv->shape[0]) : 0;
       out.cols = tv->rank >= 2 ? static_cast<int>(tv->shape[1]) : 0;
       out.bf16 = slab_base + tv->rel_offset;
       out.w = nullptr;
       out.s = nullptr;
-      out.fp8_row_scale = nullptr;
       out.s2 = 1.0f;
       return true;
     }
     if (tv->dtype == DType::NVFP4_E2M1) {
       out.is_nvfp4 = true;
-      out.is_fp8 = false;
       out.rows = tv->rank >= 1 ? static_cast<int>(tv->shape[0]) : 0;
       out.cols = tv->rank >= 2 ? static_cast<int>(tv->shape[1] * 2) : 0;
       out.bf16 = nullptr;
       out.w = reinterpret_cast<const std::uint8_t*>(slab_base + tv->rel_offset);
       out.s2 = tv->tensor_scale;
       out.s = static_cast<const std::uint8_t*>(upload(pref + ".s"));
-      out.fp8_row_scale = nullptr;
       return out.w && out.s;
     }
     if (err_out) *err_out = "Drama3 unsupported linear dtype for " + pref + ".w";
@@ -420,49 +417,27 @@ bool Drama3ModelSlot::load(const std::string& glit_path, const std::string& dac_
   dac_pcm_dev_ = ba.take<float>(kDacWindowFrames * kDacHopSamples);
 
 #if GLITTER_HAS_CUDA
-  // Keep 13L residual tower + 9 codebook heads in lossless BF16 by default: codebooks 1..9 carry
-  // breath noise, vocal fry, sibilance, and laugh micro-acoustics, and BF16 tower runs at ~18.6 ms/f
-  // (2.5x faster than real-time) with zero extra Arena VRAM. Set GLITTER_DRAMA3_FP8_TOWER=1 (or
-  // GLITTER_DRAMA3_BF16_TOWER=0) to quantize tower + cb_heads in-place to FP8 E4M3 (~14.1 ms/f).
-  const char* env_fp8_tw = std::getenv("GLITTER_DRAMA3_FP8_TOWER");
-  const char* env_bf16_tw = std::getenv("GLITTER_DRAMA3_BF16_TOWER");
-  const bool want_fp8_tower =
-      (env_fp8_tw && env_fp8_tw[0] == '1') || (env_bf16_tw && env_bf16_tw[0] == '0');
-  if (cuda.ready() && want_fp8_tower && prefill_dequant_buf_) {
-    auto quant_lin_inplace = [&](DramaLinW& lin) -> bool {
-      if (lin.is_nvfp4 || lin.is_fp8 || !lin.bf16 || lin.rows <= 0 || lin.cols <= 0 ||
-          (lin.cols & 15) != 0)
-        return true;
-      const std::size_t fp8_bytes = static_cast<std::size_t>(lin.rows) * lin.cols;
-      if (fp8_bytes > prefill_dequant_bytes_) return true;
-      std::byte* scale_mem = arena.alloc(static_cast<std::size_t>(lin.rows) * sizeof(float));
-      if (!scale_mem) return false;
-      auto* row_scales = reinterpret_cast<float*>(scale_mem);
-      auto* tmp_fp8 = static_cast<std::uint8_t*>(prefill_dequant_buf_);
-      kernels::drama3::launch_quant_bf16_to_fp8_rowscale(lin.bf16, tmp_fp8, row_scales, lin.rows,
-                                                         lin.cols, cuda.stream());
-      // Overwrite first half of the resident BF16 weight buffer in-place (zero extra VRAM!)
-      cudaMemcpyAsync(const_cast<void*>(lin.bf16), tmp_fp8, fp8_bytes, cudaMemcpyDeviceToDevice,
-                      cuda.stream());
-      lin.is_fp8 = true;
-      lin.w = reinterpret_cast<const std::uint8_t*>(lin.bf16);
-      lin.fp8_row_scale = row_scales;
-      lin.bf16 = nullptr;
-      return true;
-    };
-    auto quant_tower_layer = [&](TowerLayerW& tl) -> bool {
-      return quant_lin_inplace(tl.eh) && quant_lin_inplace(tl.qkv) && quant_lin_inplace(tl.o) &&
-             quant_lin_inplace(tl.w1) && quant_lin_inplace(tl.w3) && quant_lin_inplace(tl.w2);
-    };
-    bool q_ok = true;
-    for (auto& tl : tower_shared_) q_ok = q_ok && quant_tower_layer(tl);
-    for (auto& tl : tower_res_) q_ok = q_ok && quant_tower_layer(tl);
-    for (auto& ch : cb_heads_) q_ok = q_ok && quant_lin_inplace(ch);
-    cudaStreamSynchronize(cuda.stream());
-    if (q_ok) {
-      weight_bytes_ = arena.used_bytes() - arena_start;
-      std::fprintf(stderr, "[glitter-drama3] tower + cb_heads quantized in-place to FP8 E4M3 (2x faster tower decode)\n");
+  // The tower and its codebook heads carry breath, vocal fry and laughter. They run once per voice frame,
+  // as fast as their weights can be read, so that is done from a copy half the size. Without room for it
+  // they are read as they are.
+  std::vector<DramaLinW*> tower;
+  for (auto* layers : {&tower_shared_, &tower_res_})
+    for (auto& l : *layers) tower.insert(tower.end(), {&l.eh, &l.qkv, &l.o, &l.w1, &l.w3, &l.w2});
+  for (auto& head : cb_heads_) tower.push_back(&head);
+  const auto size = [](const DramaLinW& l) { return l.bf16 ? q8_bytes(l.rows, l.cols) : 0; };
+  std::size_t total = 0;
+  for (const auto* l : tower) total += size(*l);
+  if (cuda.ready() && total && tower_q8_slab_.allocate(total, MemKind::Device)) {
+    auto* at = tower_q8_slab_.data();
+    for (auto* l : tower) {
+      if (!size(*l)) continue;
+      l->q8 = reinterpret_cast<std::int8_t*>(at);
+      l->q8_scale = at + static_cast<std::size_t>(l->rows) * l->cols;
+      kernels::drama3::launch_quant_bf16_to_q8(l->bf16, reinterpret_cast<std::int8_t*>(at),
+                                               const_cast<void*>(l->q8_scale), l->rows, l->cols, cuda.stream());
+      at += size(*l);
     }
+    if (!cuda.sync()) return false;
   }
 #endif
 
@@ -474,6 +449,15 @@ bool Drama3ModelSlot::load(const std::string& glit_path, const std::string& dac_
       if (err_out) *err_out = "failed to allocate pinned Drama3 host staging buffers";
       return false;
     }
+    // Now, because it takes memory: during a call that stops everybody's work on the GPU.
+    const auto record = [&](CudaGraphSlot& graph, void (Drama3ModelSlot::*body)(cudaStream_t)) {
+      if (!graph.begin_capture(cuda.stream())) return false;
+      (this->*body)(cuda.stream());
+      return graph.end_capture(cuda.stream());
+    };
+    graph_captured_ = record(bb_decode_graph_, &Drama3ModelSlot::run_decode_body) &&
+                      record(bb_cfg_decode_graph_, &Drama3ModelSlot::run_cfg_decode_body);
+    tower_graph_captured_ = record(tower_decode_graph_, &Drama3ModelSlot::run_tower_decode_body);
   }
 #endif
 
@@ -530,6 +514,7 @@ void Drama3ModelSlot::reset_utterance(KvPagePool& kv_pool) {
     pages.clear();
   }
   active_ = false;
+  staged_paused_ = false;
   has_pending_frame_ = false;
   next_pos_ = 0;
   unc_next_pos_ = 0;
@@ -549,15 +534,8 @@ void Drama3ModelSlot::reset_utterance(KvPagePool& kv_pool) {
 void Drama3ModelSlot::launch_lin_rows(void* out_bf16, const void* x_bf16, const DramaLinW& lin,
                                       int rows, int M, int K, cudaStream_t stream) {
   const std::size_t bf16_w_bytes = static_cast<std::size_t>(M) * K * 2;
-  if (lin.is_fp8) {
-    if (rows >= 16 && prefill_dequant_buf_ != nullptr && bf16_w_bytes <= prefill_dequant_bytes_) {
-      kernels::drama3::launch_dequant_fp8_to_bf16(lin.w, lin.fp8_row_scale, prefill_dequant_buf_, M,
-                                                  K, stream);
-      if (kernels::drama3::gemm_bf16_tn(x_bf16, prefill_dequant_buf_, out_bf16, rows, M, K, stream))
-        return;
-    }
-    kernels::drama3::launch_fp8_gemv_rows_bf16(out_bf16, x_bf16, lin.w, lin.fp8_row_scale, rows, M,
-                                               K, stream);
+  if (rows == 1 && lin.q8) {
+    kernels::drama3::launch_q8_gemv_bf16(out_bf16, x_bf16, lin.q8, lin.q8_scale, M, K, stream);
   } else if (lin.is_nvfp4) {
     if (rows >= 16 && prefill_dequant_buf_ != nullptr && bf16_w_bytes <= prefill_dequant_bytes_) {
       kernels::drama3::launch_dequant_nvfp4_to_bf16(lin.w, lin.s, lin.s2, prefill_dequant_buf_, M,
@@ -577,13 +555,13 @@ void Drama3ModelSlot::launch_lin_rows(void* out_bf16, const void* x_bf16, const 
 void Drama3ModelSlot::launch_lin_swiglu(void* out_bf16, const void* x_bf16, const DramaLinW& gate,
                                         const DramaLinW& up, void* scratch_up_bf16, int rows, int M,
                                         int K, cudaStream_t stream) {
-  if (rows == 1 && gate.is_fp8 && up.is_fp8) {
-    kernels::drama3::launch_fp8_gemv_swiglu_bf16(out_bf16, x_bf16, gate.w, gate.fp8_row_scale, up.w,
-                                                 up.fp8_row_scale, M, K, stream);
+  if (rows == 1 && gate.q8 && up.q8) {
+    kernels::drama3::launch_q8_gemv_swiglu_bf16(out_bf16, x_bf16, gate.q8, gate.q8_scale, up.q8, up.q8_scale,
+                                                M, K, stream);
   } else if (rows == 1 && gate.is_nvfp4 && up.is_nvfp4) {
     kernels::launch_nvfp4_gemv_swiglu_bf16(out_bf16, x_bf16, gate.w, gate.s, gate.s2, up.w, up.s,
                                            up.s2, M, K, stream);
-  } else if (rows < 8 && !gate.is_nvfp4 && !gate.is_fp8 && !up.is_nvfp4 && !up.is_fp8) {
+  } else if (rows < 8 && !gate.is_nvfp4 && !up.is_nvfp4) {
     kernels::launch_bf16_gemv_swiglu_rows_bf16(out_bf16, x_bf16, gate.bf16, up.bf16, rows, M, K,
                                                stream);
   } else {
@@ -593,13 +571,17 @@ void Drama3ModelSlot::launch_lin_swiglu(void* out_bf16, const void* x_bf16, cons
   }
 }
 
-void Drama3ModelSlot::run_backbone_layers(int rows, int pos_start, const int* pos_dev,
-                                          void* x_in_out, void* act_buf, float* gdn_h,
-                                          float* gdn_conv, const std::uint32_t* fa_bt,
-                                          cudaStream_t stream) {
+void Drama3ModelSlot::run_backbone_layers(std::initializer_list<Sequence> sequences, void* x_in_out,
+                                          void* act_buf, cudaStream_t stream) {
+  int rows = 0;
+  bool decode = true;
+  for (const Sequence& s : sequences) {
+    rows += s.rows;
+    decode &= s.rows == 1;
+  }
   const std::size_t r = static_cast<std::size_t>(rows);
   const std::size_t base_off = align256(static_cast<std::size_t>(max_seq_len_) * 20 * 1024);
-  const std::size_t cap = (rows == 1) ? (2 * 1024 * 1024) : (prefill_scratch_bytes_ - base_off);
+  const std::size_t cap = decode ? (2 * 1024 * 1024) : (prefill_scratch_bytes_ - base_off);
   BumpAlloc ba{static_cast<std::byte*>(act_buf), static_cast<std::byte*>(act_buf) + cap};
 
   auto* x_norm = ba.take<std::uint16_t>(r * cfg_.hidden);
@@ -625,12 +607,13 @@ void Drama3ModelSlot::run_backbone_layers(int rows, int pos_start, const int* po
   auto* routed_down = ba.take<std::uint16_t>(r * cfg_.top_k * cfg_.hidden);
   auto* sh_down = ba.take<std::uint16_t>(r * cfg_.hidden);
   auto* split_kv_buf =
-      (rows == 1) ? ba.take<float>(static_cast<std::size_t>(cfg_.num_q_heads) * 24 * (cfg_.head_dim + 2))
-                  : nullptr;
+      decode ? ba.take<float>(static_cast<std::size_t>(cfg_.num_q_heads) * 24 * (cfg_.head_dim + 2))
+             : nullptr;
   auto* moe_grp_offsets =
       (rows >= 4 && cfg_.num_experts <= 256) ? ba.take<std::uint32_t>(cfg_.num_experts + 1) : nullptr;
   auto* moe_grp_idx =
       (rows >= 4 && cfg_.num_experts <= 256) ? ba.take<std::uint32_t>(r * cfg_.top_k) : nullptr;
+  auto* pair_entries = rows == 2 ? ba.take<kernels::drama3::Cfg2MoeEntry>(2 * cfg_.top_k) : nullptr;
 
   int gdn_idx = 0;
   int fa_idx = 0;
@@ -646,34 +629,44 @@ void Drama3ModelSlot::run_backbone_layers(int rows, int pos_start, const int* po
                                                     l.gdn_dt_bias, gdn_gate, gdn_beta, rows,
                                                     cfg_.lin_nv, cfg_.hidden, stream);
 
-      float* conv_st = gdn_conv + static_cast<std::size_t>(gdn_idx) * 8192 * 4;
-      float* h_st =
-          gdn_h + static_cast<std::size_t>(gdn_idx) * cfg_.lin_nv * cfg_.lin_kd * cfg_.lin_vd;
+      const std::size_t c_off = static_cast<std::size_t>(gdn_idx) * 8192 * 4;
+      const std::size_t h_off =
+          static_cast<std::size_t>(gdn_idx) * cfg_.lin_nv * cfg_.lin_kd * cfg_.lin_vd;
       ++gdn_idx;
-
-      kernels::drama3::launch_gdn_conv1d_silu_l2norm_bf16(
-          conv_st, qkv, l.gdn_conv, qkv_sm, rows, cfg_.lin_nk, cfg_.lin_nv, cfg_.lin_kd, stream);
-      kernels::drama3::launch_gdn_recurrence_bf16(h_st, qkv_sm, gdn_gate, gdn_beta, y_or_gate, rows,
-                                                  cfg_.lin_nk, cfg_.lin_nv, cfg_.lin_kd, stream);
+      std::size_t at = 0;
+      for (const Sequence& s : sequences) {
+        kernels::drama3::launch_gdn_conv1d_silu_l2norm_bf16(
+            s.gdn_conv + c_off, qkv + at * 8192, l.gdn_conv, qkv_sm + at * 8192, s.rows, cfg_.lin_nk,
+            cfg_.lin_nv, cfg_.lin_kd, stream);
+        kernels::drama3::launch_gdn_recurrence_bf16(
+            s.gdn_h + h_off, qkv_sm + at * 8192, gdn_gate + at * 32, gdn_beta + at * 32,
+            y_or_gate + at * 4096, s.rows, cfg_.lin_nk, cfg_.lin_nv, cfg_.lin_kd, stream);
+        at += static_cast<std::size_t>(s.rows);
+      }
       kernels::drama3::launch_gdn_gated_rmsnorm_bf16(y_or_gate, z_or_q, l.gdn_norm, y_norm_or_ao,
                                                      rows, cfg_.lin_nv, cfg_.lin_vd, cfg_.rms_eps,
                                                      stream);
       launch_lin_rows(attn_delta, y_norm_or_ao, l.gdn_out, rows, cfg_.hidden, 4096, stream);
     } else {
-      const std::uint32_t* bt =
-          fa_bt + static_cast<std::size_t>(fa_idx) * max_pages_per_layer_;
+      const std::size_t bt_off = static_cast<std::size_t>(fa_idx) * max_pages_per_layer_;
       ++fa_idx;
       launch_lin_rows(qkv, x_norm, l.attn_q, rows, 8192, cfg_.hidden, stream);
       launch_lin_rows(fa_k, x_norm, l.attn_k, rows, 512, cfg_.hidden, stream);
       launch_lin_rows(fa_v, x_norm, l.attn_v, rows, 512, cfg_.hidden, stream);
-      kernels::drama3::launch_fullattn_qkv_rope_paged_bf16(
-          qkv, fa_k, fa_v, l.attn_qn, l.attn_kn, z_or_q, y_or_gate, kv_pool_base_, kv_page_bytes_,
-          v_off_in_page_, bt, tokens_per_page_, rows, pos_start, pos_dev, cfg_.num_q_heads,
-          cfg_.num_kv_heads, cfg_.head_dim, cfg_.rotary_dim, cfg_.rope_theta, cfg_.rms_eps, stream);
-      kernels::drama3::launch_fullattn_paged_gqa_gated_bf16(
-          z_or_q, y_or_gate, kv_pool_base_, kv_page_bytes_, v_off_in_page_, bt, tokens_per_page_,
-          y_norm_or_ao, split_kv_buf, rows, pos_start, pos_dev, cfg_.num_q_heads, cfg_.num_kv_heads,
-          cfg_.head_dim, stream);
+      std::size_t at = 0;
+      for (const Sequence& s : sequences) {
+        auto *q = z_or_q + at * 4096, *gate = y_or_gate + at * 4096;
+        kernels::drama3::launch_fullattn_qkv_rope_paged_bf16(
+            qkv + at * 8192, fa_k + at * 512, fa_v + at * 512, l.attn_qn, l.attn_kn, q, gate,
+            kv_pool_base_, kv_page_bytes_, v_off_in_page_, s.pages + bt_off, tokens_per_page_, s.rows,
+            s.pos_start, s.pos_dev, cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim,
+            cfg_.rotary_dim, cfg_.rope_theta, cfg_.rms_eps, stream);
+        kernels::drama3::launch_fullattn_paged_gqa_gated_bf16(
+            q, gate, kv_pool_base_, kv_page_bytes_, v_off_in_page_, s.pages + bt_off,
+            tokens_per_page_, y_norm_or_ao + at * 4096, split_kv_buf, s.rows, s.pos_start, s.pos_dev,
+            cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim, stream);
+        at += static_cast<std::size_t>(s.rows);
+      }
       launch_lin_rows(attn_delta, y_norm_or_ao, l.attn_o, rows, cfg_.hidden, 4096, stream);
     }
 
@@ -700,14 +693,26 @@ void Drama3ModelSlot::run_backbone_layers(int rows, int pos_start, const int* po
                         stream);
       launch_lin_rows(sh_down, sh_act, l.sh_d, rows, cfg_.hidden, cfg_.shared_inter, stream);
     } else {
-      kernels::drama3::launch_moe_gate_up_swiglu_shared_nvfp4(
-          x_norm, l.moe_g.w, l.moe_g.s, l.moe_g.s2, l.moe_u.w, l.moe_u.s, l.moe_u.s2, moe_act,
-          exp_ids, sh_nv4 ? l.sh_g.w : nullptr, l.sh_g.s, l.sh_g.s2, l.sh_u.w, l.sh_u.s, l.sh_u.s2,
-          sh_act, rows, cfg_.moe_inter, cfg_.hidden, cfg_.top_k, stream, l.moe_remap);
-      kernels::drama3::launch_moe_down_shared_nvfp4(
-          moe_act, l.moe_d.w, l.moe_d.s, l.moe_d.s2, routed_down, exp_ids, sh_act,
-          sh_nv4 ? l.sh_d.w : nullptr, l.sh_d.s, l.sh_d.s2, sh_down, rows, cfg_.hidden,
-          cfg_.moe_inter, cfg_.top_k, stream, l.moe_remap);
+      if (pair_entries != nullptr) {  // an expert both rows want is read once
+        kernels::drama3::launch_moe_dedup_cfg2(exp_ids, l.moe_remap, pair_entries, cfg_.top_k, stream);
+        kernels::drama3::launch_moe_gate_up_cfg2_nvfp4(
+            x_norm, l.moe_g.w, l.moe_g.s, l.moe_g.s2, l.moe_u.w, l.moe_u.s, l.moe_u.s2, moe_act,
+            pair_entries, sh_nv4 ? l.sh_g.w : nullptr, l.sh_g.s, l.sh_g.s2, l.sh_u.w, l.sh_u.s,
+            l.sh_u.s2, sh_act, cfg_.moe_inter, cfg_.hidden, cfg_.top_k, stream);
+        kernels::drama3::launch_moe_down_cfg2_nvfp4(
+            moe_act, l.moe_d.w, l.moe_d.s, l.moe_d.s2, routed_down, pair_entries, sh_act,
+            sh_nv4 ? l.sh_d.w : nullptr, l.sh_d.s, l.sh_d.s2, sh_down, cfg_.hidden, cfg_.moe_inter,
+            cfg_.top_k, stream);
+      } else {
+        kernels::drama3::launch_moe_gate_up_swiglu_shared_nvfp4(
+            x_norm, l.moe_g.w, l.moe_g.s, l.moe_g.s2, l.moe_u.w, l.moe_u.s, l.moe_u.s2, moe_act,
+            exp_ids, sh_nv4 ? l.sh_g.w : nullptr, l.sh_g.s, l.sh_g.s2, l.sh_u.w, l.sh_u.s, l.sh_u.s2,
+            sh_act, rows, cfg_.moe_inter, cfg_.hidden, cfg_.top_k, stream, l.moe_remap);
+        kernels::drama3::launch_moe_down_shared_nvfp4(
+            moe_act, l.moe_d.w, l.moe_d.s, l.moe_d.s2, routed_down, exp_ids, sh_act,
+            sh_nv4 ? l.sh_d.w : nullptr, l.sh_d.s, l.sh_d.s2, sh_down, rows, cfg_.hidden,
+            cfg_.moe_inter, cfg_.top_k, stream, l.moe_remap);
+      }
       if (!sh_nv4) {
         launch_lin_swiglu(sh_act, x_norm, l.sh_g, l.sh_u, qkv, rows, cfg_.shared_inter, cfg_.hidden,
                           stream);
@@ -716,135 +721,6 @@ void Drama3ModelSlot::run_backbone_layers(int rows, int pos_start, const int* po
     }
     kernels::drama3::launch_moe_blend_resid_bf16(resid, routed_down, exp_w, sh_down, sh_scale,
                                                  x_in_out, rows, cfg_.hidden, cfg_.top_k, stream);
-  }
-}
-
-void Drama3ModelSlot::run_backbone_cfg_pair(void* x_in_out, void* act_buf, cudaStream_t stream) {
-  constexpr int kRows = 2;
-  constexpr std::size_t r = 2;
-  constexpr std::size_t cap = 2 * 1024 * 1024;
-  BumpAlloc ba{static_cast<std::byte*>(act_buf), static_cast<std::byte*>(act_buf) + cap};
-
-  auto* x_norm = ba.take<std::uint16_t>(r * cfg_.hidden);
-  auto* resid = ba.take<std::uint16_t>(r * cfg_.hidden);
-  auto* attn_delta = ba.take<std::uint16_t>(r * cfg_.hidden);
-  auto* qkv = ba.take<std::uint16_t>(r * 8192);
-  auto* qkv_sm = ba.take<std::uint16_t>(r * 8192);
-  auto* z_or_q = ba.take<std::uint16_t>(r * 4096);
-  auto* y_or_gate = ba.take<std::uint16_t>(r * 4096);
-  auto* y_norm_or_ao = ba.take<std::uint16_t>(r * 4096);
-  auto* gdn_gate = ba.take<float>(r * 32);
-  auto* gdn_beta = ba.take<float>(r * 32);
-  auto* fa_k = ba.take<std::uint16_t>(r * 512);
-  auto* fa_v = ba.take<std::uint16_t>(r * 512);
-  auto* router_logits = ba.take<float>(r * cfg_.num_experts);
-  auto* exp_ids = ba.take<std::uint32_t>(r * cfg_.top_k);
-  auto* exp_w = ba.take<float>(r * cfg_.top_k);
-  auto* sh_scale = ba.take<float>(r);
-  auto* moe_act = ba.take<std::uint16_t>(r * cfg_.top_k * cfg_.moe_inter);
-  auto* sh_act = ba.take<std::uint16_t>(r * cfg_.shared_inter);
-  auto* routed_down = ba.take<std::uint16_t>(r * cfg_.top_k * cfg_.hidden);
-  auto* sh_down = ba.take<std::uint16_t>(r * cfg_.hidden);
-  auto* split_kv_buf =
-      ba.take<float>(static_cast<std::size_t>(cfg_.num_q_heads) * 24 * (cfg_.head_dim + 2));
-  auto* cfg2_entries = ba.take<kernels::drama3::Cfg2MoeEntry>(2 * cfg_.top_k);
-
-  int gdn_idx = 0;
-  int fa_idx = 0;
-  for (int i = 0; i < cfg_.num_layers; ++i) {
-    const auto& l = bb_layers_[static_cast<std::size_t>(i)];
-    kernels::drama3::launch_zero_rmsnorm_bf16(x_in_out, nullptr, l.in_ln, x_norm, nullptr, kRows,
-                                              cfg_.hidden, cfg_.rms_eps, stream);
-
-    if (!l.is_full) {
-      // Weight-sharing B=2 GEMV reads dense projections ONCE across cond & uncond rows!
-      launch_lin_rows(qkv, x_norm, l.gdn_qkv, kRows, 8192, cfg_.hidden, stream);
-      launch_lin_rows(z_or_q, x_norm, l.gdn_z, kRows, 4096, cfg_.hidden, stream);
-      kernels::drama3::launch_gdn_ab_gate_beta_bf16(x_norm, l.gdn_a, l.gdn_b, l.gdn_a_log,
-                                                    l.gdn_dt_bias, gdn_gate, gdn_beta, kRows,
-                                                    cfg_.lin_nv, cfg_.hidden, stream);
-
-      const std::size_t c_off = static_cast<std::size_t>(gdn_idx) * 8192 * 4;
-      const std::size_t h_off =
-          static_cast<std::size_t>(gdn_idx) * cfg_.lin_nv * cfg_.lin_kd * cfg_.lin_vd;
-      ++gdn_idx;
-
-      // Seq 0 (conditioned)
-      kernels::drama3::launch_gdn_conv1d_silu_l2norm_bf16(
-          gdn_conv_state_ + c_off, qkv, l.gdn_conv, qkv_sm, 1, cfg_.lin_nk, cfg_.lin_nv,
-          cfg_.lin_kd, stream);
-      kernels::drama3::launch_gdn_recurrence_bf16(gdn_h_state_ + h_off, qkv_sm, gdn_gate, gdn_beta,
-                                                  y_or_gate, 1, cfg_.lin_nk, cfg_.lin_nv,
-                                                  cfg_.lin_kd, stream);
-      // Seq 1 (unconditioned CFG)
-      kernels::drama3::launch_gdn_conv1d_silu_l2norm_bf16(
-          unc_gdn_conv_state_ + c_off, qkv + 8192, l.gdn_conv, qkv_sm + 8192, 1, cfg_.lin_nk,
-          cfg_.lin_nv, cfg_.lin_kd, stream);
-      kernels::drama3::launch_gdn_recurrence_bf16(unc_gdn_h_state_ + h_off, qkv_sm + 8192,
-                                                  gdn_gate + 32, gdn_beta + 32, y_or_gate + 4096,
-                                                  1, cfg_.lin_nk, cfg_.lin_nv, cfg_.lin_kd, stream);
-
-      kernels::drama3::launch_gdn_gated_rmsnorm_bf16(y_or_gate, z_or_q, l.gdn_norm, y_norm_or_ao,
-                                                     kRows, cfg_.lin_nv, cfg_.lin_vd, cfg_.rms_eps,
-                                                     stream);
-      launch_lin_rows(attn_delta, y_norm_or_ao, l.gdn_out, kRows, cfg_.hidden, 4096, stream);
-    } else {
-      const std::size_t bt_off = static_cast<std::size_t>(fa_idx) * max_pages_per_layer_;
-      const std::uint32_t* bt0 = fa_block_tables_dev_ + bt_off;
-      const std::uint32_t* bt1 = unc_fa_block_tables_dev_ + bt_off;
-      ++fa_idx;
-
-      launch_lin_rows(qkv, x_norm, l.attn_q, kRows, 8192, cfg_.hidden, stream);
-      launch_lin_rows(fa_k, x_norm, l.attn_k, kRows, 512, cfg_.hidden, stream);
-      launch_lin_rows(fa_v, x_norm, l.attn_v, kRows, 512, cfg_.hidden, stream);
-
-      // Seq 0 (conditioned)
-      kernels::drama3::launch_fullattn_qkv_rope_paged_bf16(
-          qkv, fa_k, fa_v, l.attn_qn, l.attn_kn, z_or_q, y_or_gate, kv_pool_base_, kv_page_bytes_,
-          v_off_in_page_, bt0, tokens_per_page_, 1, 0, dec_pos_dev_, cfg_.num_q_heads,
-          cfg_.num_kv_heads, cfg_.head_dim, cfg_.rotary_dim, cfg_.rope_theta, cfg_.rms_eps, stream);
-      kernels::drama3::launch_fullattn_paged_gqa_gated_bf16(
-          z_or_q, y_or_gate, kv_pool_base_, kv_page_bytes_, v_off_in_page_, bt0, tokens_per_page_,
-          y_norm_or_ao, split_kv_buf, 1, 0, dec_pos_dev_, cfg_.num_q_heads, cfg_.num_kv_heads,
-          cfg_.head_dim, stream);
-
-      // Seq 1 (unconditioned CFG)
-      kernels::drama3::launch_fullattn_qkv_rope_paged_bf16(
-          qkv + 8192, fa_k + 512, fa_v + 512, l.attn_qn, l.attn_kn, z_or_q + 4096,
-          y_or_gate + 4096, kv_pool_base_, kv_page_bytes_, v_off_in_page_, bt1, tokens_per_page_,
-          1, 0, dec_pos_dev_ + 1, cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim,
-          cfg_.rotary_dim, cfg_.rope_theta, cfg_.rms_eps, stream);
-      kernels::drama3::launch_fullattn_paged_gqa_gated_bf16(
-          z_or_q + 4096, y_or_gate + 4096, kv_pool_base_, kv_page_bytes_, v_off_in_page_, bt1,
-          tokens_per_page_, y_norm_or_ao + 4096, split_kv_buf, 1, 0, dec_pos_dev_ + 1,
-          cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim, stream);
-
-      launch_lin_rows(attn_delta, y_norm_or_ao, l.attn_o, kRows, cfg_.hidden, 4096, stream);
-    }
-
-    kernels::drama3::launch_zero_rmsnorm_bf16(attn_delta, x_in_out, l.post_ln, x_norm, resid, kRows,
-                                              cfg_.hidden, cfg_.rms_eps, stream);
-
-    kernels::drama3::launch_moe_router_topk_bf16(x_norm, l.router, l.sh_gate, router_logits,
-                                                 exp_ids, exp_w, sh_scale, kRows, cfg_.num_experts,
-                                                 cfg_.hidden, cfg_.top_k, stream, l.moe_remap);
-    const bool sh_nv4 = l.sh_g.is_nvfp4 && l.sh_u.is_nvfp4 && l.sh_d.is_nvfp4;
-    kernels::drama3::launch_moe_dedup_cfg2(exp_ids, l.moe_remap, cfg2_entries, cfg_.top_k, stream);
-    kernels::drama3::launch_moe_gate_up_cfg2_nvfp4(
-        x_norm, l.moe_g.w, l.moe_g.s, l.moe_g.s2, l.moe_u.w, l.moe_u.s, l.moe_u.s2, moe_act,
-        cfg2_entries, sh_nv4 ? l.sh_g.w : nullptr, l.sh_g.s, l.sh_g.s2, l.sh_u.w, l.sh_u.s,
-        l.sh_u.s2, sh_act, cfg_.moe_inter, cfg_.hidden, cfg_.top_k, stream);
-    kernels::drama3::launch_moe_down_cfg2_nvfp4(
-        moe_act, l.moe_d.w, l.moe_d.s, l.moe_d.s2, routed_down, cfg2_entries, sh_act,
-        sh_nv4 ? l.sh_d.w : nullptr, l.sh_d.s, l.sh_d.s2, sh_down, cfg_.hidden, cfg_.moe_inter,
-        cfg_.top_k, stream);
-    if (!sh_nv4) {
-      launch_lin_swiglu(sh_act, x_norm, l.sh_g, l.sh_u, qkv, kRows, cfg_.shared_inter, cfg_.hidden,
-                        stream);
-      launch_lin_rows(sh_down, sh_act, l.sh_d, kRows, cfg_.hidden, cfg_.shared_inter, stream);
-    }
-    kernels::drama3::launch_moe_blend_resid_bf16(resid, routed_down, exp_w, sh_down, sh_scale,
-                                                 x_in_out, kRows, cfg_.hidden, cfg_.top_k, stream);
   }
 }
 
@@ -936,8 +812,33 @@ void Drama3ModelSlot::run_tower_decode_body(cudaStream_t stream) {
   }
 }
 
-bool Drama3ModelSlot::sample_sem_and_run_tower(bool can_capture_graph,
-                                               std::array<std::uint32_t, 11>& out_frame,
+void Drama3ModelSlot::run_decode_body(cudaStream_t stream) {
+  kernels::drama3::launch_embed_backbone_bf16(
+      dec_frame_dev_, embed_tokens_, cb_embed_, dec_x_dev_, 1, cfg_.hidden, 11,
+      cfg_.tower_vocab, cfg_.sem_start, cfg_.sem_end, cfg_.tower_vq_bb_cb, stream);
+  run_backbone_layers({{1, gdn_h_state_, gdn_conv_state_, fa_block_tables_dev_, 0, dec_pos_dev_}},
+                      dec_x_dev_, dec_bb_scratch_, stream);
+  kernels::drama3::launch_zero_rmsnorm_bf16(dec_x_dev_, nullptr, final_norm_, dec_hidden_out_,
+                                            nullptr, 1, cfg_.hidden, cfg_.rms_eps, stream);
+  launch_lin_rows(dec_sem_logits_dev_, dec_hidden_out_, sem_head_, 1, sem_head_padded_rows_,
+                  cfg_.hidden, stream);
+}
+
+void Drama3ModelSlot::run_cfg_decode_body(cudaStream_t stream) {
+  kernels::drama3::launch_embed_backbone_bf16(
+      dec_frame_dev_, embed_tokens_, cb_embed_, dec_x_dev_, 2, cfg_.hidden, 11,
+      cfg_.tower_vocab, cfg_.sem_start, cfg_.sem_end, cfg_.tower_vq_bb_cb, stream);
+  run_backbone_layers(
+      {{1, gdn_h_state_, gdn_conv_state_, fa_block_tables_dev_, 0, dec_pos_dev_},
+       {1, unc_gdn_h_state_, unc_gdn_conv_state_, unc_fa_block_tables_dev_, 0, dec_pos_dev_ + 1}},
+      dec_x_dev_, dec_bb_scratch_, stream);
+  kernels::drama3::launch_zero_rmsnorm_bf16(dec_x_dev_, nullptr, final_norm_, dec_hidden_out_,
+                                            nullptr, 2, cfg_.hidden, cfg_.rms_eps, stream);
+  launch_lin_rows(dec_sem_logits_dev_, dec_hidden_out_, sem_head_, 2, sem_head_padded_rows_,
+                  cfg_.hidden, stream);
+}
+
+bool Drama3ModelSlot::sample_sem_and_run_tower(std::array<std::uint32_t, 11>& out_frame,
                                                cudaStream_t stream) {
   const int sem_rows = static_cast<int>(cfg_.sem_end - cfg_.sem_start + 2);
   std::vector<float> logits(static_cast<std::size_t>(sem_rows));
@@ -982,23 +883,7 @@ bool Drama3ModelSlot::sample_sem_and_run_tower(bool can_capture_graph,
                       cudaMemcpyHostToDevice, stream) != cudaSuccess)
     return false;
 
-  if (tower_decode_graph_.captured()) {
-    (void)tower_decode_graph_.launch(stream);
-  } else if (can_capture_graph) {
-    if (tower_decode_graph_.begin_capture(stream)) {
-      run_tower_decode_body(stream);
-      tower_graph_captured_ = tower_decode_graph_.end_capture(stream);
-      if (tower_graph_captured_) {
-        (void)tower_decode_graph_.launch(stream);
-      } else {
-        run_tower_decode_body(stream);
-      }
-    } else {
-      run_tower_decode_body(stream);
-    }
-  } else {
-    run_tower_decode_body(stream);
-  }
+  if (!tower_decode_graph_.launch(stream)) run_tower_decode_body(stream);
 
   if (cudaMemcpyAsync(pinned_res_codes_, dec_res_codes_dev_,
                       static_cast<std::size_t>(cfg_.tower_residual) * sizeof(std::uint32_t),
@@ -1017,7 +902,7 @@ bool Drama3ModelSlot::sample_sem_and_run_tower(bool can_capture_graph,
 #endif
 
 void Drama3ModelSlot::commit_current_turn_to_history() {
-  if (!record_active_turn_) return;
+  if (!record_active_turn_ || staged_paused_) return;
   record_active_turn_ = false;
   if (active_utterance_text_.empty() || emitted_frames_.empty()) return;
   if (max_history_frames_ <= 0 || max_history_turns_ <= 0) return;
@@ -1035,6 +920,19 @@ void Drama3ModelSlot::commit_current_turn_to_history() {
          static_cast<int>(conversation_history_frames()) > max_history_frames_) {
     conv_history_.pop_front();
   }
+}
+
+Drama3ModelSlot::PrefixCacheSlot* Drama3ModelSlot::kept_prefix(
+    const std::vector<std::array<std::uint32_t, 11>>& prompt, int len) {
+  for (auto& slot : prefix_cache_) {
+    if (slot.valid && slot.len == len && slot.frames.size() == static_cast<std::size_t>(len + 1) &&
+        prompt.size() >= slot.frames.size() &&
+        std::equal(slot.frames.begin(), slot.frames.end(), prompt.begin())) {
+      slot.last_use = ++prefix_cache_clock_;
+      return &slot;
+    }
+  }
+  return nullptr;
 }
 
 bool Drama3ModelSlot::begin_utterance(
@@ -1098,39 +996,46 @@ bool Drama3ModelSlot::begin_utterance(
   void* prefill_act_buf = static_cast<std::byte*>(prefill_scratch_) + base_off;
   const std::size_t prefill_act_cap = prefill_scratch_bytes_ - base_off;
 
-  // 0. If Classifier-Free Guidance is enabled, prefill the short text-only unconditioned sequence
-  //    FIRST (no voice reference, no tower!) and cache its last-row semantic logits into row 1.
-  int unc_m = 0;
+  // The text without her voice reference, for Classifier-Free Guidance. It goes through the backbone
+  // with the last slice of the prompt: both read the same weights.
+  const int unc_m = want_cfg ? static_cast<int>(uncond_frames->size()) : 0;
   if (want_cfg) {
-    unc_m = static_cast<int>(uncond_frames->size());
     cudaMemsetAsync(unc_gdn_h_state_, 0, gdn_h_bytes, stream);
     cudaMemsetAsync(unc_gdn_conv_state_, 0, gdn_c_bytes, stream);
-    cudaMemcpyAsync(frames_dev, uncond_frames->data(), static_cast<std::size_t>(unc_m) * 11 * 4,
-                    cudaMemcpyHostToDevice, stream);
-    kernels::drama3::launch_embed_backbone_bf16(
-        frames_dev, embed_tokens_, cb_embed_, bb_hiddens, unc_m, cfg_.hidden, 11, cfg_.tower_vocab,
-        cfg_.sem_start, cfg_.sem_end, cfg_.tower_vq_bb_cb, stream);
-    run_backbone_layers(unc_m, 0, nullptr, bb_hiddens, prefill_act_buf, unc_gdn_h_state_,
-                        unc_gdn_conv_state_, unc_fa_block_tables_dev_, stream);
-    kernels::drama3::launch_zero_rmsnorm_bf16(bb_hiddens, nullptr, final_norm_, bb_hiddens, nullptr,
-                                              unc_m, cfg_.hidden, cfg_.rms_eps, stream);
-    const void* unc_last_h = bb_hiddens + static_cast<std::size_t>(unc_m - 1) * cfg_.hidden;
-    auto* unc_logits_dst = static_cast<std::uint16_t*>(dec_sem_logits_dev_) + sem_head_padded_rows_;
-    launch_lin_rows(unc_logits_dst, unc_last_h, sem_head_, 1, sem_head_padded_rows_, cfg_.hidden,
-                    stream);
   }
 
+  const auto run_backbone = [&](std::initializer_list<Sequence> sequences,
+                                std::initializer_list<const std::array<std::uint32_t, 11>*> frames) {
+    int rows = 0;
+    const auto* from = frames.begin();
+    for (const Sequence& q : sequences) {
+      cudaMemcpyAsync(frames_dev + static_cast<std::size_t>(rows) * 11, *from++,
+                      static_cast<std::size_t>(q.rows) * 11 * 4, cudaMemcpyHostToDevice, stream);
+      rows += q.rows;
+    }
+    kernels::drama3::launch_embed_backbone_bf16(
+        frames_dev, embed_tokens_, cb_embed_, bb_hiddens, rows, cfg_.hidden, 11, cfg_.tower_vocab,
+        cfg_.sem_start, cfg_.sem_end, cfg_.tower_vq_bb_cb, stream);
+    run_backbone_layers(sequences, bb_hiddens, prefill_act_buf, stream);
+    kernels::drama3::launch_zero_rmsnorm_bf16(bb_hiddens, nullptr, final_norm_, bb_hiddens, nullptr,
+                                              rows, cfg_.hidden, cfg_.rms_eps, stream);
+  };
   auto prefill_slice = [&](int start_pos, int count) {
     // 1. Backbone slice (embed -> 40 layers -> final norm)
-    cudaMemcpyAsync(frames_dev, prompt_frames.data() + start_pos,
-                    static_cast<std::size_t>(count) * 11 * 4, cudaMemcpyHostToDevice, stream);
-    kernels::drama3::launch_embed_backbone_bf16(
-        frames_dev, embed_tokens_, cb_embed_, bb_hiddens, count, cfg_.hidden, 11, cfg_.tower_vocab,
-        cfg_.sem_start, cfg_.sem_end, cfg_.tower_vq_bb_cb, stream);
-    run_backbone_layers(count, start_pos, nullptr, bb_hiddens, prefill_act_buf, gdn_h_state_,
-                        gdn_conv_state_, fa_block_tables_dev_, stream);
-    kernels::drama3::launch_zero_rmsnorm_bf16(bb_hiddens, nullptr, final_norm_, bb_hiddens, nullptr,
-                                              count, cfg_.hidden, cfg_.rms_eps, stream);
+    const Sequence voiced{count, gdn_h_state_, gdn_conv_state_, fa_block_tables_dev_, start_pos, nullptr};
+    const Sequence plain{unc_m, unc_gdn_h_state_, unc_gdn_conv_state_, unc_fa_block_tables_dev_, 0, nullptr};
+    const auto* voiced_frames = prompt_frames.data() + start_pos;
+    if (!want_cfg || start_pos + count < m) {
+      run_backbone({voiced}, {voiced_frames});
+    } else {
+      const bool together = count + unc_m <= max_seq_len_;
+      if (together) run_backbone({voiced, plain}, {voiced_frames, uncond_frames->data()});
+      else run_backbone({plain}, {uncond_frames->data()});
+      const auto last = static_cast<std::size_t>((together ? count : 0) + unc_m - 1);
+      launch_lin_rows(static_cast<std::uint16_t*>(dec_sem_logits_dev_) + sem_head_padded_rows_,
+                      bb_hiddens + last * cfg_.hidden, sem_head_, 1, sem_head_padded_rows_, cfg_.hidden, stream);
+      if (!together) run_backbone({voiced}, {voiced_frames});
+    }
 
     // 2. Tower 13-layer KV prefill across global rows [start_pos, start_pos + count)
     kernels::drama3::launch_shared_input_bf16(
@@ -1198,19 +1103,8 @@ bool Drama3ModelSlot::begin_utterance(
   } else {
     const int p = cache_prefix_len;
     const int n_pref_pages = (p + tokens_per_page_ - 1) / tokens_per_page_;
-    PrefixCacheSlot* hit_slot = nullptr;
-    for (auto& slot : prefix_cache_) {
-      if (slot.valid && slot.len == p &&
-          slot.frames.size() == static_cast<std::size_t>(p + 1) &&
-          std::equal(slot.frames.begin(), slot.frames.end(), prompt_frames.begin())) {
-        hit_slot = &slot;
-        break;
-      }
-    }
-
-    if (hit_slot) {
+    if (auto* hit_slot = kept_prefix(prompt_frames, p)) {
       // Restore bit-exact prefix snapshot (GDN H/conv + FullAttn pages + Tower K/V rows 0..p-1)
-      hit_slot->last_use = ++prefix_cache_clock_;
       cudaMemcpyAsync(gdn_h_state_, hit_slot->gdn_h, gdn_h_bytes, cudaMemcpyDeviceToDevice, stream);
       cudaMemcpyAsync(gdn_conv_state_, hit_slot->gdn_conv, gdn_c_bytes, cudaMemcpyDeviceToDevice,
                       stream);
@@ -1358,7 +1252,7 @@ bool Drama3ModelSlot::begin_utterance(
   cudaMemcpyAsync(pinned_sem_logits_, dec_sem_logits_dev_, logits_copy_elems * 2,
                   cudaMemcpyDeviceToHost, stream);
   cudaStreamSynchronize(stream);
-  if (!sample_sem_and_run_tower(/*can_capture_graph=*/false, pending_frame_, stream)) {
+  if (!sample_sem_and_run_tower(pending_frame_, stream)) {
     if (err_out) *err_out = "tower decode_frame failed on prompt tail";
     return false;
   }
@@ -1404,7 +1298,6 @@ bool Drama3ModelSlot::step_frame(const CudaContext& cuda, bool stop_on_eos,
   cudaStream_t stream = cuda.stream();
   const int sem_rows = static_cast<int>(cfg_.sem_end - cfg_.sem_start + 2);
   const auto tb0 = std::chrono::steady_clock::now();
-  const bool can_capture = (emitted_frames_.size() >= 2);
 
   if (cfg_active_) {
     std::array<std::uint32_t, 22> pair_frames{};
@@ -1415,34 +1308,7 @@ bool Drama3ModelSlot::step_frame(const CudaContext& cuda, bool stop_on_eos,
                     cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(dec_pos_dev_, pair_pos, 2 * sizeof(int), cudaMemcpyHostToDevice, stream);
 
-    auto run_cfg_body = [&]() {
-      kernels::drama3::launch_embed_backbone_bf16(
-          dec_frame_dev_, embed_tokens_, cb_embed_, dec_x_dev_, 2, cfg_.hidden, 11,
-          cfg_.tower_vocab, cfg_.sem_start, cfg_.sem_end, cfg_.tower_vq_bb_cb, stream);
-      run_backbone_cfg_pair(dec_x_dev_, dec_bb_scratch_, stream);
-      kernels::drama3::launch_zero_rmsnorm_bf16(dec_x_dev_, nullptr, final_norm_, dec_hidden_out_,
-                                                nullptr, 2, cfg_.hidden, cfg_.rms_eps, stream);
-      launch_lin_rows(dec_sem_logits_dev_, dec_hidden_out_, sem_head_, 2, sem_head_padded_rows_,
-                      cfg_.hidden, stream);
-    };
-
-    if (bb_cfg_decode_graph_.captured()) {
-      (void)bb_cfg_decode_graph_.launch(stream);
-    } else if (can_capture) {
-      if (bb_cfg_decode_graph_.begin_capture(stream)) {
-        run_cfg_body();
-        cfg_graph_captured_ = bb_cfg_decode_graph_.end_capture(stream);
-        if (cfg_graph_captured_) {
-          (void)bb_cfg_decode_graph_.launch(stream);
-        } else {
-          run_cfg_body();
-        }
-      } else {
-        run_cfg_body();
-      }
-    } else {
-      run_cfg_body();
-    }
+    if (!bb_cfg_decode_graph_.launch(stream)) run_cfg_decode_body(stream);
     cudaMemcpyAsync(pinned_sem_logits_, dec_sem_logits_dev_,
                     static_cast<std::size_t>(sem_head_padded_rows_ + sem_rows) * 2,
                     cudaMemcpyDeviceToHost, stream);
@@ -1450,35 +1316,7 @@ bool Drama3ModelSlot::step_frame(const CudaContext& cuda, bool stop_on_eos,
     cudaMemcpyAsync(dec_frame_dev_, cur.data(), 11 * 4, cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(dec_pos_dev_, &next_pos_, sizeof(int), cudaMemcpyHostToDevice, stream);
 
-    auto run_bb_body = [&]() {
-      kernels::drama3::launch_embed_backbone_bf16(
-          dec_frame_dev_, embed_tokens_, cb_embed_, dec_x_dev_, 1, cfg_.hidden, 11,
-          cfg_.tower_vocab, cfg_.sem_start, cfg_.sem_end, cfg_.tower_vq_bb_cb, stream);
-      run_backbone_layers(1, 0, dec_pos_dev_, dec_x_dev_, dec_bb_scratch_, gdn_h_state_,
-                          gdn_conv_state_, fa_block_tables_dev_, stream);
-      kernels::drama3::launch_zero_rmsnorm_bf16(dec_x_dev_, nullptr, final_norm_, dec_hidden_out_,
-                                                nullptr, 1, cfg_.hidden, cfg_.rms_eps, stream);
-      launch_lin_rows(dec_sem_logits_dev_, dec_hidden_out_, sem_head_, 1, sem_head_padded_rows_,
-                      cfg_.hidden, stream);
-    };
-
-    if (bb_decode_graph_.captured()) {
-      (void)bb_decode_graph_.launch(stream);
-    } else if (can_capture) {
-      if (bb_decode_graph_.begin_capture(stream)) {
-        run_bb_body();
-        graph_captured_ = bb_decode_graph_.end_capture(stream);
-        if (graph_captured_) {
-          (void)bb_decode_graph_.launch(stream);
-        } else {
-          run_bb_body();
-        }
-      } else {
-        run_bb_body();
-      }
-    } else {
-      run_bb_body();
-    }
+    if (!bb_decode_graph_.launch(stream)) run_decode_body(stream);
     cudaMemcpyAsync(pinned_sem_logits_, dec_sem_logits_dev_, static_cast<std::size_t>(sem_rows) * 2,
                     cudaMemcpyDeviceToHost, stream);
   }
@@ -1487,7 +1325,7 @@ bool Drama3ModelSlot::step_frame(const CudaContext& cuda, bool stop_on_eos,
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
 
   const auto tt0 = std::chrono::steady_clock::now();
-  if (!sample_sem_and_run_tower(can_capture, pending_frame_, stream)) {
+  if (!sample_sem_and_run_tower(pending_frame_, stream)) {
     if (err_out) *err_out = "tower decode_frame failed";
     return false;
   }
@@ -1666,7 +1504,7 @@ bool Drama3ModelSlot::decode_all_dac(const std::vector<std::array<std::uint32_t,
 
 QuantumWork Drama3ModelSlot::peek_work(std::int64_t now_us) const noexcept {
   QuantumWork w{};
-  if (!active_ || buffered_audio_ms_ >= 340.0) return w;
+  if (!active_ || staged_paused_ || buffered_audio_ms_ >= 340.0) return w;
   w.ready = true;
   w.priority = PriorityClass::HardRt;
   w.est_duration_us = 12'000;

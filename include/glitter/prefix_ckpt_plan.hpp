@@ -11,7 +11,7 @@ namespace glitter::inkling {
 // Pure checkpoint target planner for KV Bank 0/1 prefix snapshots:
 //   Slot 0       = sacred system + tools prefix (`sys_end`)
 //   Slot 1       = stable history prefix (system + static continuity + history)
-//   Slots 2..N-1 = rotating ring
+//   Slots 2..N-1 = ring, for wherever else a prompt was read to
 //
 // Invariant: warm calls (`eff_max_tokens == 0`) with an explicit system boundary
 // (`save_ckpt_lens[0] < total_p`) MUST NEVER overwrite Slot 0 — even when `pos`
@@ -65,6 +65,15 @@ inline std::vector<std::pair<std::uint32_t, std::size_t>> plan_prefix_checkpoint
   std::sort(ckpt_targets.begin(), ckpt_targets.end(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
   return ckpt_targets;
+}
+
+// Which of the ring to write next: a free one, or else that which holds least.
+template <class Snapshots>
+std::size_t ring_slot(const Snapshots& kept) {
+  if (kept.size() < 3) return 0;
+  return static_cast<std::size_t>(
+      std::min_element(kept.begin() + 2, kept.end(),
+                       [](const auto& a, const auto& b) { return a.tokens.size() < b.tokens.size(); }) - kept.begin());
 }
 
 }  // namespace glitter::inkling

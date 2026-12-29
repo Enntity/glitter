@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "glitter/tiles.hpp"
+
 #if GLITTER_HAS_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -120,6 +122,12 @@ void launch_flash_attn_bf16(const void* q, const void* k, const void* v, void* o
 // x = x + dt * vel (in-place BF16 or F32-master latent x_f32!)
 void launch_euler_step_f32_vel_bf16(float* x_f32, const void* vel_bf16, void* x_bf16_out, int n,
                                     float dt, cudaStream_t stream);
+
+// Take one piece out of a [channels, height, width] picture, and add a finished one to it.
+void launch_cut_tile_f32(const float* whole, float* tile, int channels, const Tile& y, const Tile& x, int width,
+                         int height, cudaStream_t stream);
+void launch_lay_tile_f32(const float* tile, float* whole, int channels, const Tile& y, const Tile& x, int width,
+                         int height, int fade, cudaStream_t stream);
 
 // Convert VAE raw latent [1, 64, H_lat, W_lat] F32 -> normalized tokens [H_lat*W_lat, 64] BF16:
 //   tok[y*W + x, c] = (z[c, y, x] - mean[c]) / std[c]

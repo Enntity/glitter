@@ -18,6 +18,7 @@ enum class MemKind : std::uint8_t {
   Unified = 2,              // CUDA unified / managed memory (GB10 LPDDR5X preferred GPU)
   DisplayCarveout = 3,      // GB10 2 GiB L2-cached DISPLAY_FRM scanout heap (fails if unavailable)
   DevicePreferCarveout = 4, // Try DisplayCarveout first, transparently fall back to Device
+  HostLocked = 5,           // For copies: one from or to other host memory waits for those of every other thread
 };
 
 /// Raw contiguous aligned memory slab owned by Glitter.
@@ -32,6 +33,10 @@ class MemorySlab {
   MemorySlab& operator=(MemorySlab&& other) noexcept;
 
   [[nodiscard]] bool allocate(std::size_t bytes, MemKind kind);
+  /// As it is if it is large enough. Gigabytes from the driver hold up whoever else asks it for something.
+  [[nodiscard]] bool at_least(std::size_t bytes, MemKind kind) {
+    return (kind_ == kind && size_bytes_ >= bytes) || allocate(bytes, kind);
+  }
   void release() noexcept;
 
   [[nodiscard]] std::byte* data() noexcept { return ptr_; }

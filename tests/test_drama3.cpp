@@ -1,15 +1,21 @@
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "bpe.hpp"
 #include "drama3.hpp"
+#include "glitter/kernels.hpp"
+#include "kernels_drama3.hpp"
 
 #define D3_CHECK(cond)                                                                        \
   do {                                                                                        \
@@ -181,6 +187,16 @@ void test_voice_codes_are_written_one_row_per_codebook() {
            "[[0,1],[10,11],[20,21],[30,31],[40,41],[50,51],[60,61],[70,71],[80,81],[90,91]]");
 }
 
+void test_a_line_ends_when_it_is_over() {
+  // Stopping is entry 0. Left to chance it can lose even as the likeliest, and she goes on with no words left to say.
+  D3_CHECK(glitter::line_is_over({2.0f, 1.9f, -3.0f}));
+  D3_CHECK(!glitter::line_is_over({1.9f, 2.0f, -3.0f}));
+  // Should she go on all the same, then not for half a minute. Slow lines, as this voice speaks them, have room.
+  D3_CHECK(glitter::longest_speech("[smiling] Ha, right?") * 2048 / 44100 < 7);
+  for (const auto& [line, seconds] : {std::pair{"3.14159265358979", 4.9}, {"[laughs] 98% of 7,777,777!", 5.3}, {"1-800-555-0199.", 3.6}, {"[smiling] 2027年1月9日です。", 2.8}})
+    D3_CHECK(glitter::longest_speech(line) * 2048 / 44100.0 > seconds + 0.9);
+}
+
 void test_drama3_register_entity_with_voice_registers() {
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / "glitter_drama3_reg_test";
@@ -240,11 +256,59 @@ void test_drama3_register_entity_with_voice_registers() {
 
 }  // namespace
 
+#if GLITTER_HAS_CUDA
+// Weights in 8 bits with a scale per 32 of them give what the BF16 ones give, but for rounding.
+void test_a_layer_in_eight_bits_answers_like_the_original() {
+  glitter::CudaContext cuda;
+  if (!cuda.init()) return;
+  namespace k = glitter::kernels;
+  constexpr int M = 34, K = 2048, kEach = 32;  // not a whole block of rows
+  const auto bf16 = [](float f) { std::uint32_t b; std::memcpy(&b, &f, 4); return static_cast<std::uint16_t>((b + 0x8000u) >> 16); };
+  const auto f32 = [](std::uint16_t h) { const std::uint32_t b = std::uint32_t(h) << 16; float f; std::memcpy(&f, &b, 4); return f; };
+  std::mt19937 rng(7);
+  std::normal_distribution<float> noise;
+  std::vector<std::uint16_t> host(2 * M * K + K);
+  for (auto& v : host) v = bf16(noise(rng));
+  std::fill_n(host.begin(), kEach, bf16(0.0f));  // a group of nothing but zeros
+  glitter::MemorySlab slab;
+  D3_CHECK(slab.allocate(1 << 20, glitter::MemKind::Device));
+  auto* w = reinterpret_cast<std::uint16_t*>(slab.data());
+  auto* x = w + 2 * M * K;
+  auto* q = reinterpret_cast<std::int8_t*>(x + K);
+  auto* scale = reinterpret_cast<std::uint16_t*>(q + 2 * M * K);
+  auto* out = scale + 2 * M * K / kEach;
+  cudaMemcpy(w, host.data(), host.size() * 2, cudaMemcpyHostToDevice);
+  for (int i = 0; i < 2; ++i)
+    k::drama3::launch_quant_bf16_to_q8(w + i * M * K, q + i * M * K, scale + i * M * K / kEach, M, K, cuda.stream());
+  k::drama3::launch_q8_gemv_bf16(out, x, q, scale, M, K, cuda.stream());
+  k::launch_bf16_gemv_rows_bf16(out + M, x, w, nullptr, 1, M, K, cuda.stream());
+  k::drama3::launch_q8_gemv_swiglu_bf16(out + 2 * M, x, q, scale, q + M * K, scale + M * K / kEach, M, K, cuda.stream());
+  k::launch_bf16_gemv_swiglu_rows_bf16(out + 3 * M, x, w, w + M * K, 1, M, K, cuda.stream());
+  D3_CHECK(cuda.sync());
+  std::vector<std::uint16_t> got(4 * M);
+  cudaMemcpy(got.data(), out, got.size() * 2, cudaMemcpyDeviceToHost);
+  const auto differs = [&](int a, int b) {
+    double d = 0, n = 0;
+    for (int i = 0; i < M; ++i) {
+      const double t = f32(got[b * M + i]);
+      d += (f32(got[a * M + i]) - t) * (f32(got[a * M + i]) - t), n += t * t;
+    }
+    return std::sqrt(d / n);
+  };
+  D3_CHECK(differs(0, 1) > 0.0 && differs(0, 1) < 0.01);
+  D3_CHECK(differs(2, 3) > 0.0 && differs(2, 3) < 0.015);
+}
+#endif
+
 int main() {
   test_prompt_builder_multiref_and_multiturn();
   test_a_recording_becomes_one_code_frame_per_2048_samples();
   test_voice_codes_are_written_one_row_per_codebook();
+  test_a_line_ends_when_it_is_over();
   test_drama3_register_entity_with_voice_registers();
+#if GLITTER_HAS_CUDA
+  test_a_layer_in_eight_bits_answers_like_the_original();
+#endif
   std::printf("ALL DRAMA3 TESTS PASSED\n");
   return 0;
 }

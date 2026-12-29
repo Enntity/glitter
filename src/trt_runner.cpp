@@ -157,9 +157,10 @@ TrtPlanRunner::TrtPlanRunner(TrtPlanRunner&& other) noexcept
       eng_ws_bytes_(std::exchange(other.eng_ws_bytes_, 0)),
       bound_ws_ptr_(std::exchange(other.bound_ws_ptr_, nullptr)),
       bound_ws_bytes_(std::exchange(other.bound_ws_bytes_, 0)),
-      shape_dirty_(std::exchange(other.shape_dirty_, true)) {
+      shape_dirty_(std::exchange(other.shape_dirty_, true)),
+      own_ws_(std::move(other.own_ws_)) {
   if (ctx_) {
-    SharedTrtWorkspace::instance().move_runner(&other, this, eng_ws_bytes_);
+    SharedTrtWorkspace::instance().move_runner(&other, this, own_ws_.valid() ? 0 : eng_ws_bytes_);
   }
 }
 
@@ -173,8 +174,9 @@ TrtPlanRunner& TrtPlanRunner::operator=(TrtPlanRunner&& other) noexcept {
     bound_ws_ptr_ = std::exchange(other.bound_ws_ptr_, nullptr);
     bound_ws_bytes_ = std::exchange(other.bound_ws_bytes_, 0);
     shape_dirty_ = std::exchange(other.shape_dirty_, true);
+    own_ws_ = std::move(other.own_ws_);
     if (ctx_) {
-      SharedTrtWorkspace::instance().move_runner(&other, this, eng_ws_bytes_);
+      SharedTrtWorkspace::instance().move_runner(&other, this, own_ws_.valid() ? 0 : eng_ws_bytes_);
     }
   }
   return *this;
@@ -197,14 +199,16 @@ void TrtPlanRunner::release() noexcept {
   bound_ws_ptr_ = nullptr;
   bound_ws_bytes_ = 0;
   shape_dirty_ = true;
+  own_ws_.release();
   if (had_ctx) {
     SharedTrtWorkspace::instance().unregister_runner(this);
   }
 }
 
-bool TrtPlanRunner::load(const std::string& plan_path, std::string* err_out) {
+bool TrtPlanRunner::load(const std::string& plan_path, std::string* err_out, bool alone) {
   release();
 #if !GLITTER_HAS_TRT
+  (void)alone;
   if (err_out) *err_out = "TensorRT disabled at compile time (GLITTER_HAS_TRT=0): " + plan_path;
   return false;
 #else
@@ -256,7 +260,12 @@ bool TrtPlanRunner::load(const std::string& plan_path, std::string* err_out) {
   bound_ws_ptr_ = nullptr;
   bound_ws_bytes_ = 0;
   shape_dirty_ = true;
-  SharedTrtWorkspace::instance().register_runner(this, eng_ws_bytes_);
+  if (alone && eng_ws_bytes_ > 0 && !own_ws_.allocate(eng_ws_bytes_, MemKind::Device)) {
+    if (err_out) *err_out = "Failed allocating the TensorRT workspace of " + plan_path;
+    release();
+    return false;
+  }
+  SharedTrtWorkspace::instance().register_runner(this, alone ? 0 : eng_ws_bytes_);
   return true;
 #endif
 }
@@ -348,9 +357,9 @@ bool TrtPlanRunner::enqueue(cudaStream_t stream, std::string* err_out) {
   const std::int64_t dyn_ws_i64 = ctx->updateDeviceMemorySizeForShapes();
   const std::size_t need_ws =
       (dyn_ws_i64 > 0) ? static_cast<std::size_t>(dyn_ws_i64) : eng_ws_bytes_;
-  void* ws_ptr = nullptr;
-  std::size_t ws_cap = 0;
-  if (!SharedTrtWorkspace::instance().ensure_for_enqueue(need_ws, ws_ptr, ws_cap, err_out)) {
+  void* ws_ptr = own_ws_.data();
+  std::size_t ws_cap = own_ws_.size_bytes();
+  if (!own_ws_.valid() && !SharedTrtWorkspace::instance().ensure_for_enqueue(need_ws, ws_ptr, ws_cap, err_out)) {
     return false;
   }
   if (shape_dirty_ || bound_ws_ptr_ != ws_ptr || bound_ws_bytes_ != ws_cap) {

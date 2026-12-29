@@ -1,6 +1,8 @@
 #include "parakeet.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -14,20 +16,7 @@ namespace glitter {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-
-inline float dot_f32(const float* __restrict a, const float* __restrict b, int n) noexcept {
-  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-  int k = 0;
-  for (; k + 3 < n; k += 4) {
-    s0 += a[k + 0] * b[k + 0];
-    s1 += a[k + 1] * b[k + 1];
-    s2 += a[k + 2] * b[k + 2];
-    s3 += a[k + 3] * b[k + 3];
-  }
-  float s = (s0 + s1) + (s2 + s3);
-  for (; k < n; ++k) s += a[k] * b[k];
-  return s;
-}
+constexpr std::string_view kSpace = "\u2581";  // begins a word
 
 // In-place radix-2 Cooley-Tukey FFT for N=512 (zero external dependencies, <1 us per frame).
 void fft512(float* re, float* im) {
@@ -42,25 +31,27 @@ void fft512(float* re, float* im) {
       std::swap(im[i], im[j]);
     }
   }
-  for (int len = 2; len <= N; len <<= 1) {
-    const float ang = -2.0f * kPi / static_cast<float>(len);
-    const float wlen_r = std::cos(ang);
-    const float wlen_i = std::sin(ang);
-    const int half = len >> 1;
-    for (int i = 0; i < N; i += len) {
-      float wr = 1.0f, wi = 0.0f;
+  // The factors of the stage that joins halves of `half` start at `half`.
+  static const auto w = [] {
+    std::array<std::array<float, N>, 2> f{};
+    for (int half = 1; half < N; half <<= 1)
+      for (int j = 0; j < half; ++j)
+        f[0][half + j] = std::cos(-kPi * j / half), f[1][half + j] = std::sin(-kPi * j / half);
+    return f;
+  }();
+  for (int half = 1; half < N; half <<= 1) {
+    const float* wr = w[0].data() + half;
+    const float* wi = w[1].data() + half;
+    for (int i = 0; i < N; i += 2 * half) {
+      float* __restrict ur = re + i;
+      float* __restrict ui = im + i;
+      float* __restrict br = re + i + half;
+      float* __restrict bi = im + i + half;
       for (int j = 0; j < half; ++j) {
-        const float ur = re[i + j];
-        const float ui = im[i + j];
-        const float vr = re[i + j + half] * wr - im[i + j + half] * wi;
-        const float vi = re[i + j + half] * wi + im[i + j + half] * wr;
-        re[i + j] = ur + vr;
-        im[i + j] = ui + vi;
-        re[i + j + half] = ur - vr;
-        im[i + j + half] = ui - vi;
-        const float nwr = wr * wlen_r - wi * wlen_i;
-        wi = wr * wlen_i + wi * wlen_r;
-        wr = nwr;
+        const float vr = br[j] * wr[j] - bi[j] * wi[j];
+        const float vi = br[j] * wi[j] + bi[j] * wr[j];
+        br[j] = ur[j] - vr, bi[j] = ui[j] - vi;
+        ur[j] += vr, ui[j] += vi;
       }
     }
   }
@@ -68,62 +59,174 @@ void fft512(float* re, float* im) {
 
 inline float sigmoidf(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
-bool parse_vocab_array(std::string_view meta, std::vector<std::string>& vocab_out) {
-  vocab_out.clear();
-  const std::size_t pos = meta.find("\"vocab\"");
-  if (pos == std::string_view::npos) return false;
-  const std::size_t lb = meta.find('[', pos);
-  if (lb == std::string_view::npos) return false;
-  std::size_t i = lb + 1;
-  while (i < meta.size()) {
-    while (i < meta.size() && (meta[i] == ' ' || meta[i] == ',' || meta[i] == '\n' ||
-                               meta[i] == '\r' || meta[i] == '\t')) {
-      ++i;
-    }
-    if (i >= meta.size() || meta[i] == ']') break;
-    if (meta[i] != '"') return false;
-    ++i;
-    std::string piece;
-    while (i < meta.size()) {
-      char c = meta[i++];
-      if (c == '"') break;
-      if (c == '\\' && i < meta.size()) {
-        char e = meta[i++];
-        if (e == 'u' && i + 4 <= meta.size()) {
-          unsigned cp = 0;
-          for (int k = 0; k < 4; ++k) {
-            char h = meta[i++];
-            cp <<= 4;
-            if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
-            else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(10 + h - 'a');
-            else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(10 + h - 'A');
-          }
-          if (cp < 0x80) {
-            piece.push_back(static_cast<char>(cp));
-          } else if (cp < 0x800) {
-            piece.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            piece.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-          } else {
-            piece.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            piece.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            piece.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-          }
-        } else if (e == 'n') piece.push_back('\n');
-        else if (e == 't') piece.push_back('\t');
-        else piece.push_back(e);
-      } else {
-        piece.push_back(c);
-      }
-    }
-    vocab_out.push_back(std::move(piece));
+/// How many words a second, in any script that puts spaces between them.
+double words_per_sec(std::string_view text, double active_secs) {
+  int words = 0;
+  bool inside = false;
+  for (const char ch : text) {
+    const auto c = static_cast<unsigned char>(ch);
+    const bool letter = c >= 0x80 || std::isalnum(c) || c == '\'';
+    words += letter && !inside;
+    inside = letter;
   }
-  return !vocab_out.empty();
+  return active_secs > 0.0 ? words / std::max(0.35, active_secs) : 0.0;
+}
+
+/// Four rows of `w` times `h`.
+#if defined(__aarch64__) && defined(__GNUC__)
+__attribute__((target("+dotprod")))  // several times the speed, and every Arm chip this runs on has it
+#endif
+void dot_four(const std::int8_t* __restrict w, const std::int8_t* __restrict h, int n, int* __restrict out) noexcept {
+  int a = 0, b = 0, c = 0, d = 0;
+  for (int i = 0; i < n; ++i)
+    a += w[i] * h[i], b += w[n + i] * h[i], c += w[2 * n + i] * h[i], d += w[3 * n + i] * h[i];
+  out[0] = a, out[1] = b, out[2] = c, out[3] = d;
 }
 
 }  // namespace
 
+float dot_f32(const float* __restrict a, const float* __restrict b, int n) noexcept {
+  constexpr int kLanes = 16;
+  float s[kLanes] = {};
+  int k = 0;
+  for (; k + kLanes <= n; k += kLanes)
+    for (int i = 0; i < kLanes; ++i) s[i] += a[k + i] * b[k + i];
+  float sum = 0.0f;
+  for (int i = 0; i < kLanes; ++i) sum += s[i];
+  for (; k < n; ++k) sum += a[k] * b[k];
+  return sum;
+}
+
+QuickPick::QuickPick(const std::vector<float>& w, const std::vector<float>& b, int width)
+    : w_(w.data()), b_(b.data()), width_(width), rows_(b.size()), small_((rows_ + 3) / 4 * 4 * width), scale_(rows_), sum_(rows_) {
+  for (std::size_t v = 0; v < rows_; ++v) {
+    const float* row = w_ + v * width;
+    float most = 0.0f;
+    for (int j = 0; j < width; ++j) most = std::max(most, std::fabs(row[j]));
+    scale_[v] = most > 0.0f ? most / 127.0f : 1.0f;
+    int sum = 0;
+    for (int j = 0; j < width; ++j) {
+      const int q = static_cast<int>(std::lround(row[j] / scale_[v]));
+      small_[v * width + j] = static_cast<std::int8_t>(q);
+      sum += std::abs(q);
+    }
+    sum_[v] = static_cast<float>(sum);
+  }
+}
+
+int QuickPick::pick(const float* h) const {
+  float most = 0.0f, sum = 0.0f;
+  for (int j = 0; j < width_; ++j) most = std::max(most, h[j]), sum += h[j];
+  const float scale = most > 0.0f ? most / 127.0f : 1.0f;
+  std::vector<std::int8_t> small(static_cast<std::size_t>(width_));
+  for (int j = 0; j < width_; ++j) small[j] = static_cast<std::int8_t>(std::lround(h[j] / scale));
+  // Each factor is off by half a step at most. That bounds how far off a row can be, and only a row that could still
+  // be the largest is worked out in full.
+  std::vector<int> dots(small_.size() / width_);
+  for (std::size_t v = 0; v < rows_; v += 4) dot_four(small_.data() + v * width_, small.data(), width_, dots.data() + v);
+  std::vector<float> at_most(rows_);
+  float floor = -INFINITY;
+  for (std::size_t v = 0; v < rows_; ++v) {
+    const float at = b_[v] + scale_[v] * scale * static_cast<float>(dots[v]);
+    const float off = 0.505f * scale_[v] * (sum + scale * sum_[v]);
+    at_most[v] = at + off;
+    floor = std::max(floor, at - off);
+  }
+  int best = 0;
+  float most_likely = -INFINITY;
+  for (std::size_t v = 0; v < rows_; ++v) {
+    if (at_most[v] < floor) continue;
+    const float at = value(static_cast<int>(v), h);
+    if (at > most_likely) most_likely = at, best = static_cast<int>(v);
+  }
+  return best;
+}
+
+float QuickPick::value(int row, const float* h) const {
+  return b_[row] + dot_f32(w_ + static_cast<std::size_t>(row) * width_, h, width_);
+}
+
+void ExpectedWords::set(const std::vector<std::string>& words, const std::vector<std::string>& pieces) {
+  if (words == words_) return;
+  words_ = words;
+  next_.clear();
+  for (const auto& word : words) {
+    const auto whole = std::string(kSpace) + word;
+    for (std::size_t id = 0; id < pieces.size(); ++id) {
+      const std::string_view piece = pieces[id];
+      if (piece.empty() || piece == kSpace) continue;
+      for (std::size_t at = 0; at + piece.size() <= whole.size(); ++at) {
+        if (std::string_view(whole).substr(at, piece.size()) != piece || (at && at < kSpace.size())) continue;
+        auto& after = next_[whole.substr(0, at)];
+        if (std::find(after.begin(), after.end(), static_cast<int>(id)) == after.end()) after.push_back(static_cast<int>(id));
+      }
+    }
+  }
+}
+
+int ExpectedWords::pick(int best, const float* h, std::string_view so_far, const QuickPick& all, int blank) const {
+  if (next_.empty()) return best;
+  const auto going_on = so_far.empty() ? next_.end() : next_.find(so_far);
+  const auto starting = next_.find("");
+  const auto each = [&](const auto& from, float push, auto&& use) {
+    if (from != next_.end()) for (const int id : from->second) use(id, push);
+  };
+  const auto every = [&](auto&& use) {
+    if (best != blank) each(starting, begins, use);
+    each(going_on, best == blank ? not_over : goes_on, use);
+  };
+  float most = all.value(best, h), extra = 0.0f;
+  every([&](int id, float push) { if (id == best) extra = std::max(extra, push); });
+  most += extra;
+  int picked = best;
+  every([&](int id, float push) {
+    if (const float at = all.value(id, h) + push; at > most) most = at, picked = id;
+  });
+  return picked;
+}
+
+bool ExpectedWords::is(std::string_view word) const {
+  if (!word.starts_with(kSpace)) return false;
+  word.remove_prefix(kSpace.size());
+  return std::any_of(words_.begin(), words_.end(), [&](const std::string& one) {
+    if (!word.starts_with(one)) return false;
+    const unsigned char next = word.size() > one.size() ? word[one.size()] : ' ';
+    return next >= 0xE2 || (next < 0x80 && !std::isalnum(next));  // from E2 on: punctuation, and writing without spaces
+  });
+}
+
+std::string written(const std::vector<std::string>& pieces, const std::vector<int>& ids) {
+  std::string text;
+  for (const int id : ids) {
+    if (id < 0 || static_cast<std::size_t>(id) >= pieces.size()) continue;
+    std::string_view piece = pieces[static_cast<std::size_t>(id)];
+    if (piece.size() > 1 && piece.front() == '<' && piece.back() == '>') continue;  // <de-DE>, <unk>
+    while (!piece.empty()) {
+      const bool space = piece.starts_with(kSpace);
+      if (!space) text += piece.front();
+      else if (!text.empty() && text.back() != ' ') text += ' ';
+      piece.remove_prefix(space ? kSpace.size() : 1);
+    }
+  }
+  if (!text.empty() && text.back() == ' ') text.pop_back();
+  return text;
+}
+
 ParakeetModelSlot::ParakeetModelSlot(ModelId id, std::string name)
     : id_(id), name_(std::move(name)) {}
+
+void ParakeetModelSlot::release() noexcept {
+#if GLITTER_HAS_CUDA
+  if (stream_) {
+    cudaStreamSynchronize(stream_);
+    cudaStreamDestroy(stream_);
+    stream_ = nullptr;
+  }
+#endif
+  enc_trt_.release();
+  io_slab_.release();
+  host_slab_.release();
+}
 
 bool ParakeetModelSlot::load(const std::string& glit_path, const std::string& enc_plan_path,
                              const CudaContext& cuda, std::string* err_out) {
@@ -143,7 +246,8 @@ bool ParakeetModelSlot::load(const std::string& glit_path, const std::string& en
   (void)json::get_int(meta, "vocab_size", cfg_.vocab_size);
   (void)json::get_int(meta, "blank_id", cfg_.blank_id);
   (void)json::get_bool(meta, "blank_as_pad", cfg_.blank_as_pad);
-  if (!parse_vocab_array(meta, vocab_)) {
+  (void)json::get_bool(meta, "normalize", cfg_.normalize);
+  if (!json::get_string_array(meta, "vocab", vocab_)) {
     if (err_out) *err_out = "Parakeet .glit missing vocab array in metadata";
     return false;
   }
@@ -170,6 +274,23 @@ bool ParakeetModelSlot::load(const std::string& glit_path, const std::string& en
     return false;
   }
 
+  if (j_out_b_.size() != vocab_.size() + 1 || j_out_w_.size() != j_out_b_.size() * static_cast<std::size_t>(cfg_.joint_hidden)) {
+    if (err_out) *err_out = "Parakeet .glit has a joint network that does not fit its vocab";
+    return false;
+  }
+
+  const int bins = cfg_.n_fft / 2 + 1;
+  mel_bins_.clear();
+  for (int m = 0; m < cfg_.n_mels; ++m) {
+    const float* row = mel_fb_.data() + static_cast<std::size_t>(m) * bins;
+    int from = 0, to = bins;
+    while (to > 0 && row[to - 1] == 0.0f) --to;
+    while (from < to && row[from] == 0.0f) ++from;
+    mel_bins_.emplace_back(from, to);
+  }
+
+  pick_ = QuickPick(j_out_w_, j_out_b_, cfg_.joint_hidden);
+  predicted_.clear();
   lstm_.resize(static_cast<std::size_t>(cfg_.pred_layers));
   for (int l = 0; l < cfg_.pred_layers; ++l) {
     const std::string s = std::to_string(l);
@@ -182,14 +303,21 @@ bool ParakeetModelSlot::load(const std::string& glit_path, const std::string& en
   }
 
   if (!enc_plan_path.empty() && cuda.ready()) {
-    if (!enc_trt_.load(enc_plan_path, err_out)) return false;
+    if (!enc_trt_.load(enc_plan_path, err_out, /*alone=*/true)) return false;
+#if GLITTER_HAS_CUDA
+    if (!stream_ && cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, -1) != cudaSuccess) {
+      if (err_out) *err_out = "Parakeet stream creation failed";
+      return false;
+    }
+#endif
     const std::size_t mel_b = align_up(static_cast<std::size_t>(cfg_.n_mels) * kMaxMelFrames * 4);
     const std::size_t len_b = align_up(64);
     const std::size_t enc_b =
         align_up(static_cast<std::size_t>(cfg_.enc_hidden) * kMaxEncFrames * 4);
     const std::size_t elen_b = align_up(64);
-    if (!io_slab_.allocate(mel_b + len_b + enc_b + elen_b, MemKind::Device)) {
-      if (err_out) *err_out = "Parakeet GPU I/O slab allocation failed";
+    if (!io_slab_.allocate(mel_b + len_b + enc_b + elen_b, MemKind::Device) ||
+        !host_slab_.allocate(io_slab_.size_bytes(), MemKind::HostLocked)) {
+      if (err_out) *err_out = "Parakeet I/O slab allocation failed";
       return false;
     }
     auto* base = static_cast<std::byte*>(io_slab_.data());
@@ -259,11 +387,12 @@ void ParakeetModelSlot::compute_log_mel(const float* pcm, std::size_t n,
     for (int m = 0; m < n_mels; ++m) {
       const float* fb_row = mel_fb_.data() + static_cast<std::size_t>(m) * n_bins;
       float acc = 0.0f;
-      for (int b = 0; b < n_bins; ++b) acc += fb_row[b] * pwr[b];
+      for (int b = mel_bins_[m].first; b < mel_bins_[m].second; ++b) acc += fb_row[b] * pwr[b];
       mel_out[static_cast<std::size_t>(m) * frames + t] = std::log(acc + kLogGuard);
     }
   }
 
+  if (!cfg_.normalize) return;
   // Per-feature normalization (exact NeMo normalize="per_feature", ddof=1, eps=1e-5)
   for (int m = 0; m < n_mels; ++m) {
     float* row = mel_out.data() + static_cast<std::size_t>(m) * frames;
@@ -285,69 +414,86 @@ void ParakeetModelSlot::compute_log_mel(const float* pcm, std::size_t n,
 
 void ParakeetModelSlot::decode_rnnt_greedy(const float* enc_c_t, int t_enc,
                                            std::vector<int>& toks_out,
-                                           std::string& text_out) const {
+                                           std::string& text_out) {
   toks_out.clear();
-  text_out.clear();
   const int E = cfg_.enc_hidden;    // 1024
   const int P = cfg_.pred_hidden;   // 640
   const int J = cfg_.joint_hidden;  // 640
-  const int V = cfg_.vocab_size + 1;  // 1025 (including blank at blank_id=1024)
   const int L = cfg_.pred_layers;   // 2
 
-  std::vector<std::vector<float>> h(static_cast<std::size_t>(L), std::vector<float>(P, 0.0f));
-  std::vector<std::vector<float>> c(static_cast<std::size_t>(L), std::vector<float>(P, 0.0f));
   std::vector<float> gates(static_cast<std::size_t>(4 * P));
-  std::vector<float> x_in(static_cast<std::size_t>(P), 0.0f);
-  std::vector<float> pred_proj(static_cast<std::size_t>(J), 0.0f);
   std::vector<float> enc_proj(static_cast<std::size_t>(J), 0.0f);
   std::vector<float> joint_h(static_cast<std::size_t>(J), 0.0f);
 
+  std::size_t said = 0;
+  const float* pred_proj = nullptr;
   auto step_pred = [&](int token_id) {
-    if (token_id == cfg_.blank_id && cfg_.blank_as_pad) {
-      std::fill(x_in.begin(), x_in.end(), 0.0f);
-    } else {
-      const float* emb = dec_embed_.data() + static_cast<std::size_t>(token_id) * P;
-      std::memcpy(x_in.data(), emb, static_cast<std::size_t>(P) * sizeof(float));
+    if (said < predicted_.size() && predicted_[said].token == token_id) {
+      pred_proj = predicted_[said++].proj.data();
+      return;
     }
-    const float* cur_x = x_in.data();
+    predicted_.resize(said);
+    auto now = said ? predicted_.back() : Predicted{0, {}, {}, {}};
+    now.token = token_id;
+    now.h.resize(static_cast<std::size_t>(L), std::vector<float>(P, 0.0f));
+    now.c.resize(static_cast<std::size_t>(L), std::vector<float>(P, 0.0f));
+    const std::vector<float> none(static_cast<std::size_t>(P), 0.0f);
+    const float* cur_x = token_id == cfg_.blank_id && cfg_.blank_as_pad
+        ? none.data() : dec_embed_.data() + static_cast<std::size_t>(token_id) * P;
     for (int l = 0; l < L; ++l) {
       const auto& ly = lstm_[static_cast<std::size_t>(l)];
-      const float* h_prev = h[static_cast<std::size_t>(l)].data();
-      float* c_cur = c[static_cast<std::size_t>(l)].data();
+      float* h_cur = now.h[static_cast<std::size_t>(l)].data();
+      float* c_cur = now.c[static_cast<std::size_t>(l)].data();
       for (int g = 0; g < 4 * P; ++g) {
         const float* wih = ly.w_ih.data() + static_cast<std::size_t>(g) * P;
         const float* whh = ly.w_hh.data() + static_cast<std::size_t>(g) * P;
         gates[static_cast<std::size_t>(g)] = ly.b_ih[static_cast<std::size_t>(g)] +
                                              ly.b_hh[static_cast<std::size_t>(g)] +
-                                             dot_f32(wih, cur_x, P) + dot_f32(whh, h_prev, P);
+                                             dot_f32(wih, cur_x, P) + dot_f32(whh, h_cur, P);
       }
-      float* h_cur = h[static_cast<std::size_t>(l)].data();
       for (int i = 0; i < P; ++i) {
         const float ig = sigmoidf(gates[static_cast<std::size_t>(i)]);
         const float fg = sigmoidf(gates[static_cast<std::size_t>(P + i)]);
         const float gg = std::tanh(gates[static_cast<std::size_t>(2 * P + i)]);
         const float og = sigmoidf(gates[static_cast<std::size_t>(3 * P + i)]);
-        const float cn = fg * c_cur[i] + ig * gg;
-        c_cur[i] = cn;
-        h_cur[i] = og * std::tanh(cn);
+        c_cur[i] = fg * c_cur[i] + ig * gg;
+        h_cur[i] = og * std::tanh(c_cur[i]);
       }
       cur_x = h_cur;
     }
     // Project final LSTM hidden -> joint_hidden
-    const float* g_out = h.back().data();
+    now.proj.resize(static_cast<std::size_t>(J));
     for (int j = 0; j < J; ++j) {
-      const float* wp = j_pred_w_.data() + static_cast<std::size_t>(j) * P;
-      pred_proj[static_cast<std::size_t>(j)] =
-          j_pred_b_[static_cast<std::size_t>(j)] + dot_f32(wp, g_out, P);
+      now.proj[static_cast<std::size_t>(j)] =
+          j_pred_b_[static_cast<std::size_t>(j)] + dot_f32(j_pred_w_.data() + static_cast<std::size_t>(j) * P, cur_x, P);
     }
+    predicted_.push_back(std::move(now));
+    pred_proj = predicted_[said++].proj.data();
   };
 
   // Start-of-utterance prediction state (SOS = blank_id)
   step_pred(cfg_.blank_id);
 
+  std::string word;  // as far as it is written, with the space before it
+  // Where the word was before an expected one was preferred. If it does not become that one, what was heard is written.
+  struct { int t, symbols; std::size_t said, tokens; std::string word; } before{};
+  bool preferred = false, as_heard = false;
+  int symbols = 0;
   constexpr int kMaxSymbolsPerStep = 10;
   std::vector<float> enc_frame(static_cast<std::size_t>(E));
-  for (int t = 0; t < t_enc; ++t) {
+  for (int t = 0; t <= t_enc; ++t) {
+    const auto go_back = [&] {
+      if (!preferred || expected_.is(word)) return false;
+      t = before.t - 1, symbols = before.symbols, said = before.said, word = before.word;
+      pred_proj = predicted_[said - 1].proj.data();
+      toks_out.resize(before.tokens);
+      preferred = false, as_heard = true;
+      return true;
+    };
+    if (t == t_enc) {
+      if (go_back()) continue;
+      break;
+    }
     // Encoder output layout from TRT is [1, E=1024, T_enc]
     for (int e = 0; e < E; ++e) enc_frame[static_cast<std::size_t>(e)] = enc_c_t[static_cast<std::size_t>(e) * t_enc + t];
     for (int j = 0; j < J; ++j) {
@@ -356,46 +502,29 @@ void ParakeetModelSlot::decode_rnnt_greedy(const float* enc_c_t, int t_enc,
           j_enc_b_[static_cast<std::size_t>(j)] + dot_f32(we, enc_frame.data(), E);
     }
 
-    for (int sym = 0; sym < kMaxSymbolsPerStep; ++sym) {
+    for (int sym = std::exchange(symbols, 0); sym < kMaxSymbolsPerStep; ++sym) {
       for (int j = 0; j < J; ++j) {
         joint_h[static_cast<std::size_t>(j)] =
-            std::max(0.0f, enc_proj[static_cast<std::size_t>(j)] + pred_proj[static_cast<std::size_t>(j)]);
+            std::max(0.0f, enc_proj[static_cast<std::size_t>(j)] + pred_proj[j]);
       }
-      int best_id = cfg_.blank_id;
-      float best_val = -1e30f;
-      for (int v = 0; v < V; ++v) {
-        const float* wo = j_out_w_.data() + static_cast<std::size_t>(v) * J;
-        const float acc = j_out_b_[static_cast<std::size_t>(v)] + dot_f32(wo, joint_h.data(), J);
-        if (acc > best_val) {
-          best_val = acc;
-          best_id = v;
-        }
-      }
+      const int heard = pick_.pick(joint_h.data());
+      const auto begins = [&](int id) { return id != cfg_.blank_id && vocab_[static_cast<std::size_t>(id)].starts_with(kSpace); };
+      if (begins(heard) && toks_out.size() > before.tokens) as_heard = false;  // that word is over
+      const int best_id = as_heard ? heard : expected_.pick(heard, joint_h.data(), word, pick_, cfg_.blank_id);
       if (best_id == cfg_.blank_id) break;
+      if (begins(best_id)) {
+        if (go_back()) break;
+        preferred = false;
+        word.clear();
+      }
+      if (best_id != heard && !preferred) preferred = true, before = {t, sym, said, toks_out.size(), word};
       toks_out.push_back(best_id);
+      word += vocab_[static_cast<std::size_t>(best_id)];
       step_pred(best_id);
     }
   }
 
-  // SentencePiece detokenize (`▁` = UTF-8 E2 96 81 -> ' ')
-  std::string raw;
-  for (int id : toks_out) {
-    if (id >= 0 && static_cast<std::size_t>(id) < vocab_.size()) {
-      raw += vocab_[static_cast<std::size_t>(id)];
-    }
-  }
-  for (std::size_t i = 0; i < raw.size();) {
-    if (i + 2 < raw.size() && static_cast<unsigned char>(raw[i]) == 0xE2 &&
-        static_cast<unsigned char>(raw[i + 1]) == 0x96 &&
-        static_cast<unsigned char>(raw[i + 2]) == 0x81) {
-      text_out.push_back(' ');
-      i += 3;
-    } else {
-      text_out.push_back(raw[i++]);
-    }
-  }
-  while (!text_out.empty() && text_out.front() == ' ') text_out.erase(text_out.begin());
-  while (!text_out.empty() && text_out.back() == ' ') text_out.pop_back();
+  text_out = written(vocab_, toks_out);
 }
 
 bool ParakeetModelSlot::transcribe_pcm16k(const float* pcm_16k, std::size_t num_samples,
@@ -437,10 +566,14 @@ bool ParakeetModelSlot::transcribe_pcm16k(const float* pcm_16k, std::size_t num_
     n_frames = 16;
   }
 
-  cudaStream_t stream = cuda.stream();
-  const std::int64_t len_val = static_cast<std::int64_t>(orig_frames);
-  cudaMemcpyAsync(mel_dev_, mel.data(), mel.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(len_dev_, &len_val, sizeof(std::int64_t), cudaMemcpyHostToDevice, stream);
+  const auto stream = stream_;
+  const auto here = [&](auto* there) {
+    return reinterpret_cast<decltype(there)>(host_slab_.data() + (reinterpret_cast<std::byte*>(there) - io_slab_.data()));
+  };
+  std::copy(mel.begin(), mel.end(), here(mel_dev_));
+  *here(len_dev_) = orig_frames;
+  cudaMemcpyAsync(mel_dev_, here(mel_dev_), mel.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(len_dev_, here(len_dev_), sizeof(std::int64_t), cudaMemcpyHostToDevice, stream);
 
   if (!enc_trt_.set_input_shape("audio_signal", {1, cfg_.n_mels, n_frames}, err_out) ||
       !enc_trt_.set_input_shape("length", {1}, err_out) ||
@@ -458,11 +591,9 @@ bool ParakeetModelSlot::transcribe_pcm16k(const float* pcm_16k, std::size_t num_
                            ? static_cast<int>(out_dims[2])
                            : ((n_frames + 7) / 8);
 
-  std::int64_t t_enc_valid = 0;
-  std::vector<float> enc_host(static_cast<std::size_t>(cfg_.enc_hidden) * t_stride);
-  cudaMemcpyAsync(&t_enc_valid, enc_len_dev_, sizeof(std::int64_t), cudaMemcpyDeviceToHost, stream);
-  cudaMemcpyAsync(enc_host.data(), enc_out_dev_, enc_host.size() * sizeof(float),
-                  cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(here(enc_len_dev_), enc_len_dev_, sizeof(std::int64_t), cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(here(enc_out_dev_), enc_out_dev_,
+                  static_cast<std::size_t>(cfg_.enc_hidden) * t_stride * sizeof(float), cudaMemcpyDeviceToHost, stream);
   // Overlap CPU prosody extraction (~0.3 ms) with async GPU FastConformer TRT execution.
   out.prosody = analyze_speech_prosody(pcm_16k, num_samples, cfg_.sample_rate);
   cudaStreamSynchronize(stream);
@@ -470,41 +601,24 @@ bool ParakeetModelSlot::transcribe_pcm16k(const float* pcm_16k, std::size_t num_
   const auto t_enc1 = std::chrono::steady_clock::now();
   out.enc_ms = std::chrono::duration<double, std::milli>(t_enc1 - t_mel1).count();
 
-  const int t_use = std::clamp(static_cast<int>(t_enc_valid), 0, t_stride);
+  const float* enc_host = here(enc_out_dev_);
+  const int t_use = std::clamp(static_cast<int>(*here(enc_len_dev_)), 0, t_stride);
   // Note: enc_host is [enc_hidden, t_stride]; repack if t_use < t_stride
   if (t_use > 0) {
     if (t_use == t_stride) {
-      decode_rnnt_greedy(enc_host.data(), t_use, out.token_ids, out.text);
+      decode_rnnt_greedy(enc_host, t_use, out.token_ids, out.text);
     } else {
       std::vector<float> compact(static_cast<std::size_t>(cfg_.enc_hidden) * t_use);
       for (int e = 0; e < cfg_.enc_hidden; ++e) {
         std::memcpy(compact.data() + static_cast<std::size_t>(e) * t_use,
-                    enc_host.data() + static_cast<std::size_t>(e) * t_stride,
+                    enc_host + static_cast<std::size_t>(e) * t_stride,
                     static_cast<std::size_t>(t_use) * sizeof(float));
       }
       decode_rnnt_greedy(compact.data(), t_use, out.token_ids, out.text);
     }
   }
 
-  // Fill words_per_sec once transcript words are known.
-  {
-    int words = 0;
-    bool in_w = false;
-    for (char ch : out.text) {
-      const bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                         (ch >= '0' && ch <= '9') || ch == '\'';
-      if (alnum && !in_w) {
-        ++words;
-        in_w = true;
-      } else if (!alnum) {
-        in_w = false;
-      }
-    }
-    if (words > 0 && out.prosody.active_secs > 0.0) {
-      out.prosody.words_per_sec =
-          static_cast<double>(words) / std::max(0.35, out.prosody.active_secs);
-    }
-  }
+  out.prosody.words_per_sec = words_per_sec(out.text, out.prosody.active_secs);
 
   const auto t_end = std::chrono::steady_clock::now();
   out.rnnt_ms = std::chrono::duration<double, std::milli>(t_end - t_enc1).count();
@@ -712,22 +826,7 @@ ParakeetProsody analyze_speech_prosody(const float* pcm, std::size_t num_samples
     }
   }
 
-  if (!transcript.empty()) {
-    int words = 0;
-    bool in_w = false;
-    for (char ch : transcript) {
-      const bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                         (ch >= '0' && ch <= '9') || ch == '\'';
-      if (alnum && !in_w) {
-        ++words;
-        in_w = true;
-      } else if (!alnum) {
-        in_w = false;
-      }
-    }
-    if (words > 0) p.words_per_sec = static_cast<double>(words) / std::max(0.35, p.active_secs);
-  }
-
+  p.words_per_sec = words_per_sec(transcript, p.active_secs);
   return p;
 }
 

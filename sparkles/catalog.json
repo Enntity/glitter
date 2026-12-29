@@ -4,6 +4,8 @@
     "drama3": "hf:Enntity/Drama-3-NVFP4-Sparkle@cdc7b3b717a5827ec2516308c3eacbe4ca376261",
     "flashhead": "hf:Enntity/SoulX-FlashHead-Lite-NVFP4-Sparkle@2b705586d7687bea353c7740670c2dbb2a1fc956",
     "parakeet": "hf:Enntity/Parakeet-0.6B-Sparkle@109672353ad032a9d94982cfadd87feec68ecce2",
+    "nemotron-asr": "hf:Enntity/Nemotron-ASR-0.6B-Sparkle@40e2388ae9c1508ece260b9f847c894e9812ae90",
+    "upscale": "hf:Enntity/Upscale-2x-Sparkle@b09cf316478d53d8b0107501c700df2cc2758174",
     "sparkscore": "hf:Enntity/d3-ultra-NVFP4-Sparkle@4922f8d069cc73a270ca409925b441801764b7b3",
     "ltx25": "hf:Enntity/LTX-2.5-NVFP4-Sparkle@2d1c3e6f094760b5e7a0bd15b3f894603c9b67ff",
     "qwen-image": "hf:Enntity/Image-2.1-Turbo-NVFP4-Sparkle@9bf3edbc235f0ba9b6847b08f1b55802afd4a00c",
@@ -11,21 +13,36 @@
     "qwen3-embedding": "hf:Enntity/Qwen3-Embedding-4B-NVFP4-Sparkle@f60c3ab846ca43150f49efaa500b91af18fbce85"
   },
   "bundles": {
-    "sparklive-avatar-only": { "profile": "avatar-only", "sparkles": ["drama3", "flashhead"] },
+    "sparklive-avatar-only": { "profile": "avatar-only", "sparkles": ["drama3", "flashhead", "upscale"] },
     "sparklive-compact": {
       "profile": "compact",
-      "sparkles": ["drama3", "flashhead", "parakeet"],
+      "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale"],
       "on_demand_sparkles": ["ltx25", "qwen-image"]
     },
     "sparklive-presence": {
       "profile": "presence",
-      "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore"],
+      "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4"],
       "on_demand_sparkles": ["ltx25", "qwen-image"]
     },
     "sparklive-single-box": {
       "profile": "single-box",
-      "sparkles": ["drama3", "flashhead", "parakeet", "sparkscore", "qwen4", "qwen3-embedding"],
+      "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen3-embedding"],
       "on_demand_sparkles": ["ltx25", "qwen-image"]
+    },
+    "sparklive-rtx-96g": {
+      "profile": "rtx-96g",
+      "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4", "qwen-image", "ltx25"],
+      "on_demand_sparkles": ["qwen3-embedding"]
+    },
+    "sparklive-rtx-64g": {
+      "profile": "rtx-64g",
+      "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale", "qwen4"],
+      "on_demand_sparkles": ["qwen-image"]
+    },
+    "sparklive-rtx-32g": {
+      "profile": "rtx-32g",
+      "sparkles": ["drama3", "flashhead", "nemotron-asr", "upscale"],
+      "on_demand_sparkles": ["qwen-image"]
     }
   }
 }

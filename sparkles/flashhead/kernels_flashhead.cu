@@ -644,7 +644,8 @@ __global__ void euler_step_kernel(__nv_bfloat16* __restrict__ noise,
                                   const __nv_bfloat16* __restrict__ next_eps,
                                   const __nv_bfloat16* __restrict__ motion_prefix, float t_cur,
                                   float t_next, int grid_f, int hw_len, int motion_f,
-                                  int total_elems) {
+                                  int total_elems, const __nv_bfloat16* __restrict__ way,
+                                  PoseHold hold) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total_elems) return;
   const int f_stride = grid_f * hw_len;
@@ -656,7 +657,15 @@ __global__ void euler_step_kernel(__nv_bfloat16* __restrict__ noise,
     noise[idx] = motion_prefix[(static_cast<size_t>(c) * motion_f + f) * hw_len + hw];
     return;
   }
-  const float x0 = b2f(noise[idx]) - b2f(flow_pred[idx]) * t_cur;
+  float x0 = b2f(noise[idx]) - b2f(flow_pred[idx]) * t_cur;
+  // What she is held to goes into the clean prediction, which is re-noised on the SAME schedule as the
+  // free samples. Injecting a clean future into the noisy input can cause an early cut.
+  const float w = hold.at(f - motion_f);
+  if (w > 0.0f) {
+    const float pose = way ? b2f(way[idx])
+                                : b2f(motion_prefix[(static_cast<size_t>(c) * motion_f + motion_f - 1) * hw_len + hw]);
+    x0 += w * (pose - x0);
+  }
   const float nxt = (t_next > 0.0f) ? ((1.0f - t_next) * x0 + t_next * b2f(next_eps[idx])) : x0;
   noise[idx] = f2b(nxt);
 }
@@ -832,7 +841,7 @@ __global__ void lab_match_to_rgb_and_tail9_kernel(const __half* __restrict__ cth
                                                   float r2s, float strength,
                                                   uint8_t* __restrict__ rgb_out,
                                                   __half* __restrict__ tail9_out, int frames,
-                                                  int hw_len) {
+                                                  int hw_len, const float* __restrict__ from) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int total = frames * hw_len;
   if (idx >= total) return;
@@ -846,6 +855,17 @@ __global__ void lab_match_to_rgb_and_tail9_kernel(const __half* __restrict__ cth
   float L, a, bv;
   rgb01_to_lab(r0, g0, b0, L, a, bv);
   const float* st = src_stats + f * 6;
+  // Leave the color on screen gradually. A short onset shows 21 frames.
+  const float u = from ? fminf((f + 1) * (1.0f / 20.0f), 1.0f) : 1.0f;
+  if (u < 1.0f) {
+    const float w = 1.0f - u * u * (3.0f - 2.0f * u);
+    r0m += w * (from[0] - r0m);
+    r1m += w * (from[1] - r1m);
+    r2m += w * (from[2] - r2m);
+    r0s += w * (from[3] - r0s);
+    r1s += w * (from[4] - r1s);
+    r2s += w * (from[5] - r2s);
+  }
   L = (L - st[0]) * (r0s / fmaxf(st[3], 1e-4f)) + r0m;
   a = (a - st[1]) * (r1s / fmaxf(st[4], 1e-4f)) + r1m;
   bv = (bv - st[2]) * (r2s / fmaxf(st[5], 1e-4f)) + r2m;
@@ -1973,21 +1993,23 @@ void launch_flash_attn_d128_bf16(const void* q, const void* k, const void* v, vo
 void launch_lab_match_to_rgb_and_tail9_fp16(const void* cthw_in, const float* src_stats,
                                             const float ref_lab[6], float strength,
                                             std::uint8_t* rgb_u8_out, void* tail9_fp16_opt,
-                                            int frames, int hw_len, cudaStream_t stream) {
+                                            int frames, int hw_len, cudaStream_t stream,
+                                            const float* from_lab) {
   const int total = frames * hw_len;
   lab_match_to_rgb_and_tail9_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
       static_cast<const __half*>(cthw_in), src_stats, ref_lab[0], ref_lab[1], ref_lab[2],
       ref_lab[3], ref_lab[4], ref_lab[5], strength, rgb_u8_out,
-      static_cast<__half*>(tail9_fp16_opt), frames, hw_len);
+      static_cast<__half*>(tail9_fp16_opt), frames, hw_len, from_lab);
 }
 
 void launch_euler_step_bf16(void* noise, const void* flow_pred, const void* next_eps,
                             const void* motion_prefix, float t_cur, float t_next, int grid_f,
-                            int hw_len, int motion_f, int total_elems, cudaStream_t stream) {
+                            int hw_len, int motion_f, int total_elems, cudaStream_t stream,
+                            const void* way, PoseHold hold) {
   euler_step_kernel<<<(total_elems + 255) / 256, 256, 0, stream>>>(
       static_cast<__nv_bfloat16*>(noise), static_cast<const __nv_bfloat16*>(flow_pred),
       static_cast<const __nv_bfloat16*>(next_eps), static_cast<const __nv_bfloat16*>(motion_prefix),
-      t_cur, t_next, grid_f, hw_len, motion_f, total_elems);
+      t_cur, t_next, grid_f, hw_len, motion_f, total_elems, static_cast<const __nv_bfloat16*>(way), hold);
 }
 
 void launch_pack_wav2vec_windows_bf16(const void* w2v_fp16, void* first_bf16, void* latter_bf16,

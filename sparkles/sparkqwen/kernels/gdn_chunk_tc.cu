@@ -293,10 +293,13 @@ gdn_chunk_tc_prefill(
         len = seq_len;
     }
     const int kh = vh / (num_v_heads / num_k_heads);
-    float* H = h_state_is_table
-        ? ((float* const*)h_state)[b] + (size_t)vh * KD * VD
-        : h_state + ((size_t)b * num_v_heads + vh) * KD * VD;
-    H += vb * DV;
+    float* H = nullptr;
+    if (h_state != nullptr) {
+        H = h_state_is_table
+            ? ((float* const*)h_state)[b] + (size_t)vh * KD * VD
+            : h_state + ((size_t)b * num_v_heads + vh) * KD * VD;
+        H += vb * DV;
+    }
     // The entry state: h_init[b] when given (a score branch reads its head's
     // final state in place of a copy), else the state being advanced.
     const float* H0 = h_init ? h_init[b] + (size_t)vh * KD * VD + vb * DV : H;
@@ -666,11 +669,13 @@ gdn_chunk_tc_prefill(
         }
     }
 
+    if (H != nullptr) {
 #pragma unroll
-    for (int nt = 0; nt < 8; nt++)
+        for (int nt = 0; nt < 8; nt++)
 #pragma unroll
-        for (int e = 0; e < 4; e++)
-            H[(16 * warp + erow(e, grp)) * VD + nt * 8 + ecol(e, q)] = S[nt][e];
+            for (int e = 0; e < 4; e++)
+                H[(16 * warp + erow(e, grp)) * VD + nt * 8 + ecol(e, q)] = S[nt][e];
+    }
 }
 
 // causal_conv1d_update_prefill_tp (common/causal_conv1d.cu) over several
@@ -740,8 +745,8 @@ gdn_chunk_tc_conv1d_varlen(
 
     // As the single-stream kernel: the thread that read the incoming window
     // writes the outgoing one, reading before ascending k overwrites (only
-    // matters in place).
-    if (t0 == 0u) {
+    // matters in place). Read-only score branches pass state == nullptr.
+    if (t0 == 0u && state != nullptr && state[b] != nullptr) {
         float* st = state[b] + (unsigned long long)ch * d_conv;
 #pragma unroll
         for (unsigned int k = 0; k < 4; k++)

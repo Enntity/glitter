@@ -22,7 +22,7 @@
 
 namespace glitter {
 
-inline constexpr std::uint32_t kSparkleAbiVersion = 1;
+inline constexpr std::uint32_t kSparkleAbiVersion = 2;
 
 enum SparkleCap : std::uint32_t {
   kSparkleCapNone = 0,
@@ -80,11 +80,13 @@ struct SparkleFootprint {
 /// shared GPU stream between micro-quanta whenever a Hard-RT audio/video chunk or foreground LLM
 /// turn is waiting, and release GPU ownership across multi-second NVMe weight streaming / TRT load.
 struct GpuYieldHook {
-  void (*fn)(void* user) noexcept{nullptr};
+  bool (*fn)(void* user) noexcept{nullptr};  // false: what is being made is not wanted any more
   void* user{nullptr};
   void (*begin_io)(void* user) noexcept{nullptr};
   void (*end_io)(void* user) noexcept{nullptr};
 };
+
+inline constexpr const char* kGaveWay = "it made way for another picture or film";
 
 struct ScopedGpuIoSuspend {
   const GpuYieldHook* hook{nullptr};
@@ -343,7 +345,7 @@ class SparkleHost {
   [[nodiscard]] Scratchpad& scratch() noexcept { return scratch_; }
   [[nodiscard]] TensorBus& bus() noexcept { return bus_; }
   [[nodiscard]] QuantumScheduler& scheduler() noexcept { return scheduler_; }
-  void set_gpu_yield_hook(void (*fn)(void* user) noexcept, void* user,
+  void set_gpu_yield_hook(bool (*fn)(void* user) noexcept, void* user,
                           void (*begin_io)(void* user) noexcept = nullptr,
                           void (*end_io)(void* user) noexcept = nullptr) noexcept {
     gpu_yield_.fn = fn;

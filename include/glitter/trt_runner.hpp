@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "glitter/memory.hpp"
+
 #if GLITTER_HAS_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -23,7 +25,8 @@ class TrtPlanRunner {
   TrtPlanRunner(TrtPlanRunner&& other) noexcept;
   TrtPlanRunner& operator=(TrtPlanRunner&& other) noexcept;
 
-  [[nodiscard]] bool load(const std::string& plan_path, std::string* err_out = nullptr);
+  /// `alone`: with a workspace of its own, for a plan that runs beside the others, on another stream.
+  [[nodiscard]] bool load(const std::string& plan_path, std::string* err_out = nullptr, bool alone = false);
   [[nodiscard]] bool set_input_shape(const char* name, const std::vector<std::int64_t>& dims,
                                      std::string* err_out = nullptr);
   [[nodiscard]] bool get_tensor_shape(const char* name, std::vector<std::int64_t>& dims_out,
@@ -45,6 +48,7 @@ class TrtPlanRunner {
   void* bound_ws_ptr_{nullptr};
   std::size_t bound_ws_bytes_{0};
   bool shape_dirty_{true};
+  MemorySlab own_ws_;  // empty: the shared one
 };
 
 }  // namespace glitter

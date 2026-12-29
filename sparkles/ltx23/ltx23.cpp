@@ -167,6 +167,30 @@ std::vector<float> Ltx23ModelSlot::default_sigmas(int num_steps) {
   return {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f, 0.0f};
 }
 
+std::vector<float> Ltx23ModelSlot::guided_sigmas(int steps, int tokens) {
+  // LTX's own: shifted by the token count, then stretched to end at `kLast`.
+  constexpr double kBase = 0.95, kMax = 2.05, kLast = 0.1;
+  const double shift = std::exp(kBase + (kMax - kBase) * (tokens - 1024) / (4096.0 - 1024.0));
+  const auto shifted = [&](int s) { return shift / (shift + static_cast<double>(s) / (steps - s)); };
+  const double stretch = (1.0 - kLast) / (1.0 - shifted(steps - 1));
+  std::vector<float> out;
+  for (int s = 0; s < steps; ++s) out.push_back(static_cast<float>(1.0 - (1.0 - shifted(s)) * stretch));
+  out.push_back(0.0f);
+  return out;
+}
+
+std::vector<float> Ltx23ModelSlot::guided_sigmas(int steps, int tokens, int finish, int& guided) {
+  std::vector<float> out = guided_sigmas(steps, tokens);
+  guided = steps;
+  if (finish <= 0) return out;
+  const auto quick = default_sigmas(8);  // its shorter schedules end the same way
+  const auto from = quick.end() - 1 - finish;
+  guided = static_cast<int>(std::find_if(out.begin(), out.end(), [&](float s) { return s <= *from; }) - out.begin());
+  out.resize(static_cast<std::size_t>(guided));
+  out.insert(out.end(), from, quick.end());
+  return out;
+}
+
 int Ltx23ModelSlot::decide_adaptive_steps(int current_steps, int max_steps, int min_steps,
                                           bool adaptive_enabled, int buffered_frames,
                                           double ema_chunk_ms, double chunk_budget_ms,
@@ -311,7 +335,7 @@ void Ltx23ModelSlot::compute_mel_spectrogram(const float* pcm_16k, std::size_t n
 
 void Ltx23ModelSlot::build_video_split_rope_cs(int t_lat, int h_lat, int w_lat, float fps, int dim,
                                                float theta, const int max_pos[3],
-                                               std::vector<float>& out_cs_f2) {
+                                               std::vector<float>& out_cs_f2, float spatial_step) {
   // Exact match to LTX-2.3 generate_freq_grid_np (FP64) + generate_freqs + split_freqs_cis!
   const int n_pos_dims = 3;
   const int n_elem = 2 * n_pos_dims;  // 6
@@ -338,11 +362,11 @@ void Ltx23ModelSlot::build_video_split_rope_cs(int t_lat, int h_lat, int w_lat, 
     const float fp0 = (f_mid / static_cast<float>(max_pos[0])) * 2.0f - 1.0f;
 
     for (int h = 0; h < h_lat; ++h) {
-      const float h_mid = (static_cast<float>(h) + 0.5f) * 32.0f;
+      const float h_mid = (static_cast<float>(h) + 0.5f) * spatial_step;
       const float fp1 = (h_mid / static_cast<float>(max_pos[1])) * 2.0f - 1.0f;
 
       for (int w = 0; w < w_lat; ++w) {
-        const float w_mid = (static_cast<float>(w) + 0.5f) * 32.0f;
+        const float w_mid = (static_cast<float>(w) + 0.5f) * spatial_step;
         const float fp2 = (w_mid / static_cast<float>(max_pos[2])) * 2.0f - 1.0f;
 
         float* dst = out_cs_f2.data() + static_cast<std::size_t>(tok) * half_dim * 2;
@@ -530,8 +554,9 @@ void Ltx23ModelSlot::resize_center_crop_rgb24(const std::uint8_t* rgb_in, int w,
 
 bool Ltx23ModelSlot::preprocess_rgb24_crf(const std::uint8_t* rgb_in, int w, int h, int crf,
                                           std::vector<std::uint8_t>& rgb_out, int dst_w,
-                                          int dst_h) {
+                                          int dst_h) const {
   if (!rgb_in || w < 2 || h < 2) return false;
+  const ScopedGpuIoSuspend no_gpu(gpu_yield_);
   const int out_w = (dst_w > 0) ? dst_w : w;
   const int out_h = (dst_h > 0) ? dst_h : h;
   const std::size_t expected_out =
@@ -721,7 +746,7 @@ Ltx23ModelSlot::Ltx23ModelSlot(ModelId id, std::string name)
 
 QuantumWork Ltx23ModelSlot::peek_work(std::int64_t now_us) const noexcept {
   QuantumWork w{};
-  if (live_stage_ == LiveStage::Idle && pending_live_chunks_.empty()) return w;
+  if (live_hold_ || (live_stage_ == LiveStage::Idle && pending_live_chunks_.empty())) return w;
   w.ready = true;
   w.priority = PriorityClass::Interactive;
   w.max_burst_quanta = 1;  // Always yield back to Drama 3 voice deadlines after every ~33 ms slice!
@@ -853,6 +878,7 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
     live_cur_is_idle_gen_ = job.is_idle_gen;
     live_cur_is_settle_ = job.is_settle;
     live_cur_clip_ = job.clip_label;
+    live_cur_new_shot_ = job.reset_carry && has_emitted_live_chunk_;
     saved_talk_prompt_.clear();
     // Only use generic studio `*_idle` prompt when in default studio; custom scenes and pure-T2V
     // live worlds MUST keep their own live scene prompt so they stay vibrant and animated!
@@ -954,7 +980,7 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
           // BEFORE VAE decode and carry copy so neither single-chunk fade-to-black nor multi-chunk
           // darkening drift can ever occur while leaving spatial pose/lips 100% free!
           if (rcfg_.carry_lat > 0 && rcfg_.carry_lat < rcfg_.t_lat) {
-            const int guide_off = cur_has_guide_ ? hw_lat : 0;
+            const int guide_off = cur_guides_ * hw_lat;
             const int src_tok = guide_off + (rcfg_.t_lat - rcfg_.carry_lat) * hw_lat;
             const auto* src_ptr = static_cast<const std::byte*>(v_lat_seq_) +
                                   static_cast<std::size_t>(src_tok) * cfg_.v_in_ch * 2;
@@ -1025,7 +1051,7 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
       std::memcpy(emit_rgb.data(),
                   full_rgb.data() + static_cast<std::size_t>(emit_start) * frame_bytes,
                   emit_rgb.size());
-      if (has_emitted_live_chunk_ && rcfg_.overlap_blend > 0 && emit_start >= 1 &&
+      if (has_emitted_live_chunk_ && !live_cur_new_shot_ && rcfg_.overlap_blend > 0 && emit_start >= 1 &&
           live_prev_tail_.size() == frame_bytes) {
         apply_seam_residual_rgb24(
             live_prev_tail_.data(),
@@ -1095,6 +1121,7 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
       active_clip_name_ = live_cur_clip_;
 
       if ((live_world_mode_ || non_face_scene_) && new_f_steady >= 32 && (new_f_steady % 2) == 0) {
+        shot_blocks_ = live_cur_new_shot_ ? 1 : shot_blocks_ + 1;
         // Non-face live worlds & photo I2V need zero lip-sync: when Drama 3 speech, Bank-0 FG LLM,
         // or low buffer runway (<88f) is active, expand the 64f chunk via smooth midpoint frame
         // blending into 128f (4 x 32f sub-chunks, ~36% GB10 GPU duty) so voiceover + LLM never
@@ -1132,6 +1159,7 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
           Ltx23ChunkTimings tm_sub = (si == 0) ? live_cur_timings_ : Ltx23ChunkTimings{};
           tm_sub.new_frames = static_cast<int>(cnt);
           if (si > 0) tm_sub.steps_used = 0;
+          tm_sub.new_shot = si == 0 && live_cur_new_shot_;
           rendered_chunks_.push_back(std::move(sub));
           rendered_timings_.push_back(tm_sub);
           rendered_clips_.push_back(live_cur_clip_);
@@ -1146,6 +1174,8 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
         if (live_buffered_frames_ >= 0) live_buffered_frames_ += new_f_steady;
       }
       live_stage_ = LiveStage::Idle;
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      decode_step_ms_ = std::max(ms, 0.9 * decode_step_ms_);
     }
   }
 
@@ -1160,6 +1190,17 @@ QuantumOutcome Ltx23ModelSlot::execute_quantum(ExecContext& ctx, const QuantumWo
   }
   return out;
 #endif
+}
+
+bool Ltx23ModelSlot::load_finisher(const std::string& glit_path, WeightArena& arena,
+                                   const CudaContext& cuda, std::string* err_out) {
+  if (!load(glit_path, "", "", "", "", arena, cuda, err_out, /*init_default_prompt=*/false)) return false;
+  if (cfg_.is_nvfp4) {
+    if (err_out) *err_out = "The model that finishes a guided film must be mxfp8 or bf16";
+    return false;
+  }
+  finisher_ = std::exchange(static_cast<Ltx23DitWeights&>(*this), {});
+  return true;
 }
 
 bool Ltx23ModelSlot::load(const std::string& glit_path, const std::string& prompts_glit_path,
@@ -1203,6 +1244,7 @@ bool Ltx23ModelSlot::load(const std::string& glit_path, const std::string& promp
   rd_i("audio_n_mels", cfg_.audio_n_mels);
   rd_i("audio_ds", cfg_.audio_ds);
   cfg_.is_nvfp4 = (mj.find("\"nvfp4\"") != std::string_view::npos);
+  cfg_.is_mxfp8 = (mj.find("\"mxfp8\"") != std::string_view::npos);
   cfg_.is_ltx25 = (mj.find("\"ltx25\"") != std::string_view::npos ||
                    mj.find("\"2.5.") != std::string_view::npos);
   cfg_.model_version = cfg_.is_ltx25 ? "2.5.0" : "2.3.0";
@@ -1267,18 +1309,20 @@ bool Ltx23ModelSlot::load(const std::string& glit_path, const std::string& promp
     l.b = upload(pref + ".b");
     if (!l.w || !l.b || !tw || tw->rank < 2) return false;
     l.is_nvfp4 = (tw->dtype == DType::NVFP4_E2M1);
+    l.is_mxfp8 = (tw->dtype == DType::FP8_E4M3);
     l.s2 = tw->tensor_scale;
     l.n = static_cast<int>(tw->shape[0]);
     l.k = l.is_nvfp4 ? static_cast<int>(tw->shape[1] * 2) : static_cast<int>(tw->shape[1]);
-    if (l.is_nvfp4) {
+    if (l.is_nvfp4 || l.is_mxfp8) {
       const TensorView* ts = gf.find(pref + ".s");
       if (!ts) {
-        if (err_out) *err_out = "LTX-2.3 NVFP4 missing scales: " + pref + ".s";
+        if (err_out) *err_out = "LTX-2.3 missing scales: " + pref + ".s";
         return false;
       }
 #if GLITTER_HAS_CUDA
       if (cuda.ready()) {
-        const std::size_t sfb_bytes = kernels::ltx23::nvfp4_swizzled_sf_bytes(l.n, l.k);
+        const int scale_k = l.is_mxfp8 ? l.k / 2 : l.k;  // one scale for 32 values, not for 16
+        const std::size_t sfb_bytes = kernels::ltx23::nvfp4_swizzled_sf_bytes(l.n, scale_k);
         std::byte* sfb_dst = arena.alloc(sfb_bytes);
         if (!sfb_dst) {
           if (err_out) *err_out = "WeightArena exhausted allocating LTX-2.3 NVFP4 SFB";
@@ -1287,13 +1331,16 @@ bool Ltx23ModelSlot::load(const std::string& glit_path, const std::string& promp
         const auto* src_scales_dev =
             reinterpret_cast<const std::uint8_t*>(slab_base + ts->rel_offset);
         kernels::ltx23::launch_swizzle_sf_nvfp4(
-            src_scales_dev, reinterpret_cast<std::uint8_t*>(sfb_dst), l.n, l.k, cuda.stream());
+            src_scales_dev, reinterpret_cast<std::uint8_t*>(sfb_dst), l.n, scale_k, cuda.stream());
         l.sfb = reinterpret_cast<const std::uint8_t*>(sfb_dst);
       }
 #else
       l.sfb = reinterpret_cast<const std::uint8_t*>(slab_base + ts->rel_offset);
 #endif
     }
+#if GLITTER_HAS_CUDA
+    if (motion_guide_ && l.is_nvfp4) motion_guide_->bind(pref, l.w, l.k, l.n);
+#endif
     return true;
   };
 
@@ -1410,7 +1457,7 @@ bool Ltx23ModelSlot::load(const std::string& glit_path, const std::string& promp
   if (gate_tmp_dev) cudaFree(gate_tmp_dev);
 #endif
 
-  weight_bytes_ = arena.used_bytes() - arena_start;
+  weight_bytes_ += arena.used_bytes() - arena_start;
 
   // Load named prompts from prompts.glit (host memory; uploaded when prompt is selected)
   prompts_.clear();
@@ -1450,7 +1497,7 @@ void Ltx23ModelSlot::invalidate_graphs() noexcept {
     graphs_warmed_[b] = false;
     bank_n_clean_[b] = -1;
     bank_s_v_[b] = -1;
-    bank_has_guide_[b] = false;
+    bank_guides_[b] = 0;
     bank_has_ref_kv_[b] = false;
     for (int s = 0; s <= kMaxSteps; ++s) {
       for (int sl = 0; sl < kDitSlices; ++sl) {
@@ -1466,6 +1513,14 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
   rcfg_ = rcfg;
   if (rcfg_.num_steps < 1) rcfg_.num_steps = 4;
   if (rcfg_.num_steps > kMaxSteps) rcfg_.num_steps = kMaxSteps;
+  if (rcfg_.guided_steps > 0) {
+    // One slot for each prompt, filled anew for every step. Nothing is carried from the one to the other.
+    rcfg_.num_steps = rcfg_.v2a_steps = 2;
+    rcfg_.kv_carry_from_step = 0;
+    rcfg_.ref_kv_sink = false;
+    rcfg_.adaptive_steps = false;
+  }
+  negative_ctx_len_ = 0;
   active_steps_ = rcfg_.num_steps;
   high_runway_streak_ = 0;
   sigmas_ = default_sigmas(rcfg_.num_steps);
@@ -1489,12 +1544,20 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
   const int h_lat = rcfg_.height / 32;
   const int w_lat = rcfg_.width / 32;
   const int hw_lat = h_lat * w_lat;
-  const int f_pix = 1 + 8 * (rcfg_.t_lat - 1);
+  // Guide tokens do not occupy time in the audio encoder or the output video.
+#if GLITTER_HAS_CUDA
+  const int prefix = motion_guide_ ? motion_guide_->prefix : 0;
+#else
+  constexpr int prefix = 0;
+#endif
+  const int target_t = rcfg_.t_lat - prefix;
+  const int decode_frames = 1 + 8 * (std::min(target_t, 16) - 1);
+  const int f_pix = 1 + 8 * (target_t - 1);
   base_s_v_ = rcfg_.t_lat * hw_lat;
-  const int guide_tok_alloc = rcfg_.ref_guide_neg1 ? hw_lat : 0;
+  const int guide_tok_alloc = rcfg_.ref_guide_neg1 ? rcfg_.guides * hw_lat : 0;
   max_s_v_ = base_s_v_ + guide_tok_alloc;
   cur_s_v_ = base_s_v_;
-  cur_has_guide_ = false;
+  cur_guides_ = 0;
   cur_s_a_ = f_pix;  // 25 Hz audio latent rate matches 25 fps video frames!
   cur_t_mel_ = f_pix * cfg_.audio_ds;
   cur_n_clean_ = rcfg_.carry_lat * hw_lat;
@@ -1522,7 +1585,7 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
   const std::size_t ad = static_cast<std::size_t>(cfg_.a_dim);
   const std::size_t vffn = static_cast<std::size_t>(cfg_.v_ffn);
   const std::size_t max_m = std::max({sv, sa, sc});
-  const std::size_t act_fp4_bytes = align256(max_m * (vffn >> 1));
+  const std::size_t act_fp4_bytes = align256(max_m * (cfg_.is_mxfp8 ? vffn : vffn >> 1));
   const std::size_t act_sf_bytes = align256(static_cast<std::size_t>((max_m + 127) & ~127u) *
                                             static_cast<std::size_t>(((vffn >> 4) + 3) & ~3u));
 
@@ -1610,18 +1673,21 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
       align256(nl * sa * ad * 2) * 2 + carry_kv_bytes + ref_kv_bytes +
       // TRT I/O buffers
       align256(sv * cfg_.v_in_ch * 4) +
-      align256(static_cast<std::size_t>(3) * f_pix * rcfg_.height * rcfg_.width * 4) +
+      align256(static_cast<std::size_t>(3) * decode_frames * rcfg_.height * rcfg_.width * 4) +
       align256(static_cast<std::size_t>(3) * 17 * rcfg_.height * rcfg_.width * 4) +
       align256(static_cast<std::size_t>(3) * hw_lat * cfg_.v_in_ch * 4) +
       align256(static_cast<std::size_t>(2) * 512 * cfg_.audio_n_mels * 4) +
       align256(static_cast<std::size_t>(8) * 128 * 16 * 4) +
-      align256(static_cast<std::size_t>(f_pix) * rcfg_.height * rcfg_.width * 3) +
+      align256(static_cast<std::size_t>(decode_frames) * rcfg_.height * rcfg_.width * 3) +
       align256(static_cast<std::size_t>(cfg_.v_in_ch) * 4) * 2 + 65536;
 
   const MemKind mkind = cuda.ready() ? MemKind::Device : MemKind::HostAligned;
-  if (!work_slab_.allocate(total_work, mkind)) {
-    if (err_out) *err_out = "failed to allocate LTX-2.3 GPU workspace slab";
-    return false;
+  {
+    const ScopedGpuIoSuspend no_gpu(gpu_yield_);
+    if (!work_slab_.at_least(total_work, mkind)) {
+      if (err_out) *err_out = "failed to allocate LTX-2.3 GPU workspace slab";
+      return false;
+    }
   }
 
   Bump ba{work_slab_.data(), work_slab_.data() + work_slab_.size_bytes()};
@@ -1696,12 +1762,12 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
   has_speech_ref_kv_ = false;
 
   trt_vdec_in_ = ba.take<float>(static_cast<std::size_t>(base_s_v_) * cfg_.v_in_ch);
-  trt_vdec_out_ = ba.take<float>(static_cast<std::size_t>(3) * f_pix * rcfg_.height * rcfg_.width);
+  trt_vdec_out_ = ba.take<float>(static_cast<std::size_t>(3) * decode_frames * rcfg_.height * rcfg_.width);
   trt_venc_in_ = ba.take<float>(static_cast<std::size_t>(3) * 17 * rcfg_.height * rcfg_.width);
   trt_venc_out_ = ba.take<float>(static_cast<std::size_t>(3) * hw_lat * cfg_.v_in_ch);
   trt_aenc_in_ = ba.take<float>(static_cast<std::size_t>(2) * 512 * cfg_.audio_n_mels);
   trt_aenc_out_ = ba.take<float>(static_cast<std::size_t>(8) * 128 * 16);
-  rgb_u8_dev_ = ba.take<std::uint8_t>(static_cast<std::size_t>(f_pix) * rcfg_.height * rcfg_.width * 3);
+  rgb_u8_dev_ = ba.take<std::uint8_t>(static_cast<std::size_t>(decode_frames) * rcfg_.height * rcfg_.width * 3);
 
   if (!rgb_u8_dev_) {
     if (err_out) *err_out = "LTX-2.3 workspace slab bump overflow";
@@ -1712,15 +1778,23 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
   // When ref_guide_neg1=true, slot 0 holds the out-of-clip ImageGuide(frame_idx=-1) plane at
   // exact t_mid = -0.5 / fps (-0.02s), followed by slots 1..t_lat for the chunk's video latents!
   std::vector<float> v3d_base;
-  build_video_split_rope_cs(rcfg_.t_lat, h_lat, w_lat, cfg_.fps, cfg_.v_dim, cfg_.rope_theta,
+  // A guided pass packs the 8x8 guide tokens before the 16x16 target.
+  // Both start at t=0 and cover the same spatial extent.
+  build_video_split_rope_cs(target_t, h_lat, w_lat, cfg_.fps, cfg_.v_dim, cfg_.rope_theta,
                             cfg_.v_max_pos, v3d_base);
+  if (prefix) {
+    std::vector<float> guide;
+    build_video_split_rope_cs(target_t, h_lat / 2, w_lat / 2, cfg_.fps, cfg_.v_dim,
+                              cfg_.rope_theta, cfg_.v_max_pos, guide, 64.0f);
+    v3d_base.insert(v3d_base.begin(), guide.begin(), guide.end());
+  }
   std::vector<float> v3d_cs;
   if (rcfg_.ref_guide_neg1) {
     std::vector<float> guide_cs;
     build_video_frame_split_rope_cs(-0.5f / cfg_.fps, h_lat, w_lat, cfg_.v_dim, cfg_.rope_theta,
                                     cfg_.v_max_pos, guide_cs);
-    v3d_cs.reserve(guide_cs.size() + v3d_base.size());
-    v3d_cs.insert(v3d_cs.end(), guide_cs.begin(), guide_cs.end());
+    v3d_cs.reserve(rcfg_.guides * guide_cs.size() + v3d_base.size());
+    for (int g = 0; g < rcfg_.guides; ++g) v3d_cs.insert(v3d_cs.end(), guide_cs.begin(), guide_cs.end());
     v3d_cs.insert(v3d_cs.end(), v3d_base.begin(), v3d_base.end());
   } else {
     v3d_cs = std::move(v3d_base);
@@ -1731,14 +1805,17 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
   v_t_mids.reserve(sv);
   if (rcfg_.ref_guide_neg1) {
     const float g_mid = -0.5f / cfg_.fps;
-    for (int p = 0; p < hw_lat; ++p) v_t_mids.push_back(g_mid);
+    v_t_mids.insert(v_t_mids.end(), guide_tok_alloc, g_mid);
   }
-  for (int f = 0; f < rcfg_.t_lat; ++f) {
-    const float fs = static_cast<float>(std::max(0, f * 8 + 1 - 8)) / cfg_.fps;
-    const float fe = static_cast<float>(std::max(0, (f + 1) * 8 + 1 - 8)) / cfg_.fps;
-    const float mid = 0.5f * (fs + fe);
-    for (int p = 0; p < hw_lat; ++p) v_t_mids.push_back(mid);
-  }
+  const auto append_times = [&](int pixels) {
+    for (int f = 0; f < target_t; ++f) {
+      const float fs = static_cast<float>(std::max(0, f * 8 + 1 - 8)) / cfg_.fps;
+      const float fe = static_cast<float>(f * 8 + 1) / cfg_.fps;
+      v_t_mids.insert(v_t_mids.end(), pixels, 0.5f * (fs + fe));
+    }
+  };
+  if (prefix) append_times(hw_lat / 4);
+  append_times(hw_lat);
   std::vector<float> vc1d_cs;
   build_1d_split_rope_cs(v_t_mids, cfg_.a_dim, cfg_.rope_theta, cfg_.cross_max_pos, vc1d_cs);
 
@@ -1764,10 +1841,10 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
                     cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(a_rope1d_cs_, a1d_cs.data(), a1d_cs.size() * sizeof(float),
                     cudaMemcpyHostToDevice, stream);
-    cur_guide_frame_ = -1;
+    cur_guide_frame_.fill(-1);
 
     // Pre-warm cuBLASLt NVFP4 top-16 autotuner for ALL active DiT shapes (base + guide + noisy KV-carry)!
-    if (use_cublaslt_nvfp4_) {
+    if (use_cublaslt_nvfp4_ || cfg_.is_mxfp8) {
       std::vector<std::array<int, 4>> shapes;
       auto push_v_shapes = [&](int m_tok) {
         shapes.push_back({m_tok, 3 * cfg_.v_dim, cfg_.v_dim, 0});
@@ -1795,6 +1872,10 @@ bool Ltx23ModelSlot::configure(const Ltx23RunConfig& rcfg, const CudaContext& cu
       }
       if (rcfg_.ref_guide_neg1 && max_s_v_ > 2 * hw_lat && 2 * hw_lat != carry_tok_alloc) {
         push_v_shapes(max_s_v_ - 2 * hw_lat);
+      }
+      if (cfg_.is_mxfp8) {  // bias and GELU come after it, so there is one kind of each shape
+        std::erase_if(shapes, [](const auto& s) { return s[3] != 0; });
+        for (auto& s : shapes) s[3] = 0x80;
       }
       int raw_shapes[64][4]{};
       const std::size_t n_sh = std::min<std::size_t>(shapes.size(), 64);
@@ -1847,9 +1928,16 @@ bool Ltx23ModelSlot::run_quant_lin_prequant(const std::uint8_t* act_fp4, const s
                                             void* out_bf16, int m, cudaStream_t stream,
                                             const void* bias_opt) {
   if (l.is_nvfp4 && use_cublaslt_nvfp4_) {
-    return kernels::ltx23::nvfp4_cublaslt_gemm_prequant_bias_tn(
+    const bool ok = kernels::ltx23::nvfp4_cublaslt_gemm_prequant_bias_tn(
         act_fp4, act_sf, static_cast<const std::uint8_t*>(l.w), l.sfb, l.s2, bias_opt, out_bf16, m,
         l.n, l.k, stream);
+    if (!ok || !motion_guide_) return ok;
+    return motion_guide_->apply(act_fp4, act_sf, l.w, out_bf16, m, l.k, l.n, stream);
+  }
+  if (l.is_mxfp8) {
+    return kernels::ltx23::mxfp8_cublaslt_gemm_tn(act_bf16_fallback, act_fp4_ws_, act_sf_ws_,
+                                                  static_cast<const std::uint8_t*>(l.w), l.sfb,
+                                                  out_bf16, m, l.n, l.k, stream);
   }
   return kernels::ltx23::gemm_bf16_tn(act_bf16_fallback, l.w, out_bf16, m, l.n, l.k, stream);
 }
@@ -1869,32 +1957,37 @@ bool Ltx23ModelSlot::precompute_schedule_adaln(cudaStream_t stream) {
     return false;
 
   for (int s = 0; s < rcfg_.num_steps; ++s) {
-    const float sig = sigmas_[static_cast<std::size_t>(s)];
-    const auto sin_sig = sinusoidal_ltx23_bf16(sig * cfg_.timestep_scale);
-    std::vector<std::uint16_t> two_t(512);
-    std::memcpy(two_t.data(), sin_zero.data(), 256 * 2);
-    std::memcpy(two_t.data() + 256, sin_sig.data(), 256 * 2);
-    cudaMemcpyAsync(sin_t_buf_, two_t.data(), 512 * 2, cudaMemcpyHostToDevice, stream);
-
-    if (!run_adaln_mlp(sin_t_buf_, v_adaln_, v_t_mod_steps_[s], v_t_emb_steps_[s], 2, stream))
-      return false;
-    if (!run_adaln_mlp(sin_t_buf_, v_cass_adaln_, v_cass_mod_steps_[s], adaln_tmp_, 2, stream))
-      return false;
-
-    // Prompt AdaLN receives scalar modality.sigma (row 1 = sin_sig)
-    const void* sin_sig_dev = static_cast<const std::byte*>(sin_t_buf_) + 256 * 2;
-    if (!run_adaln_mlp(sin_sig_dev, v_p_adaln_, v_pt_mod_steps_[s], adaln_tmp_, 1, stream))
-      return false;
-
-    const auto sin_av_sig = sinusoidal_ltx23_bf16(sig * cfg_.av_ca_timestep_scale);
-    cudaMemcpyAsync(sin_t_buf_, sin_av_sig.data(), 256 * 2, cudaMemcpyHostToDevice, stream);
-    if (!run_adaln_mlp(sin_t_buf_, a_cag_adaln_, a_cag_mod_steps_[s], adaln_tmp_, 1, stream))
-      return false;
+    if (!precompute_step_adaln(s, sigmas_[static_cast<std::size_t>(s)], stream)) return false;
   }
   return true;
 }
 
-bool Ltx23ModelSlot::precompute_prompt_kv(cudaStream_t stream) {
+bool Ltx23ModelSlot::precompute_step_adaln(int slot, float sigma, cudaStream_t stream) {
+  const auto sin_zero = sinusoidal_ltx23_bf16(0.0f);
+  const auto sin_sig = sinusoidal_ltx23_bf16(sigma * cfg_.timestep_scale);
+  std::vector<std::uint16_t> two_t(512);
+  std::memcpy(two_t.data(), sin_zero.data(), 256 * 2);
+  std::memcpy(two_t.data() + 256, sin_sig.data(), 256 * 2);
+  cudaMemcpyAsync(sin_t_buf_, two_t.data(), 512 * 2, cudaMemcpyHostToDevice, stream);
+
+  if (!run_adaln_mlp(sin_t_buf_, v_adaln_, v_t_mod_steps_[slot], v_t_emb_steps_[slot], 2, stream))
+    return false;
+  if (!run_adaln_mlp(sin_t_buf_, v_cass_adaln_, v_cass_mod_steps_[slot], adaln_tmp_, 2, stream))
+    return false;
+
+  // Prompt AdaLN receives scalar modality.sigma (row 1 = sin_sig)
+  const void* sin_sig_dev = static_cast<const std::byte*>(sin_t_buf_) + 256 * 2;
+  if (!run_adaln_mlp(sin_sig_dev, v_p_adaln_, v_pt_mod_steps_[slot], adaln_tmp_, 1, stream))
+    return false;
+
+  const auto sin_av_sig = sinusoidal_ltx23_bf16(sigma * cfg_.av_ca_timestep_scale);
+  cudaMemcpyAsync(sin_t_buf_, sin_av_sig.data(), 256 * 2, cudaMemcpyHostToDevice, stream);
+  if (!run_adaln_mlp(sin_t_buf_, a_cag_adaln_, a_cag_mod_steps_[slot], adaln_tmp_, 1, stream))
+    return false;
+  return true;
+}
+
+bool Ltx23ModelSlot::precompute_prompt_kv(cudaStream_t stream, int only_step) {
   if (active_ctx_len_ <= 0) return false;
   const int sc = active_ctx_len_;
   const int nl = cfg_.num_layers;
@@ -1934,7 +2027,9 @@ bool Ltx23ModelSlot::precompute_prompt_kv(cudaStream_t stream) {
     return false;
   }
   const std::size_t v_fp8_bytes = align256(static_cast<std::size_t>(sc) * cfg_.v_dim);
-  for (int s = 0; s < rcfg_.num_steps; ++s) {
+  const int first = std::max(0, only_step);
+  const int last = only_step < 0 ? rcfg_.num_steps : only_step + 1;
+  for (int s = first; s < last; ++s) {
     const std::size_t step_off = static_cast<std::size_t>(s) * v_prompt_step_bytes_;
     for (int bi = 0; bi < nl; ++bi) {
       const auto& blk = blocks_[static_cast<std::size_t>(bi)];
@@ -1997,6 +2092,13 @@ bool Ltx23ModelSlot::precompute_ref_kv(cudaStream_t stream, bool use_existing_a2
   const int sc = active_ctx_len_;
   const float eps = cfg_.norm_eps;
 
+  // The reference cache is consumed only by continuation chunks. Long
+  // single shots never need it and exceed the one-window mel buffer.
+  if (cur_t_mel_ > 512) {
+    has_ref_kv_ = false;
+    has_speech_ref_kv_ = false;
+    return true;
+  }
   if (!has_ref_latent_ || !prompt_kv_valid_ || !v_ref_k_cache_ || !v_ref_v_cache_ ||
       !v_ref_rope3d_cs_ || blocks_.empty() || m != cur_ref_kv_tok_ || m <= 0) {
     return true;
@@ -2230,7 +2332,8 @@ bool Ltx23ModelSlot::precompute_ref_kv(cudaStream_t stream, bool use_existing_a2
     auto* ff_fp4 = static_cast<std::uint8_t*>(gemm_tmp_);
     auto* ff_sf = ff_fp4 + q_ff_bytes;
     void* ff_out_bf16 = q_buf_;
-    if (blk.vff0.is_nvfp4 && blk.vff2.is_nvfp4 &&
+    // The adapter adds a residual before GeLU, so it needs the unfused path.
+    if (!motion_guide_ && blk.vff0.is_nvfp4 && blk.vff2.is_nvfp4 &&
         kernels::ltx23::nvfp4_cublaslt_gemm_prequant_gelu_bias_fp4out_tn(
             act_fp4_ws_, act_sf_ws_, static_cast<const std::uint8_t*>(blk.vff0.w), blk.vff0.sfb,
             blk.vff0.s2, blk.vff0.b, ff_out_bf16, ff_fp4, ff_sf, m, cfg_.v_ffn, vd, stream)) {
@@ -2387,8 +2490,7 @@ bool Ltx23ModelSlot::run_audio_prepass_body(cudaStream_t stream) {
         kernels::ltx23::launch_epilogue_bf16(gemm_tmp_, blk.aff0.b, nullptr, nullptr, gemm_tmp_, sa,
                                              cfg_.a_ffn, 0, 1, 1, 1, 0, 0, stream);
         aff_out = q_buf_;
-        if (!kernels::ltx23::gemm_bf16_tn(gemm_tmp_, blk.aff2.w, aff_out, sa, ad, cfg_.a_ffn,
-                                          stream))
+        if (!run_quant_lin_prequant(nullptr, nullptr, gemm_tmp_, blk.aff2, aff_out, sa, stream))
           return false;
       }
       kernels::ltx23::launch_epilogue_bf16(aff_out, blk.aff2.b, blk.a_sst, a_t_mod_zero_, ax_, sa,
@@ -2563,7 +2665,7 @@ bool Ltx23ModelSlot::run_block_audio_and_v2a(int bi, int step_idx, int m, int ef
     kernels::ltx23::launch_epilogue_bf16(gemm_tmp_, blk.aff0.b, nullptr, nullptr, gemm_tmp_, sa,
                                          cfg_.a_ffn, 0, 1, 1, 1, 0, 0, stream);
     aff_out = q_buf_;
-    if (!kernels::ltx23::gemm_bf16_tn(gemm_tmp_, blk.aff2.w, aff_out, sa, ad, cfg_.a_ffn, stream))
+    if (!run_quant_lin_prequant(nullptr, nullptr, gemm_tmp_, blk.aff2, aff_out, sa, stream))
       return false;
   }
   kernels::ltx23::launch_epilogue_bf16(aff_out, blk.aff2.b, blk.a_sst, a_t_mod_zero_, ax_, sa, ad,
@@ -2655,7 +2757,7 @@ bool Ltx23ModelSlot::run_dit_slice_body(int sched_slot, int slice_idx, bool forc
       single_noisy_ts ? (static_cast<const std::byte*>(v_cass_mod_steps_[step_idx]) +
                          static_cast<std::size_t>(4 * vd) * 2)
                       : v_cass_mod_steps_[step_idx];
-  const int rope_tok_off = (rcfg_.ref_guide_neg1 && !cur_has_guide_) ? hw_lat : 0;
+  const int rope_tok_off = rcfg_.ref_guide_neg1 ? (rcfg_.guides - cur_guides_) * hw_lat : 0;
   const int rope_start_tok = rope_tok_off + (use_kv_cache ? n_clean : 0);
   const float* v_rope3d =
       v_rope3d_cs_ + static_cast<std::size_t>(rope_start_tok) * (vd / 2) * 2;
@@ -2671,8 +2773,8 @@ bool Ltx23ModelSlot::run_dit_slice_body(int sched_slot, int slice_idx, bool forc
     if (!run_bf16_lin(v_lat_in, v_patch_, vx_, m, 0, stream)) return false;
     if (v_keyframe_emb_ && !use_kv_cache) {
       // LTX-2.5 marks target frame t_lat=0 (`hw_lat` tokens) unconditionally with `keyframes_abs_pos_embedding`.
-      // When `cur_has_guide_` is true, Slot 0 is the out-of-clip guide (`marked=False`) and Slot 1 is t_lat=0 (`marked=True`).
-      const int kf_tok_off = cur_has_guide_ ? hw_lat : 0;
+      // The stills that lead a pass come before it and are not marked.
+      const int kf_tok_off = motion_guide_ ? motion_guide_->prefix * hw_lat : cur_guides_ * hw_lat;
       if (kf_tok_off + hw_lat <= m) {
         auto* kf_dst = static_cast<std::byte*>(vx_) + static_cast<std::size_t>(kf_tok_off) * vd * 2;
         kernels::ltx23::launch_add_row_bias_bf16(kf_dst, v_keyframe_emb_, hw_lat, vd, stream);
@@ -3049,7 +3151,8 @@ bool Ltx23ModelSlot::run_dit_slice_body(int sched_slot, int slice_idx, bool forc
       auto* ff_fp4 = static_cast<std::uint8_t*>(gemm_tmp_);
       auto* ff_sf = ff_fp4 + q_ff_bytes;
       void* ff_out_bf16 = q_buf_;
-      if (blk.vff0.is_nvfp4 && blk.vff2.is_nvfp4 &&
+      // The adapter adds a residual before GeLU, so it needs the unfused path.
+      if (!motion_guide_ && blk.vff0.is_nvfp4 && blk.vff2.is_nvfp4 &&
           kernels::ltx23::nvfp4_cublaslt_gemm_prequant_gelu_bias_fp4out_tn(
               act_fp4_ws_, act_sf_ws_, static_cast<const std::uint8_t*>(blk.vff0.w), blk.vff0.sfb,
               blk.vff0.s2, blk.vff0.b, ff_out_bf16, ff_fp4, ff_sf, m, cfg_.v_ffn, vd, stream)) {
@@ -3318,8 +3421,7 @@ bool Ltx23ModelSlot::run_dit_slice_body(int sched_slot, int slice_idx, bool forc
                                              cfg_.v_ffn, 0, 1, 1, 1, 0, 0, stream);
         toc(p_norms_epi);
         tic();
-        if (!kernels::ltx23::gemm_bf16_tn(gemm_tmp_, blk.vff2.w, ff_out, m, vd, cfg_.v_ffn,
-                                          stream))
+        if (!run_quant_lin_prequant(nullptr, nullptr, gemm_tmp_, blk.vff2, ff_out, m, stream))
           return false;
         toc(p_ff_gemm);
       }
@@ -3643,9 +3745,17 @@ bool Ltx23ModelSlot::set_reference_rgb24(const std::uint8_t* rgb_hwc, int w, int
   const int eff_crf = (crf_override >= 0) ? crf_override : rcfg_.ref_crf;
   std::vector<std::uint8_t> crf_buf;
   const std::uint8_t* src_rgb = rgb_hwc;
-  if (eff_crf > 0 || w != dst_w || h != dst_h) {
+  const std::array<int, 5> as{w, h, eff_crf, dst_w, dst_h};
+  const std::size_t n_bytes = static_cast<std::size_t>(w) * h * 3;
+  if (eff_crf > 0 && as == ref_made_as_ && ref_made_from_.size() == n_bytes &&
+      std::memcmp(ref_made_from_.data(), rgb_hwc, n_bytes) == 0) {
+    src_rgb = ref_made_.data();  // an avatar's takes all start from the same portrait
+  } else if (eff_crf > 0 || w != dst_w || h != dst_h) {
     if (preprocess_rgb24_crf(rgb_hwc, w, h, eff_crf, crf_buf, dst_w, dst_h)) {
-      src_rgb = crf_buf.data();
+      ref_made_as_ = as;
+      ref_made_from_.assign(rgb_hwc, rgb_hwc + n_bytes);
+      ref_made_ = std::move(crf_buf);
+      src_rgb = ref_made_.data();
     } else {
       if (eff_crf > 0) {
         std::fprintf(stderr,
@@ -3861,9 +3971,9 @@ bool Ltx23ModelSlot::sync_motion_prefix_rgb24(const std::uint8_t* rgb_thwc, int 
 }
 
 #if GLITTER_HAS_CUDA
-bool Ltx23ModelSlot::set_guide_rope_frame(int frame_idx, cudaStream_t stream) {
+bool Ltx23ModelSlot::set_guide_rope_frame(int slot, int frame_idx, cudaStream_t stream) {
   if (!rcfg_.ref_guide_neg1 || !v_rope3d_cs_ || !v_cross_rope1d_cs_) return true;
-  if (cur_guide_frame_ == frame_idx) return true;
+  if (cur_guide_frame_[slot] == frame_idx) return true;
   const int h_lat = rcfg_.height / 32;
   const int w_lat = rcfg_.width / 32;
   const int hw_lat = h_lat * w_lat;
@@ -3876,12 +3986,12 @@ bool Ltx23ModelSlot::set_guide_rope_frame(int frame_idx, cudaStream_t stream) {
   std::vector<float> guide_mids(static_cast<std::size_t>(hw_lat), t_sec);
   std::vector<float> guide_1d;
   build_1d_split_rope_cs(guide_mids, cfg_.a_dim, cfg_.rope_theta, cfg_.cross_max_pos, guide_1d);
-  cudaMemcpyAsync(v_rope3d_cs_, guide_3d.data(), guide_3d.size() * sizeof(float),
+  cudaMemcpyAsync(v_rope3d_cs_ + slot * guide_3d.size(), guide_3d.data(), guide_3d.size() * sizeof(float),
                   cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(v_cross_rope1d_cs_, guide_1d.data(), guide_1d.size() * sizeof(float),
+  cudaMemcpyAsync(v_cross_rope1d_cs_ + slot * guide_1d.size(), guide_1d.data(), guide_1d.size() * sizeof(float),
                   cudaMemcpyHostToDevice, stream);
   cudaStreamSynchronize(stream);
-  cur_guide_frame_ = frame_idx;
+  cur_guide_frame_[slot] = frame_idx;
   return true;
 }
 
@@ -3891,7 +4001,7 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
     const float* pcm_lookback_left, const float* pcm_lookback_right, std::size_t lookback_samples,
     bool use_ref, int steps_to_use, double& audio_mel_ms_out, double& audio_vae_ms_out,
     double& audio_prepass_ms_out, cudaStream_t stream, std::string* err_out,
-    int bookend_end_frame) {
+    int bookend_end_frame, int home_frame) {
   if (!prompt_kv_valid_ || (use_ref && !has_ref_latent_)) {
     if (err_out) *err_out = "LTX-2.3 requires an active prompt and reference portrait";
     return false;
@@ -3904,7 +4014,7 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
   const int h_lat = rcfg_.height / 32;
   const int w_lat = rcfg_.width / 32;
   const int hw_lat = h_lat * w_lat;
-  const int f_pix = 1 + 8 * (rcfg_.t_lat - 1);
+  const int f_pix = cur_s_a_;
 
   // 1. Native C++ Stereo Log-Mel Spectrogram @ 16 kHz (with optional causal audio lookback!)
   const auto tm0 = std::chrono::steady_clock::now();
@@ -3968,6 +4078,7 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
                           (!pcm_lookback_right || pcm_lookback_right == pcm_lookback_left);
   std::vector<float> mel_l, mel_r;
   int t_mel_l = 0, t_mel_r = 0;
+  maybe_yield_rt();
   compute_mel_spectrogram(l16.data(), l16.size(), audio_hann_win_.data(), audio_mel_fb_.data(),
                           cfg_.audio_n_fft, cfg_.audio_hop, cfg_.audio_n_mels, mel_l, t_mel_l);
   if (mono_input) {
@@ -3987,29 +4098,52 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
   std::memcpy(stereo_mel.data() + ch_elems, mel_r.data(), copy_r * sizeof(float));
   audio_mel_ms_out =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
+  maybe_yield_rt();
 
   // 2. TRT Audio VAE Encode -> [1, 8, T_a_tot, 16] F32 -> Slice trailing [S_a, 128] BF16
   const auto ta0 = std::chrono::steady_clock::now();
-  cudaMemcpyAsync(trt_aenc_in_, stereo_mel.data(), stereo_mel.size() * sizeof(float),
-                  cudaMemcpyHostToDevice, stream);
-  if (!audio_enc_trt_.set_input_shape("mel", {1, 2, t_mel, cfg_.audio_n_mels}, err_out) ||
-      !audio_enc_trt_.set_tensor("mel", trt_aenc_in_, err_out) ||
-      !audio_enc_trt_.set_tensor("audio_latents", trt_aenc_out_, err_out) ||
-      !audio_enc_trt_.enqueue(stream, err_out))
+  // The audio plan is bounded by 512 mel frames and 128 encoded steps.
+  // Feed a causal prefix on continuations, retaining each output exactly once.
+  // No video attention window is split here.
+  constexpr int kAudioWindow = 121;
+  const int total = lb_lat + cur_s_a_;
+  if (cfg_.audio_ds != 4 || cfg_.a_in_ch != 128 || t_mel != total * cfg_.audio_ds) {
+    if (err_out) *err_out = "Unexpected LTX audio dimensions";
     return false;
-  std::vector<std::int64_t> a_out_dims;
-  (void)audio_enc_trt_.get_tensor_shape("audio_latents", a_out_dims);
-  const int enc_ta_tot = (a_out_dims.size() >= 3 && a_out_dims[2] > 0)
-                             ? static_cast<int>(a_out_dims[2])
-                             : (lb_lat + cur_s_a_);
-  const int t_offset = std::max(0, std::min(lb_lat, enc_ta_tot - cur_s_a_));
-  const int out_ta = std::min(cur_s_a_, std::max(0, enc_ta_tot - t_offset));
-  cudaMemsetAsync(a_lat_seq_, 0, static_cast<std::size_t>(cur_s_a_) * cfg_.a_in_ch * 2, stream);
-  kernels::ltx23::launch_audio_patchify_slice_bf16(trt_aenc_out_, a_lat_seq_, 8, enc_ta_tot,
-                                                   t_offset, out_ta, 16, stream);
-  cudaStreamSynchronize(stream);
+  }
+  for (int written = 0; written < cur_s_a_;) {
+    const int length = total <= 128 ? total : kAudioWindow;
+    const int at = written + lb_lat;
+    const int start = std::clamp(at - 16, 0, total - length);
+    const int offset = at - start;
+    const int count = length - offset;
+    const int mel_count = length * cfg_.audio_ds;
+    const std::size_t stride = static_cast<std::size_t>(cfg_.audio_ds) * cfg_.audio_n_mels;
+    if (!audio_enc_trt_.set_input_shape("mel", {1, 2, mel_count, cfg_.audio_n_mels}, err_out) ||
+        !audio_enc_trt_.set_tensor("mel", trt_aenc_in_, err_out) ||
+        !audio_enc_trt_.set_tensor("audio_latents", trt_aenc_out_, err_out))
+      return false;
+    for (int ch = 0; ch < 2; ++ch) {
+      if (cudaMemcpyAsync(trt_aenc_in_ + ch * length * stride,
+                          stereo_mel.data() + ch * ch_elems + start * stride,
+                          length * stride * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        return false;
+    }
+    if (!audio_enc_trt_.enqueue(stream, err_out)) return false;
+    std::vector<std::int64_t> shape;
+    (void)audio_enc_trt_.get_tensor_shape("audio_latents", shape);
+    if (shape.size() < 3 || shape[2] != length) {
+      if (err_out) *err_out = "Unexpected LTX audio encoder output length";
+      return false;
+    }
+    auto* dst = static_cast<std::byte*>(a_lat_seq_) + written * cfg_.a_in_ch * 2;
+    kernels::ltx23::launch_audio_patchify_slice_bf16(trt_aenc_out_, dst, 8, length, offset, count, 16, stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    written += count;
+  }
   audio_vae_ms_out =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+  maybe_yield_rt();
 
   // 3. Determine clean conditioning prefix:
   //    - Normal Chunk 0: bank 0 = 1f ref (or 0f T2V)
@@ -4021,18 +4155,20 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
   const bool is_steady_carry = (!reset_carry_to_ref && has_carry_latent_ && carry_valid_lat_ > 0);
   const int active_carry_lat =
       is_steady_carry ? std::min(carry_valid_lat_, rcfg_.carry_lat) : (use_ref ? 1 : 0);
-  const bool want_has_guide =
-      want_end_bookend || (rcfg_.ref_guide_neg1 && is_steady_carry && use_ref && has_ref_latent_);
-  if (want_has_guide) {
-    (void)set_guide_rope_frame(want_end_bookend ? bookend_end_frame : -1, stream);
+  // Two stills: the one to go through, and the portrait to come home to.
+  const bool goes_through = want_end_bookend && home_frame >= 0 && has_end_ref_latent_ && has_ref_latent_ && rcfg_.guides > 1;
+  const int want_guides =
+      goes_through ? 2 : want_end_bookend || (rcfg_.ref_guide_neg1 && is_steady_carry && use_ref && has_ref_latent_);
+  for (int g = 0; g < want_guides; ++g) {
+    (void)set_guide_rope_frame(rcfg_.guides - want_guides + g, g ? home_frame : want_end_bookend ? bookend_end_frame : -1, stream);
   }
-  const int want_s_v = base_s_v_ + (want_has_guide ? hw_lat : 0);
-  const int want_n_clean = (active_carry_lat + (want_has_guide ? 1 : 0)) * hw_lat;
+  const int want_s_v = base_s_v_ + want_guides * hw_lat;
+  const int want_n_clean = (active_carry_lat + want_guides) * hw_lat;
   const int next_bank = (rcfg_.carry_lat >= 2 && want_n_clean >= rcfg_.carry_lat * hw_lat) ? 1 : 0;
   const bool want_has_ref_kv =
       (next_bank == 1) && rcfg_.ref_kv_sink && use_ref && has_ref_kv_ && (want_n_clean > 0);
   if (bank_n_clean_[next_bank] != want_n_clean || bank_s_v_[next_bank] != want_s_v ||
-      bank_has_guide_[next_bank] != want_has_guide ||
+      bank_guides_[next_bank] != want_guides ||
       bank_has_ref_kv_[next_bank] != want_has_ref_kv) {
     graphs_warmed_[next_bank] = false;
     for (int s = 0; s <= kMaxSteps; ++s) {
@@ -4040,12 +4176,13 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
     }
     bank_n_clean_[next_bank] = want_n_clean;
     bank_s_v_[next_bank] = want_s_v;
-    bank_has_guide_[next_bank] = want_has_guide;
+    bank_guides_[next_bank] = want_guides;
     bank_has_ref_kv_[next_bank] = want_has_ref_kv;
   }
-  cur_has_guide_ = want_has_guide;
+  cur_guides_ = want_guides;
   cur_s_v_ = want_s_v;
   cur_n_clean_ = want_n_clean;
+  maybe_yield_rt();
 
   // 4. Audio Prepass ONCE per chunk (only when v2a_steps == 0)
   audio_prepass_ms_out = 0.0;
@@ -4094,15 +4231,14 @@ bool Ltx23ModelSlot::prepare_chunk_gpu(
   // 5. Initialize Gaussian noise & pin clean conditioning prefix ([optional ImageGuide] + ref/carry)
   kernels::ltx23::launch_gaussian_noise_bf16(v_lat_seq_, seed, cur_s_v_ * cfg_.v_in_ch, stream);
   if (want_n_clean > 0) {
-    if (cur_has_guide_) {
-      // Slot 0 = ImageGuide(frame_idx=-1 or FLF2V end_frame) clean home or distinct last_frame latent;
-      // Slots 1..active_carry_lat = start ref frame (when Chunk 0 / FLF2V) or carried latents!
-      const void* guide_src =
-          (want_end_bookend && has_end_ref_latent_) ? v_end_ref_seq_ : v_ref_seq_;
-      kernels::ltx23::launch_copy_clean_prefix_bf16(guide_src, v_lat_seq_, hw_lat, cfg_.v_in_ch,
-                                                    stream);
-      auto* carry_dst = static_cast<std::byte*>(v_lat_seq_) +
-                        static_cast<std::size_t>(hw_lat) * cfg_.v_in_ch * 2;
+    if (cur_guides_ > 0) {
+      // The guides, then the start ref frame (Chunk 0 / FLF2V) or the carried latents.
+      auto* carry_dst = reinterpret_cast<std::byte*>(v_lat_seq_);
+      for (int g = 0; g < cur_guides_; ++g) {
+        const void* guide_src = g == 0 && want_end_bookend && has_end_ref_latent_ ? v_end_ref_seq_ : v_ref_seq_;
+        kernels::ltx23::launch_copy_clean_prefix_bf16(guide_src, carry_dst, hw_lat, cfg_.v_in_ch, stream);
+        carry_dst += static_cast<std::size_t>(hw_lat) * cfg_.v_in_ch * 2;
+      }
       const void* slot1_src = (active_carry_lat == 1 && (reset_carry_to_ref || !has_carry_latent_))
                                   ? v_ref_seq_
                                   : v_carry_seq_;
@@ -4125,29 +4261,52 @@ bool Ltx23ModelSlot::finish_chunk_vae_gpu(std::vector<std::uint8_t>& rgb_out, do
   const int h_lat = rcfg_.height / 32;
   const int w_lat = rcfg_.width / 32;
   const int hw_lat = h_lat * w_lat;
-  const int f_pix = 1 + 8 * (rcfg_.t_lat - 1);
-  const int guide_off = cur_has_guide_ ? hw_lat : 0;
-  const void* dec_src = static_cast<const std::byte*>(v_lat_seq_) +
+  const int target_t = rcfg_.t_lat - (motion_guide_ ? motion_guide_->prefix : 0);
+  const int f_pix = 1 + 8 * (target_t - 1);
+  const int guide_off = motion_guide_ ? motion_guide_->prefix * hw_lat : cur_guides_ * hw_lat;
+  const auto* dec_src = static_cast<const std::byte*>(v_lat_seq_) +
                         static_cast<std::size_t>(guide_off) * cfg_.v_in_ch * 2;
 
   const auto tv0 = std::chrono::steady_clock::now();
-  kernels::ltx23::launch_video_unpatchify_f32(dec_src, trt_vdec_in_, cfg_.v_in_ch, base_s_v_,
-                                              stream);
-  if (!vae_dec_trt_.set_input_shape("latents", {1, cfg_.v_in_ch, rcfg_.t_lat, h_lat, w_lat},
-                                    err_out) ||
-      !vae_dec_trt_.set_tensor("latents", trt_vdec_in_, err_out) ||
-      !vae_dec_trt_.set_tensor("rgb", trt_vdec_out_, err_out) ||
-      !vae_dec_trt_.enqueue(stream, err_out))
-    return false;
-  kernels::ltx23::launch_f32_cthw_to_rgb_u8(trt_vdec_out_, rgb_u8_dev_, f_pix,
-                                            rcfg_.height * rcfg_.width, stream);
-  const std::size_t rgb_bytes =
-      static_cast<std::size_t>(f_pix) * rcfg_.height * rcfg_.width * 3;
-  rgb_out.resize(rgb_bytes);
-  cudaMemcpyAsync(rgb_out.data(), rgb_u8_dev_, rgb_bytes, cudaMemcpyDeviceToHost, stream);
+  // Decode overlapping views of one denoised tensor. The middle of each
+  // overlap has context on both sides. No frame is fed back into diffusion.
+  const std::size_t bytes = static_cast<std::size_t>(rcfg_.height) * rcfg_.width * 3;
+  rgb_out.resize(f_pix * bytes);
+  const int window = std::min(target_t, 16);
+  const int frames = 1 + 8 * (window - 1);
+  std::vector<std::uint8_t> tile;
+  if (target_t > window) tile.resize(frames * bytes);
+  int emitted = 0;
+  for (int start = 0;; start = std::min(start + 8, target_t - window)) {
+    if (start) maybe_yield_rt();  // each view takes long enough to hold up a call
+    kernels::ltx23::launch_video_unpatchify_f32(dec_src + start * hw_lat * cfg_.v_in_ch * 2,
+                                                trt_vdec_in_, cfg_.v_in_ch, window * hw_lat, stream);
+    if (!vae_dec_trt_.set_input_shape("latents", {1, cfg_.v_in_ch, window, h_lat, w_lat}, err_out) ||
+        !vae_dec_trt_.set_tensor("latents", trt_vdec_in_, err_out) ||
+        !vae_dec_trt_.set_tensor("rgb", trt_vdec_out_, err_out) ||
+        !vae_dec_trt_.enqueue(stream, err_out))
+      return false;
+    kernels::ltx23::launch_f32_cthw_to_rgb_u8(trt_vdec_out_, rgb_u8_dev_, frames,
+                                              rcfg_.height * rcfg_.width, stream);
+    auto* dst = start ? tile.data() : rgb_out.data();
+    if (cudaMemcpyAsync(dst, rgb_u8_dev_, frames * bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+      return false;
+    const int base = start * 8;
+    if (start) {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+      constexpr int blend = 9;
+      const int mid = (emitted - base - blend) / 2;
+      auto* prior = rgb_out.data() + (base + mid) * bytes;
+      blend_overlap_rgb24(prior, dst + mid * bytes, prior, blend, bytes);
+      const int next = mid + blend;
+      std::memcpy(rgb_out.data() + (base + next) * bytes, dst + next * bytes, (frames - next) * bytes);
+    }
+    emitted = base + frames;
+    if (emitted == f_pix) break;
+  }
 
   if (rcfg_.carry_lat == 1 && vae_enc_trt_.valid()) {
-    kernels::ltx23::launch_extract_frame_f32_cthw(trt_vdec_out_, trt_venc_in_, f_pix, f_pix - 1,
+    kernels::ltx23::launch_extract_frame_f32_cthw(trt_vdec_out_, trt_venc_in_, frames, frames - 1,
                                                   rcfg_.height * rcfg_.width, stream);
     if (vae_enc_trt_.set_tensor("rgb", trt_venc_in_) &&
         vae_enc_trt_.set_tensor("latents", trt_venc_out_) && vae_enc_trt_.enqueue(stream)) {
@@ -4165,12 +4324,116 @@ bool Ltx23ModelSlot::finish_chunk_vae_gpu(std::vector<std::uint8_t>& rgb_out, do
 }
 #endif
 
-void Ltx23ModelSlot::maybe_yield_rt() const noexcept {
-  if (gpu_yield_ && gpu_yield_->fn && live_stage_ == LiveStage::Idle &&
-      pending_live_chunks_.empty()) {
-    gpu_yield_->fn(gpu_yield_->user);
-  }
+bool Ltx23ModelSlot::maybe_yield_rt() const noexcept {
+  return !(gpu_yield_ && gpu_yield_->fn && live_stage_ == LiveStage::Idle && pending_live_chunks_.empty()) ||
+         gpu_yield_->fn(gpu_yield_->user);
 }
+
+#if GLITTER_HAS_CUDA
+bool Ltx23ModelSlot::maybe_yield_rt(cudaStream_t queued) const noexcept {
+  if (gpu_yield_ && gpu_yield_->fn) cudaStreamSynchronize(queued);
+  return maybe_yield_rt();
+}
+#endif
+
+#if GLITTER_HAS_CUDA
+bool Ltx23ModelSlot::hold_negative_prompt(cudaStream_t stream, std::string* err_out) {
+  const std::size_t v = static_cast<std::size_t>(active_ctx_len_) * cfg_.v_dim * 2;
+  const std::size_t a = static_cast<std::size_t>(active_ctx_len_) * cfg_.a_dim * 2;
+  const std::size_t vel = static_cast<std::size_t>(max_s_v_) * cfg_.v_in_ch * 2;
+  if (!guided_slab_.at_least(align256(v) + align256(a) + align256(vel), MemKind::Device)) {
+    if (err_out) *err_out = "Could not hold the negative prompt";
+    return false;
+  }
+  auto* held = reinterpret_cast<std::byte*>(guided_slab_.data());
+  cudaMemcpyAsync(held, v_ctx_dev_, v, cudaMemcpyDeviceToDevice, stream);
+  cudaMemcpyAsync(held + align256(v), a_ctx_dev_, a, cudaMemcpyDeviceToDevice, stream);
+  negative_ctx_len_ = active_ctx_len_;
+  return cudaStreamSynchronize(stream) == cudaSuccess;
+}
+
+bool Ltx23ModelSlot::stay_away_from(const std::string& negative, std::string* err_out) {
+  const std::string wanted = active_prompt_;
+  return set_prompt(negative, *cuda_ref_, err_out) && hold_negative_prompt(cuda_ref_->stream(), err_out) &&
+         (wanted.empty() || set_prompt(wanted, *cuda_ref_, err_out));  // none yet on the first film
+}
+
+bool Ltx23ModelSlot::run_guided_steps(int clean_bank, std::uint64_t seed, cudaStream_t stream,
+                                      std::string* err_out) {
+  const std::size_t v = static_cast<std::size_t>(active_ctx_len_) * cfg_.v_dim * 2;
+  const std::size_t a = static_cast<std::size_t>(active_ctx_len_) * cfg_.a_dim * 2;
+  auto* held = reinterpret_cast<std::byte*>(guided_slab_.data());
+  void* const wanted_vel = held + align256(v) + align256(a);
+  void* const contexts[2][2] = {{v_ctx_dev_, a_ctx_dev_}, {held, held + align256(v)}};
+  int guided = 0;
+  const auto sigmas = guided_sigmas(rcfg_.guided_steps, base_s_v_, rcfg_.finish_steps, guided);
+  if (guided > 0 && negative_ctx_len_ != active_ctx_len_) {
+    if (err_out) *err_out = "Guided steps need a negative prompt as long as the prompt";
+    return false;
+  }
+  const auto denoise = [&](int s) {
+    kernels::ltx23::launch_euler_ancestral_rf_step_bf16(
+        v_lat_seq_, v_vel_seq_, sigmas[static_cast<std::size_t>(s)], sigmas[static_cast<std::size_t>(s) + 1],
+        rcfg_.ancestral_eta, rcfg_.ancestral_s_noise,
+        seed + 10000ULL + static_cast<std::uint64_t>(s) * 0x517cc1b727220a95ULL, cur_n_clean_, cur_s_v_,
+        cfg_.v_in_ch, stream);
+  };
+  for (int s = 0; s < guided; ++s) {
+    const float sigma = sigmas[static_cast<std::size_t>(s)];
+    const bool away = rcfg_.negative_steps <= 0 || s < rcfg_.negative_steps;
+    for (int side = 0; side < (away ? 2 : 1); ++side) {
+      v_ctx_dev_ = contexts[side][0];
+      a_ctx_dev_ = contexts[side][1];
+      const bool ready = precompute_step_adaln(side, sigma, stream) && precompute_prompt_kv(stream, side);
+      v_ctx_dev_ = contexts[0][0];
+      a_ctx_dev_ = contexts[0][1];
+      if (!ready) {
+        if (err_out) *err_out = "Could not prepare a guided step";
+        return false;
+      }
+      for (int sl = 0; sl < kDitSlices; ++sl) {
+        if (!run_dit_slice_cached(clean_bank, side, side, sl, false, false, stream, err_out)) return false;
+        if (!maybe_yield_rt(stream)) {
+          if (err_out) *err_out = kGaveWay;
+          return false;
+        }
+      }
+      if (side == 0 && away) {
+        cudaMemcpyAsync(wanted_vel, v_vel_seq_, static_cast<std::size_t>(cur_s_v_) * cfg_.v_in_ch * 2,
+                        cudaMemcpyDeviceToDevice, stream);
+      }
+    }
+    graphs_warmed_[clean_bank] = true;
+    if (away) {
+      kernels::ltx23::launch_guide_velocity_bf16(v_vel_seq_, wanted_vel, rcfg_.guidance,
+                                                 cur_s_v_ * cfg_.v_in_ch, stream);
+    }
+    denoise(s);
+  }
+  if (rcfg_.finish_steps <= 0) return true;
+
+  // Everything the weights were already used for is made anew, for the other model and then back.
+  const auto swap_model = [&] {
+    std::swap(static_cast<Ltx23DitWeights&>(*this), finisher_);
+    return precompute_schedule_adaln(stream);
+  };
+  bool ok = swap_model() && run_audio_prepass_body(stream);
+  for (int s = guided; ok && s + 1 < static_cast<int>(sigmas.size()); ++s) {
+    ok = precompute_step_adaln(0, sigmas[static_cast<std::size_t>(s)], stream) && precompute_prompt_kv(stream, 0);
+    for (int sl = 0; ok && sl < kDitSlices; ++sl) {
+      ok = run_dit_slice_body(0, sl, false, false, stream);
+      if (ok && !maybe_yield_rt(stream)) {
+        if (err_out) *err_out = kGaveWay;
+        ok = false;
+      }
+    }
+    if (ok) denoise(s);
+  }
+  const bool back = swap_model();
+  if ((!ok || !back) && err_out && err_out->empty()) *err_out = "Could not finish the film with the distilled model";
+  return ok && back;
+}
+#endif
 
 bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
                                   std::size_t pcm_samples, std::uint32_t sample_rate,
@@ -4179,12 +4442,12 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
                                   Ltx23ChunkTimings* timings_out, std::string* err_out,
                                   const float* pcm_lookback_left, const float* pcm_lookback_right,
                                   std::size_t lookback_samples, bool use_ref, int steps_override,
-                                  int bookend_end_frame, int carry_end_lat) {
+                                  int bookend_end_frame, int carry_end_lat, int home_frame) {
 #if !GLITTER_HAS_CUDA
   (void)pcm_left; (void)pcm_right; (void)pcm_samples; (void)sample_rate;
   (void)reset_carry_to_ref; (void)seed; (void)cuda; (void)rgb_out; (void)timings_out;
   (void)pcm_lookback_left; (void)pcm_lookback_right; (void)lookback_samples; (void)use_ref;
-  (void)steps_override; (void)bookend_end_frame; (void)carry_end_lat;
+  (void)steps_override; (void)bookend_end_frame; (void)carry_end_lat; (void)home_frame;
   if (err_out) *err_out = "LTX-2.3 requires CUDA";
   return false;
 #else
@@ -4197,13 +4460,14 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
   const int steps_to_use =
       (steps_override == 4 && rcfg_.num_steps == 5)
           ? 4
-          : ((steps_override == 3 && rcfg_.num_steps == 4) ? 3 : rcfg_.num_steps);
+          : ((steps_override == 3 && rcfg_.num_steps == 4) ? 3
+             : (steps_override == 4 && rcfg_.num_steps > 5) ? 4 : rcfg_.num_steps);
   maybe_yield_rt();
   double audio_mel_ms = 0.0, audio_vae_ms = 0.0, audio_prepass_ms = 0.0;
   if (!prepare_chunk_gpu(pcm_left, pcm_right, pcm_samples, sample_rate, reset_carry_to_ref, seed,
                          pcm_lookback_left, pcm_lookback_right, lookback_samples, use_ref,
                          steps_to_use, audio_mel_ms, audio_vae_ms, audio_prepass_ms, stream,
-                         err_out, bookend_end_frame)) {
+                         err_out, bookend_end_frame, home_frame)) {
     return false;
   }
   maybe_yield_rt();
@@ -4211,11 +4475,21 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
   const int clean_bank =
       (rcfg_.carry_lat >= 2 && cur_n_clean_ >= rcfg_.carry_lat * hw_lat) ? 1 : 0;
   const int active_carry_lat =
-      (cur_n_clean_ / std::max(1, hw_lat)) - (cur_has_guide_ ? 1 : 0);
+      (cur_n_clean_ / std::max(1, hw_lat)) - cur_guides_;
 
   std::array<int, kMaxSteps> sched_slots{};
   std::array<float, kMaxSteps + 1> step_sigmas{};
-  if (rcfg_.num_steps == 5 && steps_to_use == 4) {
+  if (rcfg_.num_steps > 5 && steps_to_use == 4) {
+    // The short schedule is part of every longer one, so one film can use both.
+    const auto few = default_sigmas(steps_to_use);
+    for (int s = 0; s < steps_to_use; ++s) {
+      const auto off = [&](float v) { return std::fabs(v - few[static_cast<std::size_t>(s)]); };
+      const auto at = std::min_element(sigmas_.begin(), sigmas_.end(), [&](float a, float b) { return off(a) < off(b); });
+      sched_slots[s] = static_cast<int>(at - sigmas_.begin());
+      step_sigmas[s] = *at;
+    }
+    step_sigmas[steps_to_use] = 0.0f;
+  } else if (rcfg_.num_steps == 5 && steps_to_use == 4) {
     // Reuse pre-warmed 5-step schedule slots [0, 2, 3, 4] (4-step sig909 ancestral Euler!)
     // with zero reconfigure and zero graph recapture (~450 ms faster Chunk 0 for I2V / fast start!).
     sched_slots[0] = 0;
@@ -4245,7 +4519,9 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
 
   // Run N Rectified-Flow DiT steps through the 6x8L sub-step CUDA Graph slices!
   const auto td0 = std::chrono::steady_clock::now();
-  for (int s = 0; s < steps_to_use; ++s) {
+  const bool guided = rcfg_.guided_steps > 0;
+  if (guided && !run_guided_steps(clean_bank, seed, stream, err_out)) return false;
+  for (int s = 0; s < steps_to_use && !guided; ++s) {
     const int sched_slot = sched_slots[s];
     const bool is_3_step0 = (rcfg_.num_steps == 4 && steps_to_use == 3 && s == 0);
     const int graph_slot = is_3_step0 ? kMaxSteps : sched_slot;
@@ -4256,7 +4532,10 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
       }
       // Yield GPU between every 8-layer slice (~33 ms) so offline forge/video renders never stall
       // Hard-RT Drama 3 / FlashHead / Parakeet when a live call or speech turn arrives.
-      maybe_yield_rt();
+      if (!maybe_yield_rt(stream)) {
+        if (err_out) *err_out = kGaveWay;
+        return false;
+      }
     }
     const float eff_eta = (steps_to_use >= 4) ? rcfg_.ancestral_eta : 0.0f;
     if (eff_eta > 0.0f) {
@@ -4275,7 +4554,7 @@ bool Ltx23ModelSlot::render_chunk(const float* pcm_left, const float* pcm_right,
 
   // Apply gentle per-frame latent exposure/color anchor on newly denoised latents BEFORE VAE decode & carry copy
   if (rcfg_.carry_lat > 0 && rcfg_.carry_lat < rcfg_.t_lat) {
-    const int guide_off = cur_has_guide_ ? hw_lat : 0;
+    const int guide_off = cur_guides_ * hw_lat;
     const int eff_carry_end =
         (carry_end_lat >= rcfg_.carry_lat && carry_end_lat <= rcfg_.t_lat)
             ? carry_end_lat
@@ -4364,7 +4643,7 @@ bool Ltx23ModelSlot::warmup_bank1_graphs_only(bool use_ref, const CudaContext& c
   const int want_n_clean = (std::min(carry_valid_lat_, rcfg_.carry_lat) + (want_guide ? 1 : 0)) * hw_lat;
   const bool want_ref_kv = rcfg_.ref_kv_sink && use_ref && has_ref_kv_ && (want_n_clean > 0);
   if (graphs_warmed_[1] && bank_n_clean_[1] == want_n_clean && bank_s_v_[1] == want_s_v &&
-      bank_has_guide_[1] == want_guide && bank_has_ref_kv_[1] == want_ref_kv &&
+      bank_guides_[1] == want_guide && bank_has_ref_kv_[1] == want_ref_kv &&
       dit_slice_graphs_[1][0][0].captured()) {
     return true;
   }
@@ -4393,7 +4672,7 @@ bool Ltx23ModelSlot::warmup_bank1_graphs_only(bool use_ref, const CudaContext& c
     for (int s = 0; s < rcfg_.num_steps; ++s) {
       for (int sl = 0; sl < kDitSlices; ++sl) {
         if (!run_dit_slice_cached(1, s, s, sl, false, false, stream, err_out)) return false;
-        maybe_yield_rt();
+        maybe_yield_rt(stream);
       }
       kernels::ltx23::launch_euler_rf_step_bf16(v_lat_seq_, v_vel_seq_,
                                                 sigmas_[static_cast<std::size_t>(s)],
@@ -4419,7 +4698,7 @@ bool Ltx23ModelSlot::warmup_bank1_graphs_only(bool use_ref, const CudaContext& c
       if (!run_dit_slice_cached(1, kMaxSteps, 0, sl, force_cap, true, stream, err_out)) {
         return false;
       }
-      maybe_yield_rt();
+      maybe_yield_rt(stream);
     }
     cudaStreamSynchronize(stream);
   }
@@ -4439,13 +4718,13 @@ void Ltx23ModelSlot::mark_bank1_ready_for_lazy_capture(bool use_ref) noexcept {
       (std::min(carry_valid_lat_, rcfg_.carry_lat) + (want_guide ? 1 : 0)) * hw_lat;
   const bool want_ref_kv = rcfg_.ref_kv_sink && use_ref && has_ref_kv_ && (want_n_clean > 0);
   if (bank_n_clean_[1] != want_n_clean || bank_s_v_[1] != want_s_v ||
-      bank_has_guide_[1] != want_guide || bank_has_ref_kv_[1] != want_ref_kv) {
+      bank_guides_[1] != want_guide || bank_has_ref_kv_[1] != want_ref_kv) {
     for (int s = 0; s <= kMaxSteps; ++s) {
       for (int sl = 0; sl < kDitSlices; ++sl) dit_slice_graphs_[1][s][sl].reset();
     }
     bank_n_clean_[1] = want_n_clean;
     bank_s_v_[1] = want_s_v;
-    bank_has_guide_[1] = want_guide;
+    bank_guides_[1] = want_guide;
     bank_has_ref_kv_[1] = want_ref_kv;
   }
   graphs_warmed_[1] = true;

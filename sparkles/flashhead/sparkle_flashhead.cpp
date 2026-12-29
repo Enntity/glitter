@@ -1,8 +1,10 @@
 #include "flashhead.hpp"
+#include "kernels_flashhead.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -268,6 +270,7 @@ bool FlashHeadModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt,
   }
   cuda_ref_ = rt.cuda;
   bus_ref_ = rt.bus;
+  gpu_yield_ = rt.gpu_yield;
   entity_ = pack.option("entity", "default");
   mood_ = pack.option("mood", "neutral");
 
@@ -303,6 +306,13 @@ bool FlashHeadModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt,
     WanderBank b;
     if (!b.load(single_bank, single_man, err_out)) return false;
     const std::string ent = b.entity().empty() ? entity_ : b.entity();
+    if (ent == entity_) {
+      rest_ = wait_ = {};
+      rest_prefixes_.clear();
+      rest_cursor_ = rest_runs_ = 0;
+      homes_.clear();
+      forget_idle_cache();
+    }
     owned_banks_[ent] = std::move(b);
   }
 
@@ -317,16 +327,37 @@ bool FlashHeadModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt,
   return true;
 }
 
+bool FlashHeadModelSlot::prepare_scene(const std::string& image, std::string* err_out) {
+  if (!cuda_ref_ || !vae_enc9_trt_.valid()) return false;
+  // What is made here is kept apart until it is whole: the scene can change meanwhile.
+  Scene scene{image, {}, {}};
+  {
+    ScopedGpuIoSuspend away(gpu_yield_);
+    std::vector<std::uint8_t> picture;
+    int w = 0, h = 0;
+    if (!fh_decode_png_or_ppm_file(image, picture, w, h, err_out)) return false;
+    fh_resize_center_crop_512(picture.data(), w, h, scene.portrait);
+  }
+  if (!my_turn(*cuda_ref_, err_out) || !make_home(scene.portrait.data(), *cuda_ref_, scene.home, true)) return false;
+  next_ = std::move(scene);
+  return true;
+}
+
 void FlashHeadModelSlot::unload(SparkleRuntime& /*rt*/) noexcept {
   pending_speech_audio_.clear();
   rendered_chunks_.clear();
   chunk_timings_.clear();
   pending_idle_chunks_ = 0;
   stage_ = Stage::Idle;
+  rest_ = wait_ = {};
+  rest_prefixes_.clear();
+  homes_.clear();
+  forget_idle_cache();
   bank_ = nullptr;
   owned_banks_.clear();
   cuda_ref_ = nullptr;
   bus_ref_ = nullptr;
+  gpu_yield_ = nullptr;
 }
 
 bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_args,
@@ -379,7 +410,8 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
       if (i > 0) ss << ",";
       ss << "\"" << json::escape(dyn_gests[i]) << "\"";
     }
-    ss << "],\"live_scene_mode\":" << (live_scene_mode_ ? "true" : "false")
+    ss << "],\"motion_enc9\":" << (vae_enc9_trt_.valid() ? "true" : "false")
+       << ",\"live_scene_mode\":" << (live_scene_mode_ ? "true" : "false")
        << ",\"active_scene\":\"" << json::escape(live_scene_mode_ ? live_scene_id_ : "studio")
        << "\",\"active_clip\":\"" << json::escape(active_clip_name_)
        << "\",\"pack_tier\":\"" << (bank_ ? bank_->pack_tier() : "minimal")
@@ -455,12 +487,28 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     if (!b.load(bank_path, man_path, err_out)) return false;
     const std::string tier = b.pack_tier();
     const std::size_t n_clips = b.clip_metas().size();
+    // An avatar on stage that only learned or dropped a gesture plays on: clips are looked up by name.
+    const bool unnoticed = ent == entity_ && bank_ && bank_->loaded() && b.rests_like(*bank_) &&
+                           (!active_idle_is_oneshot_ || b.clip(active_idle_clip_id_));
+    if (ent == entity_ && !unnoticed) {
+      rest_ = wait_ = {};
+      rest_prefixes_.clear();
+      rest_cursor_ = rest_runs_ = 0;
+      homes_.clear();
+      forget_idle_cache();
+    }
     owned_banks_[ent] = std::move(b);
     if (!portrait_path.empty()) {
       registered_portraits_[ent] = portrait_path;
     }
-    if (ent == entity_) {
+    if (ent == entity_ && !unnoticed) {
       attach_wander_bank(&owned_banks_[ent], mood_);
+    }
+    // What a call has learned is in the bank now. The frames it was filmed as, some 75 MB, can go.
+    if (ent == entity_) {
+      std::erase_if(dynamic_clips_, [&](const auto& held) {
+        return held.second.disk_path.empty() && held.first != active_idle_clip_id_ && bank_->clip(held.first);
+      });
     }
     if (json_out) {
       *json_out = "{\"ok\":true,\"entity\":\"" + json::escape(ent) + "\",\"pack_tier\":\"" +
@@ -489,6 +537,7 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     entity_ = ent;
     mood_ = new_mood.empty() ? "neutral" : new_mood;
     pending_speech_audio_.clear();
+    pending_speech_valid_frames_.clear();
     rendered_chunks_.clear();
     chunk_timings_.clear();
     pending_idle_chunks_ = 0;
@@ -496,6 +545,54 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     pending_gestures_.clear();
     stage_ = Stage::Idle;
     attach_wander_bank(&it->second, mood_);
+#if GLITTER_HAS_CUDA
+    // Reuse the live-scene settle model at registration. No per-turn DiT
+    // work, and no rewriting or sharing an entity's installed bank.
+    const char* opt = std::getenv("GLITTER_QUIET_REST_CHUNKS");
+    const int count = opt ? std::clamp(std::atoi(opt), 0, 24) : 0;
+    if (count >= 4 && rest_.rgb.empty() && cuda_ref_ && bank_ && bank_->loaded() &&
+        bank_->base_idle_anchor_for_mood(mood_) == "neutral") {
+      std::vector<float> silence(kWav2VecSamples, 0.f);
+      // A mood's expressive portrait may have a different head pose from
+      // the bookend. Use the same base as the settle and authored clips.
+      const auto base = bank_->base_idle_anchor_for_mood(mood_);
+      const auto anchor = bank_->pure_anchor(base);
+      float lab[6]{};
+      const bool match_lab = bank_->color_lab(base, lab);
+      auto motion = cur_motion_prefix_;
+      if (const auto* home = bank_->color_rgb(base)) {
+        const auto saved = cur_motion_prefix_;
+        constexpr std::size_t bytes = kVideoW * kVideoH * 3;
+        std::vector<std::uint8_t> frames(9 * bytes);
+        for (int i = 0; i < 9; ++i) std::memcpy(frames.data() + i * bytes, home, bytes);
+        if (sync_motion_prefix_from_rgb9(frames.data(), *cuda_ref_, nullptr))
+          motion = cur_motion_prefix_;
+        cur_motion_prefix_ = saved;
+      }
+      const auto saved_rng = rng_;
+      std::string why;
+      for (int n = 0; n < count; ++n) {
+        std::vector<std::uint8_t> rgb;
+        std::vector<std::uint16_t> next;
+        if (!render_speech_chunk(silence.data(), anchor, motion,
+                                  match_lab ? lab : nullptr, *cuda_ref_,
+                                  rgb, next, nullptr, &why) || rgb.size() != kRgbChunkBytes ||
+            next.size() != kMotionElems) {
+          rest_ = {};
+          rest_prefixes_.clear();
+          std::fprintf(stderr, "[flashhead] quiet rest unavailable: %s\n", why.c_str());
+          break;
+        }
+        rest_.rgb.insert(rest_.rgb.end(), rgb.begin(), rgb.end());
+        motion = std::move(next);
+        rest_prefixes_.push_back(motion);
+      }
+      rng_ = saved_rng;
+      rest_.id = "quiet_rest";
+      rest_.num_frames = static_cast<int>(rest_prefixes_.size()) * kChunkFrames;
+      std::fprintf(stderr, "[flashhead] quiet rest: %d frames\n", rest_.num_frames);
+    }
+#endif
     if (json_out) {
       *json_out = "{\"ok\":true,\"entity\":\"" + json::escape(entity_) + "\",\"mood\":\"" +
                   json::escape(mood_) + "\"}";
@@ -503,10 +600,54 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     return true;
   }
 
+  if (cmd == "cache_idle_block") {
+#if GLITTER_HAS_CUDA
+    // One block per call, between the blocks of a resting avatar, so that putting an avatar on
+    // stage waits for none of it. The clips it rests on go first. One of their blocks takes the GPU for
+    // up to 180 ms, which would hold up what a caller says meanwhile. Gestures get the room that is left.
+    auto& at = idle_cache_at_;
+    while (idle_cache_limit_ && cuda_ref_ && bank_ && bank_->loaded() && at.pass < 2) {
+      // The last block's end is still in the encoder's input. Without it she would jump back.
+      if (!flush_deferred_enc9(*cuda_ref_, nullptr)) break;
+      const bool action = at.pass == 1;
+      const auto& metas = bank_->clip_metas();
+      const auto bookends = bank_->chunked_bookends();
+      if (at.clip >= metas.size() || static_cast<int>(idle_decode_cache_.size()) >= idle_cache_limit_) {
+        at = {at.pass + 1};
+        continue;
+      }
+      const auto& meta = metas[at.clip];
+      const auto* clip = meta.one_shot == action ? bank_->clip(meta.id) : nullptr;
+      if (!clip || at.block >= clip->chunk_count(bookends)) {
+        if (clip && at.activity.blocks && at.activity.blocks == at.block) idle_activity_[meta.id] = at.activity;
+        at = {at.pass, at.clip + 1};
+        continue;
+      }
+      IdleDecode entry;
+      entry.latents = clip->chunk_5(at.block++, bookends);
+      if (decode_wander_chunk_rgb(entry.latents, *cuda_ref_, entry.rgb, nullptr, nullptr) &&
+          entry.rgb.size() == kRgbChunkBytes) {
+        auto saved_motion = cur_motion_prefix_;
+        if (sync_motion_prefix_from_rgb9(entry.rgb.data() + (kChunkFrames - 9) * kVideoW * kVideoH * 3,
+                                         *cuda_ref_, nullptr)) entry.prefix = cur_motion_prefix_;
+        cur_motion_prefix_ = std::move(saved_motion);
+        if (meta.is_base_idle && !action && meta.playback_style.empty())
+          at.activity.observe(entry.rgb.data(), kVideoW, kVideoH, kChunkFrames);
+        idle_decode_cache_.push_back(std::move(entry));
+      }
+      break;
+    }
+#endif
+    if (json_out) *json_out = "{\"ok\":true,\"cached\":" + std::to_string(idle_decode_cache_.size()) + "}";
+    return true;
+  }
+
   if (cmd == "direct") {
     std::string new_mood;
-    std::string gesture;
-    bool from_speak = false;
+    std::string gesture, drop;
+    bool from_speak = false, asked = false;
+    (void)json::get_bool(json_args, "asked", asked);
+    if (json::get_string(json_args, "drop", drop)) drop_gesture(drop);
     (void)json::get_string(json_args, "gesture", gesture);
     (void)json::get_bool(json_args, "from_speak", from_speak);
     (void)json::get_number(json_args, "energy", energy_);
@@ -523,7 +664,7 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
       } else {
         mood_ = resolved;
         if (!live_scene_mode_ && bank_ && bank_->loaded()) {
-          cur_ref_anchor_ = bank_->pure_anchor(mood_);
+          cur_ref_anchor_ = bank_->speaking_face(mood_);
           has_color_lab_ = bank_->color_lab(mood_, cur_color_lab_);
         }
         const std::string active_mood =
@@ -535,43 +676,25 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
           mood_preempt_requested_ = !live_scene_mode_;
           // Evict stale unplayed non-oneshot mood clips so a new mood or explicit gesture
           // is never blocked behind an outdated reaction.
-          if (!live_scene_mode_ && bank_ && bank_->loaded()) {
-            std::deque<std::string> kept;
-            for (const auto& pg : pending_gestures_) {
-              if (bank_->is_oneshot_mood(pg)) kept.push_back(pg);
-            }
-            pending_gestures_ = std::move(kept);
-          }
+          if (!live_scene_mode_ && bank_ && bank_->loaded()) drop_pending_moods();
         } else if (!active_mood.empty() && active_mood != mood_) {
-          mood_preempt_requested_ = true;
+          const auto allowed = bank_->allowed_idle_moods(mood_);
+          if (std::find(allowed.begin(), allowed.end(), active_mood) == allowed.end())
+            mood_preempt_requested_ = true;
         }
-        // Expressive keyframes (`angry`, `frown`, `surprised`, `smile`) transition smoothly via
-        // FlashHead DiT and hold their own base-idle loop (`anchor_mood`), NEVER double-queuing
-        // an extra reaction clip after speech! Only enqueue subtle accent clips (`curious`,
-        // `smug`, `think`) or `laugh` when NOT triggered from speech AND NOT in a custom live scene.
-        if (!live_scene_mode_ && !from_speak && gesture.empty() && bank_ && bank_->loaded()) {
-          const bool has_dedicated_base_anchor =
-              bank_->base_idle_anchor_for_mood(mood_) != "neutral";
-          if (!has_dedicated_base_anchor &&
-              (bank_->is_oneshot_mood(mood_) || mood_ == "curious" || mood_ == "smug" ||
-               mood_ == "think")) {
-            if (mood_ != prev_mood || bank_->is_oneshot_mood(mood_)) {
-              enqueue_gesture(mood_);
-              gesture = mood_;
-            }
-          }
+        // Sustained expressions belong to the idle scheduler, including on arrival.
+        if (!live_scene_mode_ && !from_speak && gesture.empty() && bank_ && bank_->loaded() &&
+            bank_->is_oneshot_mood(mood_)) {
+          enqueue_gesture(mood_);
+          gesture = mood_;
         }
       }
     }
     if (!gesture.empty()) {
       if (!live_scene_mode_ && bank_ && bank_->loaded() && bank_->is_oneshot_mood(gesture)) {
-        std::deque<std::string> kept;
-        for (const auto& pg : pending_gestures_) {
-          if (bank_->is_oneshot_mood(pg)) kept.push_back(pg);
-        }
-        pending_gestures_ = std::move(kept);
+        drop_pending_moods();
       }
-      enqueue_gesture(gesture);
+      enqueue_gesture(gesture, asked);
     }
     if (json_out) {
       *json_out = "{\"ok\":true,\"mood\":\"" + json::escape(mood_) + "\",\"gesture\":\"" +
@@ -581,18 +704,91 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
   }
 
   if (cmd == "barge_in") {
+    bool attentive = false;
+    bool standby = false;
+    (void)json::get_bool(json_args, "attentive", attentive);
+    (void)json::get_bool(json_args, "standby", standby);
+    // The caller either resumes the idle clip or goes home from the last frame shown.
+    const bool returns = !standby && can_return_home();
+    if (json_out) *json_out = returns ? "{\"ok\":true,\"returns\":true}" : "{\"ok\":true}";
     pending_speech_audio_.clear();
-    pending_gestures_.clear();
+    pending_speech_valid_frames_.clear();
+    if (standby) pending_gestures_.clear();
+    else drop_unasked_gestures();
+    pending_settle_chunks_ = 0;
+    pending_idle_chunks_ = 0;
+    rendered_chunks_.clear();
+    chunk_timings_.clear();
+    buffered_video_frames_ = 0;
+    cur_chunk_is_settle_ = false;
     speech_active_ = false;
     speech_mood_changed_ = false;
+    mood_preempt_requested_ = false;  // a dropped line's mood waits for the end of the clip
+    at_live_home_ = false;
     stage_ = Stage::Idle;
     dit_step_idx_ = 0;
-    if (json_out) *json_out = "{\"ok\":true}";
+    if (!returns) {
+      active_idle_clip_id_.clear();
+      active_idle_is_oneshot_ = false;
+      idle_chunk_idx_ = 0;
+    }
+    handoff_blend_frame_.clear();
+    handoff_blend_frames_ = 4;
+    speech_blend_frame_.clear();
+    cur_chunk_blend_from_prev_ = false;
+#if GLITTER_HAS_CUDA
+    deferred_enc9_pending_ = false;
+#endif
+    if (attentive && !standby && !returns && !live_scene_mode_ && bank_ && bank_->loaded()) {
+      // No home to return to: cue a natural, closed-mouth, eyes-on-camera listening clip
+      // from Frame 0 (preferring `idle-curious`, falling back to calm base presence).
+      static constexpr const char* kListenCandidates[] = {
+          "idle-curious", "curious", "idle-warm", "warm_presence_a", "idle-breath",
+      };
+      for (const char* cid : kListenCandidates) {
+        if (bank_->clip(cid) != nullptr) {
+          active_idle_clip_id_ = cid;
+          active_idle_is_oneshot_ = false;
+          idle_chunk_idx_ = 0;
+          break;
+        }
+      }
+      cur_ref_anchor_ = bank_->speaking_face(mood_);
+      has_color_lab_ = bank_->color_lab(mood_, cur_color_lab_);
+      current_surface_anchor_ =
+          !active_idle_clip_id_.empty() ? bank_->clip_anchor_mood(active_idle_clip_id_) : "neutral";
+    }
+    return true;
+  }
+
+  if (cmd == "once_more") {  // the block that was just made: it goes the same way as the first time
+    last_portrait_ = portrait_before_;
+    return true;
+  }
+
+  if (cmd == "cancel_idle") {
+    // Something to say comes before a quiet block that is not painted yet. The caller sends the motion
+    // prefix again: what was shown last has not changed.
+    const bool cancelled = rendered_chunks_.empty();
+    if (cancelled) {
+      if (stage_ != Stage::Idle) last_portrait_ = std::move(portrait_before_);
+      stage_ = Stage::Idle;
+      dit_step_idx_ = 0;
+      pending_speech_audio_.clear();
+      pending_speech_valid_frames_.clear();
+      pending_settle_chunks_ = 0;
+      pending_idle_chunks_ = 0;
+      cur_chunk_is_settle_ = false;
+    }
+    if (json_out) *json_out = cancelled ? "{\"ok\":true,\"cancelled\":true}" : "{\"ok\":true,\"cancelled\":false}";
     return true;
   }
 
   if (cmd == "request_settle") {
-    request_settle_chunk();
+    bool quiet = false;  // close the mouth in place, before a later block goes home
+    (void)json::get_bool(json_args, "quiet", quiet);
+    if (quiet) queue_speech_chunk(std::vector<float>(kWav2VecSamples, 0.0f), kChunkFrames);
+    else request_settle_chunk();
     if (json_out) *json_out = "{\"ok\":true}";
     return true;
   }
@@ -613,6 +809,13 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
           bt && bt->ptr && bt->byte_size >= kNeedBytes) {
         synced = sync_motion_prefix_from_rgb9(static_cast<const std::uint8_t*>(bt->ptr), *cuda_ref_,
                                               err_out);
+        if (synced) {
+          // The decoder may have rendered a full block while only the
+          // first slice was sent. Never seed speech from that future pose.
+          const auto* end = static_cast<const std::uint8_t*>(bt->ptr) + kNeedBytes;
+          chain_frame_.assign(end - kNeedBytes / 9, end);
+          if (!live_scene_mode_ && !speech_active_ && !homes_.empty()) last_idle_frame_ = chain_frame_;
+        }
       }
     }
     if (json_out) *json_out = synced ? "{\"ok\":true,\"synced\":true}" : "{\"ok\":true,\"synced\":false}";
@@ -658,6 +861,8 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     }
     if (!ent_opt.empty()) entity_ = ent_opt;
     const auto t0 = std::chrono::steady_clock::now();
+    next_ = {};
+    scene_image_.clear();
     if (!set_live_anchor_rgb(anchor512.data(), tail9_ptr, scene_id, *cuda_ref_, err_out)) {
       return false;
     }
@@ -764,6 +969,53 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     return true;
   }
 
+  // Before she enters it, with its picture.
+  if (cmd == "prepare_scene") {
+    std::string image;
+    (void)json::get_string(json_args, "image_path", image);
+    return prepare_scene(image, err_out);
+  }
+
+  // With frames, a film she rests on in this scene from now on. Without, those kept of it, and how many there are.
+  if (cmd == "rests") {
+    constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
+    std::string topic;
+    if (!live_scene_mode_ || !cuda_ref_ || !can_encode_clips()) {
+      if (err_out) *err_out = live_scene_mode_ ? "this engine has no clip encoder (ltx_vae_enc33_fp16.plan)" : "no scene is on";
+      return false;
+    }
+    if (json::get_string(json_args, "topic", topic)) {
+      const BusTensor* bt = bus_ref_ ? bus_ref_->latest(topic) : nullptr;
+      std::vector<std::uint16_t> film;
+      if (!bt || !bt->ptr || bt->byte_size < kRgbChunkBytes) {
+        if (err_out) *err_out = "no film on bus tensor: " + topic;
+        return false;
+      }
+      const std::string scene = live_scene_id_, image = scene_image_;
+      const auto* rgb = static_cast<const std::uint8_t*>(bt->ptr);
+      const int frames = static_cast<int>(bt->byte_size / kFb);
+      if (jumps_in(rgb, frames)) {
+        if (err_out) *err_out = "she jumps in that film";
+        return false;
+      }
+      if (!encode_clip_rgb(rgb, frames, *cuda_ref_, film, err_out, [&](int n, int of, const auto& latents) {
+            return rest_on(scene, n, of, latents, err_out);
+          })) {
+        end_rest();
+        return false;
+      }
+      const std::uint32_t blocks = static_cast<std::uint32_t>(film.size() / kLatentElems);
+      if (std::ofstream kept(image + ".rests", std::ios::binary | std::ios::app); !image.empty() && kept) {
+        kept.write(reinterpret_cast<const char*>(&blocks), sizeof(blocks));
+        kept.write(reinterpret_cast<const char*>(film.data()), static_cast<std::streamsize>(film.size() * 2));
+      }
+    } else if (!load_rests(err_out)) {
+      return false;
+    }
+    if (json_out) *json_out = "{\"ok\":true,\"rests\":" + std::to_string(rests_) + "}";
+    return true;
+  }
+
   if (cmd == "set_scene") {
     std::string scene_id, img_path, ent_opt;
     (void)json::get_string(json_args, "scene", scene_id);
@@ -792,12 +1044,17 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
       if (err_out) *err_out = "FlashHead set_scene requires image_path (or scene='studio' to reset)";
       return false;
     }
-    std::vector<std::uint8_t> raw_rgb, anchor512;
-    int rw = 0, rh = 0;
-    if (!fh_decode_png_or_ppm_file(img_path, raw_rgb, rw, rh, err_out)) return false;
-    fh_resize_center_crop_512(raw_rgb.data(), rw, rh, anchor512);
+    if (next_.image != img_path) {
+      next_ = {};
+      std::vector<std::uint8_t> raw_rgb;
+      int rw = 0, rh = 0;
+      if (!fh_decode_png_or_ppm_file(img_path, raw_rgb, rw, rh, err_out)) return false;
+      fh_resize_center_crop_512(raw_rgb.data(), rw, rh, next_.portrait);
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    if (!set_live_anchor_rgb(anchor512.data(), nullptr, scene_id.empty() ? "custom" : scene_id,
+    const auto portrait = std::move(next_.portrait);
+    scene_image_ = img_path;
+    if (!set_live_anchor_rgb(portrait.data(), nullptr, scene_id.empty() ? "custom" : scene_id,
                              *cuda_ref_, err_out)) {
       return false;
     }
@@ -890,13 +1147,16 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
   if (cmd == "get_live_anchor_rgb") {
     constexpr std::size_t kFb = static_cast<std::size_t>(kVideoW) * kVideoH * 3;
     const std::uint8_t* src_rgb = nullptr;
-    std::string scene_lbl = "studio";
-    if (live_scene_mode_ && live_anchor_rgb_.size() == kFb) {
+    std::string scene_lbl = "studio", png_path;
+    bool home = false;  // the avatar's own portrait, whatever scene it is in
+    (void)json::get_bool(json_args, "home", home);
+    (void)json::get_string(json_args, "png_path", png_path);
+    if (!home && live_scene_mode_ && live_anchor_rgb_.size() == kFb) {
       src_rgb = live_anchor_rgb_.data();
       scene_lbl = live_scene_id_;
     } else if (bank_ && bank_->loaded()) {
       src_rgb = bank_->color_rgb("neutral");
-    } else if (live_anchor_rgb_.size() == kFb) {
+    } else if (!home && live_anchor_rgb_.size() == kFb) {
       src_rgb = live_anchor_rgb_.data();
       scene_lbl = live_scene_id_;
     }
@@ -904,6 +1164,7 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
       if (err_out) *err_out = "FlashHead has no live or studio anchor RGB";
       return false;
     }
+    if (!png_path.empty() && !write_rgb_strip_png(png_path, {src_rgb}, err_out)) return false;
     if (bin_out) {
       bin_out->resize(kFb);
       std::memcpy(bin_out->data(), src_rgb, kFb);
@@ -1062,6 +1323,8 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     int num_frames = 0;
     bool one_shot = true;
     bool has_one_shot = false;
+    bool persist = true;
+    (void)json::get_bool(json_args, "persist", persist);
     (void)json::get_string(json_args, "id", id);
     if (id.empty()) (void)json::get_string(json_args, "gesture", id);
     (void)json::get_string(json_args, "entity", ent);
@@ -1082,7 +1345,13 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
       if (err_out) *err_out = "register_dynamic_clip missing RGB buffer on bus: " + topic;
       return false;
     }
-    if (num_frames <= 0) num_frames = static_cast<int>(bt->byte_size / kFb);
+    const int given = static_cast<int>(bt->byte_size / kFb);
+    if (num_frames <= 0) num_frames = given;
+    if (int at = 0; json::get_int(json_args, "at", at) && at > 0) {  // the next frames of a film that is being made
+      if (extend_dynamic_clip(id, at, static_cast<const std::uint8_t*>(bt->ptr), given)) return true;
+      if (err_out) *err_out = "the film these frames belong to is gone";
+      return false;
+    }
     DynamicClip dc;
     dc.id = id;
     dc.entity = ent;
@@ -1092,9 +1361,9 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     dc.prompt = prompt;
     dc.num_frames = num_frames;
     dc.one_shot = one_shot;
-    dc.rgb.resize(static_cast<std::size_t>(num_frames) * kFb);
-    std::memcpy(dc.rgb.data(), bt->ptr, dc.rgb.size());
-    if (!register_dynamic_clip(std::move(dc), save_dir, err_out)) return false;
+    const auto* rgb = static_cast<const std::uint8_t*>(bt->ptr);
+    dc.rgb.assign(rgb, rgb + static_cast<std::size_t>(std::min(num_frames, given)) * kFb);
+    if (!register_dynamic_clip(std::move(dc), save_dir, err_out, persist)) return false;
     if (json_out) {
       std::string cid;
       for (unsigned char c : id) {
@@ -1115,6 +1384,14 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     }
     return true;
   }
+
+  if (cmd == "end_film") {
+    std::string id;
+    if (json::get_string(json_args, "id", id)) end_dynamic_clip(id);
+    return true;
+  }
+  if (cmd == "plays_film") return plays_film();
+  if (cmd == "film_behind") return film_behind();
 
   if (cmd == "load_dynamic_pack") {
     std::string dir, ent = entity_;
@@ -1201,8 +1478,49 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     return true;
   }
 
+  if (cmd == "wait_at_home") {
+    int ms = 0;
+    (void)json::get_int(json_args, "ms", ms);
+    waits_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(ms, 0, 60000));
+    return true;
+  }
+
+  // With `at_home` she is there, and the next idle block is the gesture. Without, whether one waits to
+  // start from the picture this puts on the bus.
+  if (cmd == "gesture_from_home") {
+    const auto* home = home_of("neutral");
+    bool at_home = false;
+    (void)json::get_bool(json_args, "at_home", at_home);
+    if (pending_gestures_.empty() || active_idle_is_oneshot_ || !home || !bus_ref_) return false;
+    if (!at_home) {
+      BusTensor picture{};
+      picture.topic = "video/home_rgb";
+      picture.dtype = DType::FP8_E4M3;
+      picture.rank = 3;
+      picture.shape = {kVideoH, kVideoW, 3, 0};
+      picture.ptr = const_cast<std::uint8_t*>(home->rgb.data());
+      picture.byte_size = home->rgb.size();
+      picture.on_device = false;
+      bus_ref_->publish(std::move(picture));
+      return true;
+    }
+    mood_preempt_requested_ = false;
+    active_idle_clip_id_.clear();
+    idle_chunk_idx_ = 0;
+    handoff_blend_frame_.clear();
+    last_idle_frame_ = home->rgb;
+    at_live_home_ = live_scene_mode_;
+    return true;
+  }
+
   if (cmd == "begin_base_idle_bridge") {
-    const bool bridging = wants_base_idle_bridge();
+    // While somebody talks, the clip under way goes on: it costs nothing.
+    bool can_wait = false;
+    (void)json::get_bool(json_args, "can_wait", can_wait);
+    const bool bridging = wants_base_idle_bridge() &&
+        !(can_wait && pending_gestures_.empty() && !active_idle_clip_id_.empty());
+    // Somebody waits for what comes next. After a gesture that ended away from home nobody does.
+    const bool hurry = bridging && (mood_preempt_requested_ || !pending_gestures_.empty());
     if (bridging) {
       mood_preempt_requested_ = false;
       active_idle_clip_id_.clear();
@@ -1211,7 +1529,8 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
       request_settle_chunk();
     }
     if (json_out) {
-      *json_out = bridging ? "{\"ok\":true,\"bridging\":true}" : "{\"ok\":true,\"bridging\":false}";
+      *json_out = std::string("{\"ok\":true,\"bridging\":") + (bridging ? "true" : "false") + ",\"hurry\":" +
+                  (hurry ? "true}" : "false}");
     }
     return true;
   }
@@ -1264,7 +1583,8 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
          << ",\"dit_4step_ms\":" << tm.dit_4step_ms
          << ",\"vae_decode_ms\":" << tm.vae_decode_ms
          << ",\"total_ms\":" << tm.total_ms
-         << ",\"clip\":\"" << json::escape(active_clip_name_) << "\"}";
+         << ",\"clip\":\"" << json::escape(active_clip_name_)
+         << "\",\"action\":" << (cur_block_is_action_ ? "true" : "false") << "}";
       *json_out = ss.str();
     }
     return true;
@@ -1324,7 +1644,7 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     double idle_ms = 0.0;
     if (!decode_wander_chunk_rgb(idle_lat5, *cuda_ref_, idle_rgb, &idle_ms, err_out)) return false;
 
-    const auto ref_anchor = bank_->pure_anchor(mood_);
+    const auto ref_anchor = bank_->speaking_face(mood_);
     std::vector<std::uint16_t> motion_prefix = idle_clip->trailing_motion_2(5);
     float lab[6]{};
     const bool has_lab = bank_->color_lab(mood_, lab);
@@ -1430,5 +1750,30 @@ extern "C" GLITTER_SPARKLE_EXPORT int glitter_flashhead_selftest() {
   // Live pending work and live_scene_mode must remain completely untouched.
   if (!slot.has_pending_work()) return 8;
   if (slot.live_scene_mode()) return 9;
+#if GLITTER_HAS_CUDA
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0) {
+    // Two history samples, two unconstrained, one terminal. With zero
+    // noise and flow, the first half step must re-noise the target and
+    // the final step must land exactly. Ordinary speech stays unconstrained.
+    using glitter::kernels::flashhead::launch_euler_step_bf16;
+    constexpr std::uint16_t one = 0x3f80, half = 0x3f00, two = 0x4000;
+    const std::uint16_t data[] = {one, one, one, one, one, 0, 0, 0, 0, 0, two, one, 0, 0, two};
+    glitter::MemorySlab slab;
+    if (!slab.allocate(sizeof(data), glitter::MemKind::Device)) return 10;
+    auto* x = reinterpret_cast<std::uint16_t*>(slab.data());
+    for (bool returning : {false, true}) {
+      if (cudaMemcpy(x, data, sizeof(data), cudaMemcpyHostToDevice) != cudaSuccess) return 11;
+      for (float next : {0.5f, 0.0f}) {
+        launch_euler_step_bf16(x, x + 5, x + 5, x + 10, next + 0.5f, next, 5, 1, 2, 5, nullptr,
+                               returning ? x + 10 : nullptr, {{0.0f, 0.0f, returning ? 1.0f : 0.0f}});
+        std::uint16_t out[5];
+        if (cudaMemcpy(out, x, sizeof(out), cudaMemcpyDeviceToHost) != cudaSuccess) return 12;
+        if (out[0] != two || out[1] != one || out[2] != half || out[3] != half ||
+            out[4] != (returning ? (next > 0 ? one : two) : half)) return 13;
+      }
+    }
+  }
+#endif
   return 0;
 }

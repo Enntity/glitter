@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -11,10 +12,13 @@
 #include <vector>
 
 #include "dflash2_qwen4.hpp"
+#include "glitter/aside.hpp"
 #include "glitter/memory.hpp"
+#include "glitter/opening_shelf.hpp"
 #include "glitter/sparkle.hpp"
 #include "glitter/tool_choice_plan.hpp"
 #include "kernels_sparkqwen.hpp"
+#include "prediction.hpp"
 #include "qwen4_chat.hpp"
 #include "qwen4_ple.hpp"
 #include "qwen4_tokenizer.hpp"
@@ -80,6 +84,9 @@ struct GenerateParams {
   std::uint32_t max_tokens{512};
   std::uint32_t thinking_token_budget{0};  // 0 = unlimited unless skip_thinking=true
   bool skip_thinking{false};
+  bool tool_first{false};  // Require a tool opener without choosing the function for the model.
+  std::map<std::string, std::string, std::less<>> first_arguments;  // by tool: the one it has to write first
+  bool last_message_open{false};  // More of the last message is still to come: read what is there, and go on from it.
   float temperature{0.6f};
   float top_p{0.95f};
   std::uint32_t top_k{20};
@@ -89,6 +96,8 @@ struct GenerateParams {
   float opener_repetition_penalty{4.5f};
   std::unordered_map<std::uint32_t, float> logit_bias;
   std::vector<std::string> recent_reply_texts;
+  std::string opens_with;  // the first sign of a reply that is spoken, like the bracket of a tag
+  std::string prediction;  // how the reply began when it was last written, for fewer words
   std::uint64_t seed{0};
   std::string reasoning_effort;  // empty -> config default ("low")
   std::vector<std::string> tool_schema_jsons;
@@ -101,6 +110,7 @@ struct GenerateParams {
   std::function<bool(std::uint32_t token_id, std::string_view delta)> on_token;
   std::function<void()> on_quantum_yield;
   std::function<bool()> should_cancel;
+  Aside* aside{nullptr};  // answered between two words, from the aux bank
 };
 
 struct GenerateResult {
@@ -125,6 +135,55 @@ struct GenerateResult {
   double dflash2_propose_ms{0.0};
   double dflash2_verify_ms{0.0};
   double dflash2_overhead_ms{0.0};
+};
+
+struct SystemOneQuestion {
+  std::string name;
+  std::string type;  // "choice" | "score" | "noul"
+  std::string instructions;
+  std::vector<std::string> option_keys;
+  std::vector<std::string> option_texts;
+  std::vector<std::string> score_legend_raw;
+};
+
+struct SystemOneRequest {
+  std::string model;
+  std::string state;
+  std::string knowledge;
+  bool state_is_empty{false};
+  bool permutation_average{false};
+  bool interactive{false};
+  float temperature{1.5f};  // logit softmax temperature for calibrated confidences
+  std::vector<std::string> image_urls;  // data:image/... base64 URLs
+  std::vector<SystemOneQuestion> questions;
+  std::function<bool()> should_cancel;
+  std::function<void()> on_quantum_yield;
+};
+
+struct SystemOneAnswer {
+  std::string name;
+  std::string type;
+  double noul{0.5};
+  double score{0.0};
+  std::string choice;
+  double confidence{0.0};
+  std::vector<std::pair<std::string, std::string>> legend;
+  std::vector<std::pair<std::string, double>> probabilities;
+};
+
+struct SystemOneResult {
+  std::string model;
+  std::vector<SystemOneAnswer> answers;
+  std::uint32_t input_tokens{0};
+  std::uint32_t prefix_tokens{0};
+  std::uint32_t cached_prefix_tokens{0};
+  std::uint32_t pack_tokens{0};
+  std::uint32_t passes{0};
+  double vision_ms{0.0};
+  double render_ms{0.0};
+  double engine_ms{0.0};
+  double answer_ms{0.0};
+  double total_ms{0.0};
 };
 
 class SparkQwenEngine {
@@ -157,6 +216,12 @@ class SparkQwenEngine {
   [[nodiscard]] bool chat(const std::vector<ChatMessage>& messages, const GenerateParams& params,
                           GenerateResult& out, void* stream = nullptr,
                           std::string* err_out = nullptr);
+
+  /// One-forward-pass `/v1/systemone` choice/score/noul classifier on Bank 2 (`aux` KV bank),
+  /// reusing Qwen4's native 27L ViT vision tower and shared prefix KV snapshot with 0 decode
+  /// steps and 0 Bank-0 conversation cache interference.
+  [[nodiscard]] bool score_systemone(const SystemOneRequest& req, SystemOneResult& out,
+                                     void* stream = nullptr, std::string* err_out = nullptr);
 
   void reset_cache(void* stream = nullptr);
 
@@ -210,6 +275,8 @@ class SparkQwenEngine {
   [[nodiscard]] std::size_t dflash2_bytes() const noexcept { return dflash2_.total_bytes(); }
   [[nodiscard]] bool w8a8_prefill_enabled() const noexcept { return use_mxfp8_w8a8_; }
   [[nodiscard]] bool fp8_lm_head() const noexcept { return lm_head_is_fp8_; }
+  // Only during load, before admission. No session or caller data.
+  void prepare_live_graphs(void* stream);
   [[nodiscard]] bool cuda_graphs_enabled() const noexcept { return cuda_graphs_enabled_; }
   [[nodiscard]] int kv_bank_count() const noexcept {
     int n = 1;
@@ -356,7 +423,7 @@ class SparkQwenEngine {
     std::vector<QsaPoolLayerDesc> qsa_pool_descs;
 
     std::vector<PrefixCkpt> prefix_ckpts;
-    std::size_t next_ring_ckpt{2};
+    std::vector<Prediction::Token> written;  // the last reply
 
     // Per-bank CUDA graphs: [regime: 0=inert, 1=active][K: 1..8]
     // K==1 is serial decode (in-place GDN + QSA block pool); K==2..8 is deferred verify.
@@ -372,6 +439,10 @@ class SparkQwenEngine {
   [[nodiscard]] bool alloc_bank(KvBank& bank, std::uint32_t max_ctx, std::size_t num_ckpts,
                                 std::string* err_out);
   void free_bank(KvBank& bank);
+  /// Every piece of a bank that holds its first `n` tokens. The last is the state at its first checkpoint.
+  [[nodiscard]] std::vector<std::pair<void*, std::size_t>> opening_pieces(KvBank& bank, std::size_t n) const;
+  /// Before a bank is given a prompt that begins otherwise: put its opening aside, and bring back that of this one.
+  void change_opening(KvBank& bank, const std::vector<std::uint32_t>& prompt_ids, void* stream);
   [[nodiscard]] bool alloc_scratch(std::string* err_out);
   void free_all();
 
@@ -384,7 +455,20 @@ class SparkQwenEngine {
                                    std::uint32_t start_pos, const std::uint32_t* ple_carry,
                                    std::size_t ple_carry_len, bool compute_logits,
                                    std::uint32_t suppress_tok, void* stream, std::string* err_out,
-                                   const VisualOverlay* vis = nullptr, bool capture_taps = false);
+                                   const VisualOverlay* vis = nullptr, bool capture_taps = false,
+                                   bool force_full_lm_head = false);
+
+  /// Packed multi-branch read-only scoring pass over `B` branches (`2..8`) sharing the frozen
+  /// Bank-2 prefix `[0..prefix_len)` without mutating Bank-2 recurrent states. Writes `[B, vocab]`
+  /// BF16 exact logits into `d_logits_bf16_`.
+  [[nodiscard]] bool forward_branches_packed(
+      const std::uint32_t* packed_toks, std::uint32_t count, std::uint32_t prefix_len,
+      const std::vector<std::uint32_t>& ple_row_ids, const std::vector<int>& cu_seqlens,
+      const std::vector<std::uint32_t>& end_rows,
+      const std::vector<std::uint32_t>& row_branch_off,
+      const std::vector<std::uint32_t>& row_local_t,
+      const std::vector<std::uint32_t>& rope_pos, std::uint32_t max_branch_len, void* stream,
+      std::string* err_out);
 
   void emit_decode_or_verify_body(int bank_idx, std::uint32_t K, bool active_qsa, bool verify_mode,
                                   void* stream);
@@ -449,6 +533,8 @@ class SparkQwenEngine {
   // 3 isolated KV/state banks
   KvBank banks_[kMaxKvBanks]{};
   int active_bank_{0};
+  /// What an opening left behind in a bank, in main memory.
+  OpeningShelf<std::vector<std::uint8_t>> openings_;
 
 #if GLITTER_HAS_CUDA
   // Reusable GPU scratch arena (one contiguous allocation carved into 256B-aligned regions)
@@ -544,14 +630,24 @@ class SparkQwenEngine {
   TopKEntry* d_topk_scratch_{nullptr};
   TopKEntry* d_topk_out_{nullptr};
 
+  // Packed multi-branch `/v1/systemone` metadata scratch (~17 KiB inside d_scratch_blob_)
+  static constexpr std::uint32_t kMaxPackedBranches = 8u;
+  int* d_branch_cu_seqlens_{nullptr};
+  std::uint32_t* d_branch_end_rows_{nullptr};
+  std::uint32_t* d_branch_row_off_{nullptr};
+  std::uint32_t* d_branch_row_local_t_{nullptr};
+  const float** d_branch_h_init_ptrs_{nullptr};
+  const float** d_branch_conv_init_ptrs_{nullptr};
+
   // Zero-copy mapped host PLE buffer (`cudaHostAllocMapped`) + pinned decode step I/O
   std::uint8_t* h_ple_mapped_{nullptr};
   std::uint8_t* d_ple_mapped_{nullptr};
   void* h_step_pinned_{nullptr};
 #endif
 
-  // Host staging buffer for prefill PLE mmap gather
+  // Host staging buffer for prefill PLE mmap gather & Bank-2 SystemOne exact logit readout
   std::vector<std::uint8_t> h_ple_gather_;
+  std::vector<std::uint16_t> h_score_logits_bf16_;
 };
 
 }  // namespace glitter::sparkqwen

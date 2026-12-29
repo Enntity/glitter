@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -47,7 +49,8 @@ struct EncodeSegment {
                                                  std::string_view fallback = "low");
 
 /// Render OpenAI messages + optional tool JSON strings into exact Qwen4 `EncodeSegment`s
-/// matching `encoding_qwen4.py::Qwen4ChatEncoder.encode()`.
+/// matching `encoding_qwen4.py::Qwen4ChatEncoder.encode()`. Without a generation prompt the last
+/// message stays open: more of it is still to come.
 ///
 /// Also records up to two segment-boundary indices in `ckpt_seg_indices` (if non-null):
 ///   - `[0]` = end of system + tools prefix (Slot 0)
@@ -81,13 +84,17 @@ void parse_qwen4_turn(std::string_view raw, bool prefilled_think_open,
 class Qwen4ToolChoiceState {
  public:
   Qwen4ToolChoiceState(inkling::ToolChoiceMode mode, std::string_view forced_tool_name,
-                       const Qwen4Tokenizer& tok, bool start_in_thinking, bool skip_thinking);
+                       const Qwen4Tokenizer& tok, bool start_in_thinking, bool skip_thinking,
+                       bool tool_first = false, std::string_view opens_with = {},
+                       const std::map<std::string, std::string, std::less<>>& first_arguments = {});
 
   [[nodiscard]] inkling::ToolChoiceMode mode() const noexcept { return mode_; }
   [[nodiscard]] bool saw_tool_invoke() const noexcept { return saw_tool_invoke_; }
 
   void on_thinking_closed() noexcept;
   [[nodiscard]] bool next_forced_token(std::uint32_t& out_id) noexcept;
+  /// Follows a call as it is written, forced or not, to begin its first argument.
+  void picked(std::uint32_t id);
   void filter_candidates(std::vector<std::pair<float, std::uint32_t>>& topk,
                          bool in_thinking) const;
   [[nodiscard]] std::uint32_t step_suppress_token(bool in_thinking) const noexcept;
@@ -108,6 +115,10 @@ class Qwen4ToolChoiceState {
   State state_{State::Init};
   std::vector<std::uint32_t> force_seq_;
   std::size_t force_pos_{0};
+  const Qwen4Tokenizer* tok_;
+  std::map<std::string, std::string, std::less<>> first_arguments_;  // by tool: the one that has to be written first
+  std::optional<std::string> calling_;  // a call up to the name of its tool
+  std::optional<std::uint32_t> opening_;  // in place of whatever else the first word would have been
 };
 
 /// Real-time token-by-token OpenAI SSE streamer for Qwen4 (`<think>...</think>`, visible content,
@@ -149,6 +160,7 @@ class Qwen4SseStreamer {
   std::string model_id_;
   bool sent_role_{false};
   bool in_thinking_{false};
+  bool saying_{false};
   bool in_tool_call_{false};
   int tool_idx_{-1};
   ToolStreamState tool_state_{ToolStreamState::None};

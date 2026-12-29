@@ -489,6 +489,7 @@ bool Ltx25TextEncoderSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt
 void Ltx25TextEncoderSlot::unload(SparkleRuntime& /*rt*/) noexcept {
   close_embed_mmap();
   enc_glit_.close();
+  weights_.release();
 #if GLITTER_HAS_CUDA
   kernels::ltx25_enc::release_cublas_workspace();
 #endif
@@ -587,16 +588,17 @@ bool Ltx25TextEncoderSlot::encode_prompt(std::string_view text, std::vector<std:
     if (!ch.valid()) chunks_ok = false;
     max_chunk_bytes = std::max(max_chunk_bytes, ch.bytes());
   }
+  const bool resident = keep_ && keep_weights();
   const bool use_chunked =
-      chunks_ok && max_chunk_bytes > 0 && max_chunk_bytes < (enc_glit_.payload_bytes() * 3u) / 4u;
+      !resident && chunks_ok && max_chunk_bytes > 0 && max_chunk_bytes < (enc_glit_.payload_bytes() * 3u) / 4u;
   const std::size_t slab_bytes = use_chunked ? max_chunk_bytes : enc_glit_.payload_bytes();
 
   MemorySlab w_slab;
-  if (!w_slab.allocate(slab_bytes, MemKind::Device)) {
+  if (!resident && !w_slab.allocate(slab_bytes, MemKind::Device)) {
     if (err_out) *err_out = "ltx25_enc failed to allocate weight slab";
     return false;
   }
-  const std::byte* wbase = w_slab.data();
+  const std::byte* wbase = resident ? weights_.data() : w_slab.data();
   std::size_t active_rel_base = 0;
   std::size_t active_rel_end = 0;
   auto load_chunk = [&](std::size_t rel_lo, std::size_t rel_hi, bool need_sync,
@@ -626,7 +628,9 @@ bool Ltx25TextEncoderSlot::encode_prompt(std::string_view text, std::vector<std:
     return true;
   };
 
-  if (use_chunked) {
+  if (resident) {
+    active_rel_end = enc_glit_.payload_bytes();
+  } else if (use_chunked) {
     if (!load_chunk(gemma_chunks[0].lo, gemma_chunks[0].hi, /*need_sync=*/false)) return false;
   } else {
     if (!load_chunk(0, enc_glit_.payload_bytes(), /*need_sync=*/false)) return false;
@@ -1028,6 +1032,23 @@ bool Ltx25TextEncoderSlot::encode_prompt(std::string_view text, std::vector<std:
 #endif
 }
 
+/// Streaming the weights takes most of a prompt's two seconds. Keeps them, if that leaves room.
+bool Ltx25TextEncoderSlot::keep_weights() {
+  if (weights_.data()) return true;
+  if (!cuda_ref_ || !cuda_ref_->ready()) return false;
+  // What a laptop's driver reports as free is gigabytes off. Only an allocation tells.
+  MemorySlab all, room;
+  if (!all.allocate(enc_glit_.payload_bytes(), MemKind::Device) ||
+      !room.allocate(std::size_t{1} << 30, MemKind::Device)) {
+    return false;
+  }
+  room.release();
+  ScopedGpuIoSuspend io_guard(gpu_yield_);  // a call goes on meanwhile; other media waits
+  if (!enc_glit_.load_payload_into(all.data(), true, nullptr)) return false;
+  weights_ = std::move(all);
+  return true;
+}
+
 bool Ltx25TextEncoderSlot::command(std::string_view cmd, std::string_view json_args,
                                    std::string* json_out, std::vector<std::byte>* /*bin_out*/,
                                    std::string* err_out) {
@@ -1042,6 +1063,18 @@ bool Ltx25TextEncoderSlot::command(std::string_view cmd, std::string_view json_a
          << ",\"last_conn_ms\":" << last_timings_.conn_ms << "}";
       *json_out = ss.str();
     }
+    return true;
+  }
+
+  if (cmd == "warmup") {
+    keep_ = true;  // if not now, then at the first prompt that finds the room
+    const bool kept = keep_weights();
+    if (!kept && err_out) *err_out = "too little memory free to keep its weights yet: prompts stream them";
+    return kept;
+  }
+
+  if (cmd == "give_way") {
+    weights_.release();
     return true;
   }
 

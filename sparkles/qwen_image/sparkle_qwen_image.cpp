@@ -6,11 +6,13 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "glitter/sparkle.hpp"
+#include "glitter/same_size.hpp"
 
 namespace glitter {
 
@@ -128,8 +130,10 @@ bool probe_qwen_image(const SparklePack& pack, SparkleFootprint* out, std::strin
   const std::string enc_p = pack.asset("encoder_glit");
   std::size_t enc_b = 0;
   if (!enc_p.empty() && enc_f.open(enc_p, err_out)) enc_b = enc_f.payload_bytes();
-  out->weight_bytes = dit_f.payload_bytes() + enc_b;
-  out->private_state_bytes = 1536ull * 1024ull * 1024ull;
+  // This slot owns two device slabs. Reserving them again in the shared
+  // weight arena wastes ~13 GiB before the first live image request.
+  out->weight_bytes = 0;
+  out->private_state_bytes = dit_f.payload_bytes() + enc_b + 1536ull * 1024ull * 1024ull;
   out->scratch_bytes = 16ull * 1024ull * 1024ull;
   out->kv_bytes_min = 0;
   out->kv_bytes_ideal = 0;
@@ -200,11 +204,30 @@ bool QwenImage21ModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt
       return false;
     }
     resident_bytes_ = resident_enc_slab_.size_bytes() + resident_dit_slab_.size_bytes();
+    // Keep the codec plans with the resident model. Loading and tearing
+    // down a plan during a call can also resize FlashHead's TRT workspace.
+    if (!resident_vae_dec_.load(vae_dec_plan_path_, err_out) ||
+        (!vae_enc_plan_path_.empty() && !resident_vae_enc_.load(vae_enc_plan_path_, err_out))) {
+      unload(rt);
+      return false;
+    }
+    // Enough to change a picture of 1024 x 1024, and what it takes in pieces.
+    constexpr int kSide = 64, kWords = 256;
+    if (!work_.at_least(dit_work_bytes(kSide * kSide, 2 * kSide * kSide + kWords, kWords), MemKind::Device) ||
+        !side_.at_least(32ull << 20, MemKind::Device)) {
+      if (err_out) *err_out = "qwen_image failed to allocate its workspace";
+      unload(rt);
+      return false;
+    }
   }
   return true;
 }
 
 void QwenImage21ModelSlot::unload(SparkleRuntime&) noexcept {
+  work_.release();
+  side_.release();
+  resident_vae_enc_.release();
+  resident_vae_dec_.release();
   resident_enc_slab_.release();
   resident_dit_slab_.release();
 #if GLITTER_HAS_CUDA
@@ -260,7 +283,7 @@ bool QwenImage21ModelSlot::command(std::string_view cmd, std::string_view json_a
     }
 
     std::string size_str, output_path, response_format = "b64_json";
-    int seed_i = 42;
+    int seed = 0;
     int ref_res = 0;
     bool keep_alpha = false;
     (void)json::get_string(json_args, "size", size_str);
@@ -270,9 +293,15 @@ bool QwenImage21ModelSlot::command(std::string_view cmd, std::string_view json_a
     (void)json::get_int(json_args, "height", req.height);
     (void)json::get_int(json_args, "resolution", ref_res);
     (void)json::get_int(json_args, "steps", req.steps);
-    (void)json::get_int(json_args, "seed", seed_i);
+    (void)json::get_int(json_args, "seed", seed);
     (void)json::get_bool(json_args, "rgba", keep_alpha);
-    req.seed = static_cast<std::uint64_t>(seed_i);
+    // A new seed for every picture unless one is asked for. An edit that starts from the noise its
+    // picture was made of hardly changes anything, and comes out harsh and speckled.
+    if (seed <= 0) {
+      std::random_device any;
+      seed = std::uniform_int_distribution<int>(1)(any);
+    }
+    req.seed = static_cast<std::uint64_t>(seed);
     req.ref_resolution = ref_res;
 
     if (const std::size_t x = size_str.find('x'); x != std::string::npos) {
@@ -305,7 +334,8 @@ bool QwenImage21ModelSlot::command(std::string_view cmd, std::string_view json_a
 
     std::vector<std::string> b64_imgs;
     std::string single_b64;
-    if (json::get_string(json_args, "image_b64", single_b64) && !single_b64.empty()) {
+    if ((json::get_string(json_args, "image_b64", single_b64) && !single_b64.empty()) ||
+        (json::get_string(json_args, "image", single_b64) && !single_b64.empty())) {
       b64_imgs.push_back(single_b64);
     }
     parse_json_string_array(json_args, "images_b64", b64_imgs);
@@ -321,10 +351,36 @@ bool QwenImage21ModelSlot::command(std::string_view cmd, std::string_view json_a
       req.ref_h.push_back(rh);
     }
 
+    if (cmd == "edit" && req.ref_rgba.empty()) {
+      if (err_out) *err_out = "An edit needs a picture to start from.";
+      return false;
+    }
+
     std::vector<std::uint8_t> out_rgba;
     int out_w = 0, out_h = 0;
     QwenImage21Timings tm{};
     if (!run(req, out_rgba, out_w, out_h, &tm, err_out)) return false;
+
+    // Asked for the "same_face", an edit keeps the face as large as in the picture it started from, and in the
+    // same place: a painter steps back to show a place or a dress, and a face that small cannot be animated.
+    bool to_face = false;
+    if (json::get_bool(json_args, "same_face", to_face) && to_face && cmd == "edit") {
+      const auto home = req.ref_rgba[0];
+      const int home_w = req.ref_w[0], home_h = req.ref_h[0];
+      for (int cuts = 0; cuts < 2; ++cuts) {  // one so small that the first cut is not enough gets there with the second
+        const Part part = same_face(home.data(), home_w, home_h, out_rgba.data(), out_w, out_h, 4);
+        if (part.size == 1) break;
+        out_rgba = enlarged(out_rgba.data(), out_w, out_h, 4, part);
+        if (part.size >= .75) break;
+        // Enlarged further than that it is soft, so it is painted once more as it is now.
+        req.prompt = "The same picture, in perfect focus: every detail of the face, the hair and the clothes crisp. "
+                     "Nothing else changes.";
+        req.ref_rgba = {std::move(out_rgba)};
+        req.ref_w = {out_w};
+        req.ref_h = {out_h};
+        if (!run(req, out_rgba, out_w, out_h, &tm, err_out)) return false;
+      }
+    }
 
     std::vector<std::uint8_t> png;
     if (!encode_png_rgba(out_rgba.data(), out_w, out_h, !keep_alpha, png, err_out)) {
@@ -367,7 +423,20 @@ bool QwenImage21ModelSlot::command(std::string_view cmd, std::string_view json_a
       first = false;
     }
     if (!first) ss << ",";
-    ss << "\"width\":" << out_w << ",\"height\":" << out_h << "}]"
+    ss << "\"width\":" << out_w << ",\"height\":" << out_h << "}";
+    // Asked for the "same_size", an edit has a second picture when it shows its figure smaller than the
+    // one it started from: the part where it is as large, and in the same place.
+    bool to_size = false;
+    if (json::get_bool(json_args, "same_size", to_size) && to_size && cmd == "edit") {
+      const Part part = same_size(req.ref_rgba[0].data(), req.ref_w[0], req.ref_h[0], out_rgba.data(), out_w, out_h, 4);
+      if (part.size < 1) {
+        const auto near = enlarged(out_rgba.data(), out_w, out_h, 4, part);
+        if (!encode_png_rgba(near.data(), out_w, out_h, !keep_alpha, png, err_out)) return false;
+        ss << ",{\"b64_json\":\"" << base64_encode(png.data(), png.size()) << "\",\"width\":" << out_w
+           << ",\"height\":" << out_h << "}";
+      }
+    }
+    ss << "],\"seed\":" << seed
        << ",\"timings\":{\"total_ms\":" << tm.total_ms
        << ",\"stage1_load_ms\":" << tm.stage1_load_ms
        << ",\"stage1_vit_ms\":" << tm.stage1_vit_ms

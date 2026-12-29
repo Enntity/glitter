@@ -21,6 +21,8 @@ inline constexpr int kVideoH = 512;
 inline constexpr int kChunkFrames = 24;
 inline constexpr int kRgbChunkBytes = kChunkFrames * kVideoW * kVideoH * 3;
 
+std::array<float, 6> compute_rgb_lab_stats(const std::uint8_t* rgb, std::size_t num_pixels);
+
 struct WanderClipMeta {
   std::string id;
   std::string mood;
@@ -78,6 +80,9 @@ class WanderBank {
   /// Pure unblended mood reference anchor `[128, 5, 16, 16]` BF16.
   [[nodiscard]] std::vector<std::uint16_t> pure_anchor(const std::string& mood) const;
 
+  /// The look to speak with in a mood: `face.<mood>`, or the portrait for a pack without one.
+  [[nodiscard]] std::vector<std::uint16_t> speaking_face(const std::string& mood) const;
+
   /// Precomputed CIE Lab `[mean_L, mean_a, mean_b, std_L, std_a, std_b]` of `color.<mood>`.
   [[nodiscard]] bool color_lab(const std::string& mood, float out_lab[6]) const;
 
@@ -97,6 +102,9 @@ class WanderBank {
   [[nodiscard]] std::string clip_anchor_mood(const std::string& id) const;
   [[nodiscard]] std::string base_idle_anchor_for_mood(const std::string& sticky_mood) const;
   [[nodiscard]] const LatentClip* clip(const std::string& id) const;
+  /// Whether an avatar at rest on `was` can go on from this bank unnoticed: the portraits and every
+  /// clip it rests on are the same. Its gestures may differ.
+  [[nodiscard]] bool rests_like(const WanderBank& was) const;
   [[nodiscard]] std::vector<std::string> available_moods() const;
   [[nodiscard]] std::vector<std::string> gesture_clips() const;
 
@@ -108,6 +116,7 @@ class WanderBank {
   std::vector<WanderClipMeta> metas_;
   std::unordered_map<std::string, std::vector<std::string>> idle_mood_families_;
   std::unordered_map<std::string, LatentClip> anchors_;
+  std::unordered_map<std::string, LatentClip> faces_;
   std::unordered_map<std::string, std::array<float, 6>> color_labs_;
   std::unordered_map<std::string, const std::uint8_t*> color_rgbs_;
   std::unordered_map<std::string, LatentClip> clips_;

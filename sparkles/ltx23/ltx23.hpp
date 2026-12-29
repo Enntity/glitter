@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -49,6 +50,7 @@ struct Ltx23Config {
   int audio_n_mels{64};
   int audio_ds{4};
 
+  bool is_mxfp8{false};
   bool is_nvfp4{true};
   bool is_ltx25{false};
   std::string model_version{"2.3.0"};
@@ -76,6 +78,7 @@ struct Ltx23RunConfig {
   // ONLY on early structural steps (`1..2`, `bias=-1.2`) so identity/cheeks/lighting stay locked
   // across 10+ seconds while fine detail steps (`3..4`) stay 100% free for wide-open lip-sync!
   bool ref_guide_neg1{false};
+  int guides{1};  // stills that can lead a pass: with two it goes through the first and comes home to the second
   bool ref_kv_sink{true};
   float ref_kv_t_pos{0.02f};
   float ref_kv_log2_bias{-0.8f};
@@ -91,6 +94,12 @@ struct Ltx23RunConfig {
   float ancestral_s_noise{1.0f};
   // SM121 FP8 FlashAttention-2 (faster, brighter exposure stability on cool scenes, +0.43..+0.57 lip-sync!)
   bool use_fp8_attn{true};
+  // Above 0: the full, not distilled, model films in this many steps. Each runs the prompt and then the
+  // negative prompt, and goes `guidance` times as far as from the second to the first.
+  int guided_steps{0};
+  float guidance{3.0f};
+  int negative_steps{0};  // only the first so many steps run the negative prompt too; 0 is all of them
+  int finish_steps{0};    // the distilled model takes the film over for its own last so many steps
 };
 
 struct Ltx23ChunkTimings {
@@ -103,10 +112,103 @@ struct Ltx23ChunkTimings {
   double total_ms{0.0};
   int new_frames{0};
   int steps_used{4};
+  bool new_shot{false};  // these pictures do not go on from the ones before
+};
+
+#if GLITTER_HAS_CUDA
+/// Optional offline video adapter. The server never installs one. The runner
+/// owns the adapter for the entire lifetime of the captured graphs.
+struct MotionGuide {
+  int prefix{0}; // Four guide planes fit in one target plane.
+  virtual ~MotionGuide() = default;
+  virtual void bind(const std::string& name, const void* weight, int k, int n) = 0;
+  virtual bool apply(const std::uint8_t* x, const std::uint8_t* scales, const void* weight,
+                     void* y, int m, int k, int n, cudaStream_t stream) = 0;
+};
+#endif
+
+/// One transformer's weights, all of them inside the WeightArena.
+struct Ltx23DitWeights {
+  struct Bf16Lin {
+    const void* w{nullptr};
+    const void* b{nullptr};
+    int n{0};
+    int k{0};
+  };
+
+  struct QuantLin {
+    const void* w{nullptr};
+    const std::uint8_t* sfb{nullptr};
+    const void* b{nullptr};
+    float s2{1.0f};
+    int n{0};
+    int k{0};
+    bool is_nvfp4{false};
+    bool is_mxfp8{false};
+  };
+
+  struct AdaLnWeights {
+    Bf16Lin l1;
+    Bf16Lin l2;
+    Bf16Lin lin;
+  };
+
+  struct AttnWeights {
+    QuantLin qkv;  // Used for attn1 & audio_attn1 (fused QKV)
+    QuantLin q;    // Used for attn2, a2v, audio_attn2, v2a
+    QuantLin k;
+    QuantLin v;
+    QuantLin o;
+    const void* qn{nullptr};
+    const void* kn{nullptr};
+    Bf16Lin g;     // Per-head gate logits [32, query_dim] BF16
+    QuantLin g_q;  // Load-time 2-level NVFP4 quantized gate logits (reuses act_fp4_ws_, zero norm_v!)
+  };
+
+  struct BlockWeights {
+    const void* v_sst{nullptr};    // [9, 4096]
+    const void* v_psst{nullptr};   // [2, 4096]
+    const void* v_avsst{nullptr};  // [5, 4096]
+    const void* a_sst{nullptr};    // [9, 2048]
+    const void* a_psst{nullptr};   // [2, 2048]
+    const void* a_avsst{nullptr};  // [5, 2048]
+
+    AttnWeights v1;
+    AttnWeights v2;
+    QuantLin vff0;
+    QuantLin vff2;
+    AttnWeights a2v;
+
+    AttnWeights a1;
+    AttnWeights a2;
+    AttnWeights v2a;
+    QuantLin aff0;
+    QuantLin aff2;
+  };
+
+  // Top-level DiT weights (points inside WeightArena)
+  Bf16Lin v_patch_{};
+  Bf16Lin v_proj_out_{};
+  const void* v_out_sst_{nullptr};
+  const void* v_keyframe_emb_{nullptr};  // Optional LTX-2.5 [4096] BF16 keyframes_abs_pos_embedding
+  Bf16Lin a_patch_{};
+  Bf16Lin a_proj_out_{};
+  const void* a_out_sst_{nullptr};
+
+  AdaLnWeights v_adaln_{};
+  AdaLnWeights v_p_adaln_{};
+  AdaLnWeights v_cass_adaln_{};
+  AdaLnWeights v_cag_adaln_{};
+  AdaLnWeights a_adaln_{};
+  AdaLnWeights a_p_adaln_{};
+  AdaLnWeights a_cass_adaln_{};
+  AdaLnWeights a_cag_adaln_{};
+
+  std::vector<BlockWeights> blocks_;
 };
 
 /// Native SM121 C++/CUDA Sparkle for LTX-2.3 22B AV-DiT (Full 48-block NVFP4 + TRT VAEs).
-class Ltx23ModelSlot final : public ModelSlot {
+class Ltx23ModelSlot final : public ModelSlot, private Ltx23DitWeights {
  public:
   Ltx23ModelSlot(ModelId id, std::string name);
   ~Ltx23ModelSlot() override = default;
@@ -131,6 +233,10 @@ class Ltx23ModelSlot final : public ModelSlot {
                           const std::string& audio_enc_plan, WeightArena& arena,
                           const CudaContext& cuda, std::string* err_out = nullptr,
                           bool init_default_prompt = true);
+  /// Keep the distilled model beside the full one. Call before `load`.
+  [[nodiscard]] bool load_finisher(const std::string& glit_path, WeightArena& arena,
+                                   const CudaContext& cuda, std::string* err_out);
+  [[nodiscard]] bool has_finisher() const noexcept { return !finisher_.blocks_.empty(); }
 
   /// Configure resolution/chunk/steps & rebuild workspace/RoPE/precomputed AdaLN/prompt K/V.
   [[nodiscard]] bool configure(const Ltx23RunConfig& rcfg, const CudaContext& cuda,
@@ -185,7 +291,7 @@ class Ltx23ModelSlot final : public ModelSlot {
                                   const float* pcm_lookback_right = nullptr,
                                   std::size_t lookback_samples = 0, bool use_ref = true,
                                   int steps_override = 0, int bookend_end_frame = -1,
-                                  int carry_end_lat = -1);
+                                  int carry_end_lat = -1, int home_frame = -1);
 
   /// Fast Bank-1 CUDA graph warmup + capture (DiT slices only, zero VAE decode, preserves
   /// `v_carry_seq_` and drift anchor, yields between 8-layer slices to FlashHead / FG LLM).
@@ -200,6 +306,11 @@ class Ltx23ModelSlot final : public ModelSlot {
 
   /// Pure CPU helpers (unit-testable even when GLITTER_HAS_CUDA=0!).
   static std::vector<float> default_sigmas(int num_steps);
+  /// The full model's schedule: `steps` + 1 values, that stay high for longer the more video tokens there are.
+  static std::vector<float> guided_sigmas(int steps, int tokens);
+  /// The same, but the distilled model's last `finish` steps take over as soon as they can.
+  /// `guided` is how many steps come before those.
+  static std::vector<float> guided_sigmas(int steps, int tokens, int finish, int& guided);
   static int decide_adaptive_steps(int current_steps, int max_steps, int min_steps,
                                    bool adaptive_enabled, int buffered_frames, double ema_chunk_ms,
                                    double chunk_budget_ms, int& high_runway_streak,
@@ -211,7 +322,7 @@ class Ltx23ModelSlot final : public ModelSlot {
                                       std::vector<float>& out_tm, int& out_t_mel);
   static void build_video_split_rope_cs(int t_lat, int h_lat, int w_lat, float fps, int dim,
                                         float theta, const int max_pos[3],
-                                        std::vector<float>& out_cs_f2);
+                                        std::vector<float>& out_cs_f2, float spatial_step = 32.0f);
   static void build_video_frame_split_rope_cs(float t_sec, int h_lat, int w_lat, int dim,
                                               float theta, const int max_pos[3],
                                               std::vector<float>& out_cs_f2);
@@ -225,9 +336,8 @@ class Ltx23ModelSlot final : public ModelSlot {
                                         std::size_t frame_bytes, int decay_frames = 3);
   static void resize_center_crop_rgb24(const std::uint8_t* rgb_in, int w, int h, int dst_w,
                                        int dst_h, std::vector<std::uint8_t>& rgb_out);
-  static bool preprocess_rgb24_crf(const std::uint8_t* rgb_in, int w, int h, int crf,
-                                   std::vector<std::uint8_t>& rgb_out, int dst_w = 0,
-                                   int dst_h = 0);
+  bool preprocess_rgb24_crf(const std::uint8_t* rgb_in, int w, int h, int crf,
+                            std::vector<std::uint8_t>& rgb_out, int dst_w = 0, int dst_h = 0) const;
   static void compute_latent_channel_stats_f32(const float* seq_tc, int n_tokens, int channels,
                                                float* mu_out, float* std_out);
   static void anchor_carry_latent_f32(float* carry_fhwc, const float* anchor_mu,
@@ -243,65 +353,18 @@ class Ltx23ModelSlot final : public ModelSlot {
   [[nodiscard]] const GpuYieldHook* gpu_yield_hook() const noexcept { return gpu_yield_; }
 
  private:
+#if GLITTER_HAS_CUDA
+  friend class GuidedRenderer;
+  MotionGuide* motion_guide_{nullptr};
+#endif
   /// Yield the GPU between offline ~33 ms slices when Hard-RT speech/video is waiting and LTX
   /// itself is not mid-chunk in live streaming mode. Zero-cost (~2 ns) when uncontended.
-  void maybe_yield_rt() const noexcept;
-  struct Bf16Lin {
-    const void* w{nullptr};
-    const void* b{nullptr};
-    int n{0};
-    int k{0};
-  };
-
-  struct QuantLin {
-    const void* w{nullptr};
-    const std::uint8_t* sfb{nullptr};
-    const void* b{nullptr};
-    float s2{1.0f};
-    int n{0};
-    int k{0};
-    bool is_nvfp4{false};
-  };
-
-  struct AdaLnWeights {
-    Bf16Lin l1;
-    Bf16Lin l2;
-    Bf16Lin lin;
-  };
-
-  struct AttnWeights {
-    QuantLin qkv;  // Used for attn1 & audio_attn1 (fused QKV)
-    QuantLin q;    // Used for attn2, a2v, audio_attn2, v2a
-    QuantLin k;
-    QuantLin v;
-    QuantLin o;
-    const void* qn{nullptr};
-    const void* kn{nullptr};
-    Bf16Lin g;     // Per-head gate logits [32, query_dim] BF16
-    QuantLin g_q;  // Load-time 2-level NVFP4 quantized gate logits (reuses act_fp4_ws_, zero norm_v!)
-  };
-
-  struct BlockWeights {
-    const void* v_sst{nullptr};    // [9, 4096]
-    const void* v_psst{nullptr};   // [2, 4096]
-    const void* v_avsst{nullptr};  // [5, 4096]
-    const void* a_sst{nullptr};    // [9, 2048]
-    const void* a_psst{nullptr};   // [2, 2048]
-    const void* a_avsst{nullptr};  // [5, 2048]
-
-    AttnWeights v1;
-    AttnWeights v2;
-    QuantLin vff0;
-    QuantLin vff2;
-    AttnWeights a2v;
-
-    AttnWeights a1;
-    AttnWeights a2;
-    AttnWeights v2a;
-    QuantLin aff0;
-    QuantLin aff2;
-  };
-
+  /// False when the film is not wanted any more.
+  bool maybe_yield_rt() const noexcept;
+#if GLITTER_HAS_CUDA
+  /// The same after `queued` work, which cannot be given away: that is waited for before looking.
+  bool maybe_yield_rt(cudaStream_t queued) const noexcept;
+#endif
   struct PromptEntry {
     std::vector<std::uint16_t> v_ctx;  // populated only for in-memory register_prompt()
     std::vector<std::uint16_t> a_ctx;
@@ -349,7 +412,14 @@ class Ltx23ModelSlot final : public ModelSlot {
                               const void* act_bf16_fallback, const QuantLin& l, void* out_bf16,
                               int m, cudaStream_t stream, const void* bias_opt = nullptr);
   bool precompute_schedule_adaln(cudaStream_t stream);
-  bool precompute_prompt_kv(cudaStream_t stream);
+  bool precompute_step_adaln(int slot, float sigma, cudaStream_t stream);
+  /// For every step, or for one. The audio side is the same for all of them.
+  bool precompute_prompt_kv(cudaStream_t stream, int only_step = -1);
+  /// Keeps the active prompt as the one that guided steps go away from.
+  bool hold_negative_prompt(cudaStream_t stream, std::string* err_out);
+  /// The same for a prompt that was not set yet. The one that was stays set.
+  bool stay_away_from(const std::string& negative, std::string* err_out);
+  bool run_guided_steps(int clean_bank, std::uint64_t seed, cudaStream_t stream, std::string* err_out);
   bool precompute_ref_kv(cudaStream_t stream, bool use_existing_a2v = false);
   bool run_audio_prepass_body(cudaStream_t stream);
   bool run_block_audio_and_v2a(int bi, int step_idx, int m, int eff_n_clean, int eff_k_ts,
@@ -363,17 +433,19 @@ class Ltx23ModelSlot final : public ModelSlot {
                             bool force_capture_kv, bool force_live_v2a, cudaStream_t stream,
                             std::string* err_out = nullptr);
   bool run_dit_step_body(int step_idx, cudaStream_t stream);
-  bool set_guide_rope_frame(int frame_idx, cudaStream_t stream);
+  bool set_guide_rope_frame(int slot, int frame_idx, cudaStream_t stream);
   bool prepare_chunk_gpu(const float* pcm_left, const float* pcm_right, std::size_t pcm_samples,
                          std::uint32_t sample_rate, bool reset_carry_to_ref, std::uint64_t seed,
                          const float* pcm_lookback_left, const float* pcm_lookback_right,
                          std::size_t lookback_samples, bool use_ref, int steps_to_use,
                          double& audio_mel_ms_out, double& audio_vae_ms_out,
                          double& audio_prepass_ms_out, cudaStream_t stream,
-                         std::string* err_out = nullptr, int bookend_end_frame = -1);
+                         std::string* err_out = nullptr, int bookend_end_frame = -1, int home_frame = -1);
   bool finish_chunk_vae_gpu(std::vector<std::uint8_t>& rgb_out, double& vae_dec_ms_out,
                             cudaStream_t stream, std::string* err_out = nullptr);
   void invalidate_graphs() noexcept;
+#else
+  bool stay_away_from(const std::string&, std::string*) { return false; }
 #endif
 
   ModelId id_{kInvalidModelId};
@@ -382,26 +454,6 @@ class Ltx23ModelSlot final : public ModelSlot {
   Ltx23RunConfig rcfg_{};
   std::size_t weight_bytes_{0};
   bool use_cublaslt_nvfp4_{false};
-
-  // Top-level DiT weights (points inside WeightArena)
-  Bf16Lin v_patch_{};
-  Bf16Lin v_proj_out_{};
-  const void* v_out_sst_{nullptr};
-  const void* v_keyframe_emb_{nullptr};  // Optional LTX-2.5 [4096] BF16 keyframes_abs_pos_embedding
-  Bf16Lin a_patch_{};
-  Bf16Lin a_proj_out_{};
-  const void* a_out_sst_{nullptr};
-
-  AdaLnWeights v_adaln_{};
-  AdaLnWeights v_p_adaln_{};
-  AdaLnWeights v_cass_adaln_{};
-  AdaLnWeights v_cag_adaln_{};
-  AdaLnWeights a_adaln_{};
-  AdaLnWeights a_p_adaln_{};
-  AdaLnWeights a_cass_adaln_{};
-  AdaLnWeights a_cag_adaln_{};
-
-  std::vector<BlockWeights> blocks_;
 
   // Host copies of Mel filterbank & Hann window (132 KB)
   std::vector<float> audio_mel_fb_;
@@ -431,7 +483,7 @@ class Ltx23ModelSlot final : public ModelSlot {
   int cur_s_a_{0};
   int cur_n_clean_{0};
   int cur_t_mel_{0};
-  bool cur_has_guide_{false};
+  int cur_guides_{0};
 
   // Contiguous GPU workspace slab (allocated in configure())
   MemorySlab work_slab_;
@@ -480,6 +532,9 @@ class Ltx23ModelSlot final : public ModelSlot {
   float* a_rope1d_cs_{nullptr};           // [S_a, 1024] float2
 
   // Active prompt embeddings on device + precomputed prompt K/V caches!
+  Ltx23DitWeights finisher_;               // the distilled model, for the end of a guided film
+  MemorySlab guided_slab_;                // the negative prompt's two contexts, and one velocity
+  int negative_ctx_len_{0};
   void* v_ctx_dev_{nullptr};              // [S_ctx, 4096] BF16
   void* a_ctx_dev_{nullptr};              // [S_ctx, 2048] BF16
   void* v_prompt_k_cache_{nullptr};       // [num_steps, 48, S_ctx, 4096] BF16
@@ -519,9 +574,9 @@ class Ltx23ModelSlot final : public ModelSlot {
   bool graphs_warmed_[2]{false, false};
   int bank_n_clean_[2]{-1, -1};
   int bank_s_v_[2]{-1, -1};
-  bool bank_has_guide_[2]{false, false};
+  int bank_guides_[2]{0, 0};
   bool bank_has_ref_kv_[2]{false, false};
-  int cur_guide_frame_{-1};
+  std::array<int, 2> cur_guide_frame_{-1, -1};
 #endif
 
   int allocated_max_ctx_{0};
@@ -562,10 +617,15 @@ class Ltx23ModelSlot final : public ModelSlot {
   std::array<float, kMaxSteps + 1> live_sigmas_{};
   bool live_cur_is_idle_gen_{false};
   bool live_cur_is_settle_{false};
+  bool live_hold_{false};  // no painting while the voice needs the GPU
   bool live_world_mode_{false};
   bool non_face_scene_{false};  // True for pure-T2V worlds & external-image I2V (no lip-sync needed!)
   std::string saved_talk_prompt_;
   std::string live_cur_clip_{"speech_live"};
+  static constexpr int kShotBlocks = 3;
+  int shot_blocks_{0};  // painted since the shot began
+  double decode_step_ms_{650.0};  // how long making pictures of a painted block lately took
+  bool live_cur_new_shot_{false};
   Ltx23ChunkTimings live_cur_timings_{};
 
   // Adaptive 4-step <-> 3-step controller
@@ -576,6 +636,14 @@ class Ltx23ModelSlot final : public ModelSlot {
   double ema_chunk_ms_{0.0};
   int high_runway_streak_{0};
   int low_step_streak_{0};
+
+  // The portrait last prepared for the encoder: the size and quality it was made at, its pixels, the result.
+  std::array<int, 5> ref_made_as_{};
+  std::vector<std::uint8_t> ref_made_from_, ref_made_;
+  // Setup and prompt to go back to, while the model stays set up for one film take after another.
+  std::optional<std::pair<Ltx23RunConfig, std::string>> parked_;
+  bool filming_{false};  // a take gives way between its slices: what comes in then finds it as it is
+  void go_back_to(const Ltx23RunConfig& cfg, const std::string& prompt, bool reconfigure);
   std::uint64_t adaptive_degrades_{0};
   std::uint64_t adaptive_recoveries_{0};
 

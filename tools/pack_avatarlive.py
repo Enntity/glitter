@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import struct
 import time
 from pathlib import Path
@@ -205,6 +206,31 @@ def quantize_nvfp4_b16(w_f32: np.ndarray, use_cuda: bool = True) -> tuple[bytes,
     return packed.tobytes(), s_codes.tobytes(), float(tensor_scale)
 
 
+def quantize_mxfp8_b32(w_f32: np.ndarray, use_cuda: bool = True) -> tuple[bytes, bytes]:
+    """E4M3 with one power of two (E8M0) for each 32 values, as `mxfp8_act_quant.cuh` does it on the GPU."""
+    if w_f32.ndim != 2 or w_f32.shape[1] % 32:
+        raise ValueError(f"bad shape {w_f32.shape}")
+    _init_torch_quant(use_cuda)
+    if _TORCH_DEV is False:
+        raise RuntimeError("MXFP8 packs need torch")
+    t = torch.from_numpy(np.ascontiguousarray(w_f32)).to(_TORCH_DEV, dtype=torch.float32).view(w_f32.shape[0], -1, 32)
+    mant, exp = torch.frexp(t.abs().amax(dim=-1) / 448.0)  # ratio = mant * 2^exp, mant in [0.5, 1)
+    e = torch.where(mant == 0.5, exp - 1, exp)  # the power of two at or above the ratio
+    e = torch.where(mant == 0.0, torch.zeros_like(e), e).clamp_(-127, 127)
+    q = torch.ldexp(t, -e.unsqueeze(-1)).clamp_(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    return q.cpu().numpy().tobytes(), (e + 127).to(torch.uint8).cpu().numpy().tobytes()
+
+
+def rotate_rows(w: np.ndarray, group: int) -> np.ndarray:
+    """Turn each `group` columns by ConvRot's regular Hadamard matrix. Doing it twice gives `w` back."""
+    h4 = h = np.array([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=np.float32)
+    while h.shape[0] < group:
+        h = np.kron(h, h4)
+    if h.shape[0] != group:
+        raise ValueError(f"cannot rotate groups of {group}")
+    return (w.reshape(-1, group) @ (h / math.sqrt(group))).reshape(w.shape)
+
+
 class SafetensorsFile:
     def __init__(self, path: Path):
         self.path = path
@@ -231,6 +257,12 @@ class SafetensorsFile:
             return sh, np.frombuffer(raw, dtype=np.float32).reshape(sh).copy()
         if dt == "F16":
             return sh, np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(sh)
+        if dt == "I8" and f"{name}_scale" in self.hdr:
+            how = json.loads(self.raw(f"{name.removesuffix('.weight')}.comfy_quant")[2])
+            if how.get("format") != "int8_tensorwise":
+                raise ValueError(f"unsupported int8 format {how.get('format')} for {name}")
+            w = np.frombuffer(raw, dtype=np.int8).reshape(sh) * self.as_f32(f"{name}_scale")[1]
+            return sh, rotate_rows(w, how.get("convrot_groupsize", 256)) if how.get("convrot") else w
         raise ValueError(f"unsupported dtype {dt} for {name}")
 
     def as_bf16_bytes(self, name: str) -> tuple[tuple[int, ...], bytes]:

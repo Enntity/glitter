@@ -164,6 +164,29 @@ void launch_ple_gate_conv_add(float* hidden_f32, const void* key_bf16, const voi
                               std::uint32_t hc_mult, std::uint32_t conv_k, std::uint32_t dilation,
                               float eps, void* stream);
 
+/// Multi-branch read-only PLE gate + dilated causal conv1d + highway add for packed `/v1/systemone`
+/// branches `[cu_seqlens[b], cu_seqlens[b+1])`. Every branch reads `conv_state_f32` (at `prefix_len`)
+/// without mutating it.
+void launch_ple_gate_conv_add_varlen_readonly(
+    float* hidden_f32, const void* key_bf16, const void* value_bf16,
+    const float* norm_query_w_f32, const float* norm_key_w_f32, const float* norm_conv_w_f32,
+    const void* conv_w_bf16, const float* conv_state_f32, float* scratch_gated_f32,
+    float* scratch_normed_f32, float* scratch_out_f32, const int* d_cu_seqlens,
+    std::uint32_t num_branches, std::uint32_t total_tokens, std::uint32_t hidden_size,
+    std::uint32_t hc_mult, std::uint32_t conv_k, std::uint32_t dilation, float eps, void* stream);
+
+/// Gather `num_rows` arbitrary rows (`d_row_indices[0..num_rows)`) from `[*, row_elems]` into
+/// contiguous `[num_rows, row_elems]` FP32 (used for layer-39 multi-branch crop).
+void launch_gather_rows_f32(const float* src_f32, float* dst_f32,
+                            const std::uint32_t* d_row_indices, std::uint32_t num_rows,
+                            std::uint32_t row_elems, void* stream);
+
+/// Gather `num_rows` arbitrary rows (`d_row_indices[0..num_rows)`) from `[*, row_elems]` BF16 into
+/// contiguous `[num_rows, row_elems]` FP32.
+void launch_gather_rows_bf16_to_f32(const void* src_bf16, float* dst_f32,
+                                    const std::uint32_t* d_row_indices, std::uint32_t num_rows,
+                                    std::uint32_t row_elems, void* stream);
+
 /// Replay `accepted_tokens` rows of `scratch_normed_f32` into `conv_state_f32` after restoring
 /// pre-verify PLE conv state backup (for exact partial-accept DFlash2 rollback).
 void launch_ple_conv_state_advance(float* conv_state_f32, const float* saved_normed_f32,
@@ -363,6 +386,20 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                         float norm_eps, void* stream, std::uint8_t* out_mx_q = nullptr,
                         std::uint8_t* out_mx_sf = nullptr);
 
+/// Multi-branch read-only GDN prefill for packed `/v1/systemone` branches `[cu[b], cu[b+1])`.
+/// Every branch starts from the frozen prefix `(h_state, conv_state)` without mutating either!
+void launch_gdn_prefill_varlen_readonly(
+    const void* h_state, bool h_is_bf16, float* h_f32_tmp, const float* conv_state,
+    const float** d_h_init_ptrs, const float** d_conv_init_ptrs, const int* d_cu_seqlens,
+    std::uint32_t num_branches, std::uint32_t max_branch_len, const void* qkv_in_bf16,
+    void* qkv_conv_bf16, const void* conv_w_bf16, const void* ba_in_bf16, const void* ba_w_bf16,
+    float* ba_raw_f32, const float* a_log_f32, const float* dt_bias_f32, float* gate_f32,
+    float* beta_f32, const void* z_gate_bf16, const void* norm_w_bf16, void* gdn_raw_out_bf16,
+    void* out_bf16, std::uint32_t total_tokens, std::uint32_t num_k_heads,
+    std::uint32_t num_v_heads, std::uint32_t hidden_size, std::uint32_t head_dim,
+    std::uint32_t conv_k, float norm_eps, void* stream, std::uint8_t* out_mx_q = nullptr,
+    std::uint8_t* out_mx_sf = nullptr);
+
 // ── QSA Full Attention (`kernels_qsa.cu`) ─────────────────────────────────────
 
 /// Split interleaved `qg_in`, offset-from-1 RMSNorm `(1 + w)`, partial RoPE (or 3D interleaved
@@ -457,6 +494,19 @@ void launch_qsa_attention_and_gate(
     std::uint32_t block_topk, std::uint32_t kv_block_size, float rope_theta, float rms_eps,
     void* stream, std::uint8_t* out_mx_q = nullptr, std::uint8_t* out_mx_sf = nullptr,
     void* fp8_shadow_scratch = nullptr);
+
+/// Branch-isolated dense causal QSA attention + output sigmoid gate for packed `/v1/systemone`
+/// branches (requires `prefix_len + max_branch_len < 2051`). Query row `r` attends ONLY to
+/// `[0..prefix_len)` and `[prefix_len + row_branch_off[r] .. prefix_len + row_branch_off[r] +
+/// row_local_t[r]]`. When `d_query_rows != nullptr`, computes only `num_queries` selected rows
+/// (e.g. the `B` branch-end rows on layer 39) into contiguous output `[0..num_queries)`.
+void launch_qsa_dense_branch_attention_and_gate(
+    const void* q_bf16, const void* gate_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    void* attn_out_bf16, std::uint32_t prefix_len, const std::uint32_t* d_row_branch_off,
+    const std::uint32_t* d_row_local_t, const std::uint32_t* d_query_rows,
+    std::uint32_t num_queries, std::uint32_t num_q_heads, std::uint32_t num_kv_heads,
+    std::uint32_t head_dim, void* stream, std::uint8_t* out_mx_q = nullptr,
+    std::uint8_t* out_mx_sf = nullptr);
 
 /// CUDA-graph-safe QSA decode/verify attention (`num_tokens = 1..8`) reading `kv_pos = d_step_pos[0]`
 /// and `rope_pos = d_step_pos[1]`, supporting BOTH inert (`!active_qsa`) and active (`active_qsa`).

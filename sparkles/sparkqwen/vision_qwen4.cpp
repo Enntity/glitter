@@ -801,8 +801,8 @@ bool decode_qwen4_image(const std::uint8_t* data, std::size_t len, std::string_v
     return false;
   }
 
-  std::uint32_t w = 0, h = 0;
-  std::vector<std::uint8_t> rgb;
+  auto &w = out.width, &h = out.height;
+  auto& rgb = out.rgb;
   bool ok = false;
   if (actual_fmt == "png") {
     ok = decode_png_rgb(data, len, cfg.max_source_pixels, w, h, rgb, err_out);
@@ -811,23 +811,18 @@ bool decode_qwen4_image(const std::uint8_t* data, std::size_t len, std::string_v
   } else if (actual_fmt == "webp") {
     ok = decode_webp_rgb(data, len, w, h, rgb, err_out);
   }
-  if (!ok) return false;
-
-  std::uint32_t th = 0, tw = 0;
-  if (!vision_smart_resize(w, h, cfg, th, tw, err_out)) return false;
-
   out.format = actual_fmt;
   out.hash64 = fnv1a_64(data, len);
-  out.width = w;
-  out.height = h;
-  out.target_h = th;
-  out.target_w = tw;
-  out.grid_h = th / cfg.patch_size;
-  out.grid_w = tw / cfg.patch_size;
-  out.post_h = out.grid_h / cfg.spatial_merge_size;
-  out.post_w = out.grid_w / cfg.spatial_merge_size;
-  out.merged_pads = out.post_h * out.post_w;
-  out.rgb = std::move(rgb);
+  return ok && fit_qwen4_image(out, cfg, err_out);
+}
+
+bool fit_qwen4_image(DecodedImage& image, const Qwen4VisionConfig& cfg, std::string* err_out) {
+  if (!vision_smart_resize(image.width, image.height, cfg, image.target_h, image.target_w, err_out)) return false;
+  image.grid_h = image.target_h / cfg.patch_size;
+  image.grid_w = image.target_w / cfg.patch_size;
+  image.post_h = image.grid_h / cfg.spatial_merge_size;
+  image.post_w = image.grid_w / cfg.spatial_merge_size;
+  image.merged_pads = image.post_h * image.post_w;
   return true;
 }
 

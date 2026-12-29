@@ -1,5 +1,7 @@
 #include "kernels_ltx23.hpp"
 
+#include "../sparkqwen/kernels/mxfp8_act_quant.cuh"
+
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -9,8 +11,10 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -46,15 +50,19 @@ struct LtxNvfp4Problem {
   }
 
   // epilogue_kind: 0 = BF16 out, 1 = BF16 out + BIAS, 2 = NVFP4 out + GELU_BIAS!
+  // mxfp8: both sides are E4M3 with one power of two for each 32 values, in place of NVFP4.
   bool init(std::uint32_t m, std::uint32_t n, std::uint32_t k, const void* w_sf,
             const void* act_sf, const void* bias_bf16 = nullptr, int epilogue_kind = 0,
-            const void* d_out_sf = nullptr, const float* d_scale_one = nullptr) {
+            const void* d_out_sf = nullptr, const float* d_scale_one = nullptr,
+            bool mxfp8 = false) {
     if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
       return false;
     }
     const cublasOperation_t ta = CUBLAS_OP_T;
     const cublasOperation_t tb = CUBLAS_OP_N;
-    const cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    const cublasLtMatmulMatrixScale_t mode = mxfp8 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0
+                                                   : CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    const cudaDataType_t side = mxfp8 ? CUDA_R_8F_E4M3 : CUDA_R_4F_E2M1;
     if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) !=
             CUBLAS_STATUS_SUCCESS ||
         cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) !=
@@ -100,8 +108,8 @@ struct LtxNvfp4Problem {
         return false;
       }
     }
-    if (cublasLtMatrixLayoutCreate(&la, CUDA_R_4F_E2M1, k, n, k) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&lb, CUDA_R_4F_E2M1, k, m, k) != CUBLAS_STATUS_SUCCESS) {
+    if (cublasLtMatrixLayoutCreate(&la, side, k, n, k) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&lb, side, k, m, k) != CUBLAS_STATUS_SUCCESS) {
       return false;
     }
     if (epilogue_kind == 2) {
@@ -118,6 +126,8 @@ struct LtxNvfp4Problem {
     return true;
   }
 };
+
+constexpr std::uint8_t kLtxMxfp8Key = 0x80;  // beside the epilogue in LtxAlgoKey
 
 struct LtxAlgoKey {
   std::uint32_t m;
@@ -428,6 +438,34 @@ __global__ void __launch_bounds__(256)
   ltx_quant16_pack(v, amax, sf, pk);
   s_swz[ltx_sf_swz(r, kb, k_pad)] = sf;
   reinterpret_cast<uint2*>(q + static_cast<size_t>(r) * (K >> 1))[kb] = pk;
+}
+
+// One thread for 8 values, four in a row for the 32 that share a scale.
+__global__ void __launch_bounds__(256)
+    ltx_quant_fp8_swizzled_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ q,
+                                  uint8_t* __restrict__ s_swz, unsigned int rows, unsigned int K) {
+  const unsigned int per_row = K >> 3;
+  const unsigned int k_pad = ((K >> 5) + 3u) & ~3u;
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool live = idx < static_cast<size_t>(rows) * per_row;
+  uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+  if (live) raw = reinterpret_cast<const uint4*>(x)[idx];
+  const unsigned int w[4] = {raw.x, raw.y, raw.z, raw.w};
+  float v[8];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    v[2 * j] = __uint_as_float(w[j] << 16);
+    v[2 * j + 1] = __uint_as_float(w[j] & 0xFFFF0000u);
+  }
+  uint2 packed;
+  const uint8_t s = mx_quant8_quad(v, packed);
+  if (!live) return;
+  reinterpret_cast<uint2*>(q)[idx] = packed;
+  const unsigned int r = static_cast<unsigned int>(idx / per_row);
+  const unsigned int c = static_cast<unsigned int>(idx % per_row);
+  if ((c & 3u) != 0u) return;
+  s_swz[mx_sf_offset(r, c >> 2, k_pad)] = s;
+  if ((c >> 2) + 1u == (K >> 5)) mx_sf_zero_pad(s_swz, r, K >> 5, k_pad);
 }
 
 // ---------------------------------------------------------------------------
@@ -3098,6 +3136,14 @@ __global__ void euler_rf_step_kernel(__nv_bfloat16* __restrict__ sample,
   sample[idx] = f2b(fmaf(v, dt, s));
 }
 
+__global__ void guide_velocity_kernel(__nv_bfloat16* __restrict__ vel, const __nv_bfloat16* __restrict__ wanted,
+                                      float scale, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float v = b2f(vel[i]);
+  vel[i] = f2b(fmaf(b2f(wanted[i]) - v, scale, v));
+}
+
 // LTX-2.5 Rectified-Flow Ancestral (SDE) Euler step (`EulerAncestralDiffusionStep`):
 //   x0 = sample - sigma * vel
 //   downstep_ratio = 1 + (sigma_next / sigma - 1) * eta
@@ -3364,6 +3410,15 @@ void launch_quant_fp4_swizzled_bf16(const void* act_bf16, std::uint8_t* q_out,
       static_cast<unsigned int>(m), static_cast<unsigned int>(k));
 }
 
+void launch_quant_fp8_swizzled_bf16(const void* x_bf16, std::uint8_t* q_out, std::uint8_t* sf_swz_out,
+                                    int rows, int k, cudaStream_t stream) {
+  const std::size_t total = static_cast<std::size_t>(rows) * (static_cast<std::size_t>(k) >> 3);
+  ltx_quant_fp8_swizzled_kernel<<<static_cast<unsigned int>((total + 255ull) / 256ull), 256, 0,
+                                  stream>>>(static_cast<const __nv_bfloat16*>(x_bf16), q_out,
+                                            sf_swz_out, static_cast<unsigned int>(rows),
+                                            static_cast<unsigned int>(k));
+}
+
 void launch_quant_fp4_weight_2level_bf16(const void* w_bf16, std::uint8_t* q_out,
                                          std::uint8_t* sf_swz_out, float inv_scale2, int n, int k,
                                          cudaStream_t stream) {
@@ -3413,9 +3468,10 @@ void nvfp4_cublaslt_prewarm(const int (*shapes_mnkb)[4], std::size_t n_shapes, c
     max_k = std::max(max_k, shapes_mnkb[i][2]);
   }
   if (max_m <= 0 || max_n <= 0 || max_k <= 0) return;
-  const std::size_t act_b = ltx_align256(static_cast<std::size_t>(max_m) * (max_k >> 1));
+  // A byte for each value, as MXFP8 needs: NVFP4 needs half of it.
+  const std::size_t act_b = ltx_align256(static_cast<std::size_t>(max_m) * max_k);
   const std::size_t asf_b = nvfp4_swizzled_sf_bytes(max_m, max_k);
-  const std::size_t w_b = ltx_align256(static_cast<std::size_t>(max_n) * (max_k >> 1));
+  const std::size_t w_b = ltx_align256(static_cast<std::size_t>(max_n) * max_k);
   const std::size_t wsf_b = nvfp4_swizzled_sf_bytes(max_n, max_k);
   const std::size_t out_b = ltx_align256(static_cast<std::size_t>(max_m) * max_n * 2);
   const std::size_t out_fp4_b = ltx_align256(static_cast<std::size_t>(max_m) * (max_n >> 1));
@@ -3438,13 +3494,14 @@ void nvfp4_cublaslt_prewarm(const int (*shapes_mnkb)[4], std::size_t n_shapes, c
     const std::uint32_t m = static_cast<std::uint32_t>(shapes_mnkb[i][0]);
     const std::uint32_t n = static_cast<std::uint32_t>(shapes_mnkb[i][1]);
     const std::uint32_t k = static_cast<std::uint32_t>(shapes_mnkb[i][2]);
-    const int ep = shapes_mnkb[i][3];
+    const int key_ep = shapes_mnkb[i][3];
+    const int ep = key_ep & ~kLtxMxfp8Key;
     LtxNvfp4Problem p;
     cublasLtMatmulAlgo_t algo{};
     void* d_dst = (ep == 2) ? out_fp4 : out;
     if (p.init(m, n, k, wsf, asf, ep != 0 ? bias : nullptr, ep, ep == 2 ? dsf : nullptr,
-               ep == 2 ? ctx.d_one : nullptr) &&
-        ltx_select_best_algo(ctx, p, LtxAlgoKey{m, n, k, static_cast<std::uint8_t>(ep)}, 1.0f, w,
+               ep == 2 ? ctx.d_one : nullptr, key_ep != ep) &&
+        ltx_select_best_algo(ctx, p, LtxAlgoKey{m, n, k, static_cast<std::uint8_t>(key_ep)}, 1.0f, w,
                              act, out, d_dst, stream, algo)) {
       ++tuned;
     }
@@ -3456,11 +3513,11 @@ void nvfp4_cublaslt_prewarm(const int (*shapes_mnkb)[4], std::size_t n_shapes, c
   }
 }
 
-bool nvfp4_cublaslt_gemm_prequant_bias_tn(const std::uint8_t* act_fp4, const std::uint8_t* act_sf,
-                                          const std::uint8_t* weight_packed,
-                                          const std::uint8_t* weight_sfb_swizzled, float scale2,
-                                          const void* bias_bf16_opt, void* out_bf16, int m, int n,
-                                          int k, cudaStream_t stream) {
+static bool cublaslt_gemm_prequant_tn(const std::uint8_t* act_fp4, const std::uint8_t* act_sf,
+                                      const std::uint8_t* weight_packed,
+                                      const std::uint8_t* weight_sfb_swizzled, float scale2,
+                                      const void* bias_bf16_opt, void* out_bf16, int m, int n,
+                                      int k, bool mxfp8, cudaStream_t stream) {
   auto& ctx = ltx_lt_ctx();
   if (!ctx.ensure_init() || m <= 0 || n <= 0 || k <= 0 || (n % 16) != 0 || (k % 32) != 0) {
     return false;
@@ -3469,10 +3526,12 @@ bool nvfp4_cublaslt_gemm_prequant_bias_tn(const std::uint8_t* act_fp4, const std
   const auto nu = static_cast<std::uint32_t>(n);
   const auto ku = static_cast<std::uint32_t>(k);
   const std::uint8_t ep = (bias_bf16_opt != nullptr) ? 1u : 0u;
+  const auto key_ep = static_cast<std::uint8_t>(mxfp8 ? ep | kLtxMxfp8Key : ep);
   LtxNvfp4Problem p;
-  if (!p.init(mu, nu, ku, weight_sfb_swizzled, act_sf, bias_bf16_opt, ep)) return false;
+  if (!p.init(mu, nu, ku, weight_sfb_swizzled, act_sf, bias_bf16_opt, ep, nullptr, nullptr, mxfp8))
+    return false;
   cublasLtMatmulAlgo_t algo{};
-  if (!ltx_select_best_algo(ctx, p, LtxAlgoKey{mu, nu, ku, ep}, scale2, weight_packed, act_fp4,
+  if (!ltx_select_best_algo(ctx, p, LtxAlgoKey{mu, nu, ku, key_ep}, scale2, weight_packed, act_fp4,
                             out_bf16, out_bf16, stream, algo)) {
     return false;
   }
@@ -3487,6 +3546,88 @@ bool nvfp4_cublaslt_gemm_prequant_bias_tn(const std::uint8_t* act_fp4, const std
     return true;
   }
   return false;
+}
+
+bool nvfp4_cublaslt_gemm_prequant_bias_tn(const std::uint8_t* act_fp4, const std::uint8_t* act_sf,
+                                          const std::uint8_t* weight_packed,
+                                          const std::uint8_t* weight_sfb_swizzled, float scale2,
+                                          const void* bias_bf16_opt, void* out_bf16, int m, int n,
+                                          int k, cudaStream_t stream) {
+  return cublaslt_gemm_prequant_tn(act_fp4, act_sf, weight_packed, weight_sfb_swizzled, scale2,
+                                   bias_bf16_opt, out_bf16, m, n, k, /*mxfp8=*/false, stream);
+}
+
+bool mxfp8_cublaslt_gemm_tn(const void* act_bf16, std::uint8_t* act_fp8_ws, std::uint8_t* act_sf_ws,
+                            const std::uint8_t* weight_fp8, const std::uint8_t* weight_sf_swizzled,
+                            void* out_bf16, int m, int n, int k, cudaStream_t stream) {
+  if (!act_bf16 || !act_fp8_ws || !act_sf_ws || m <= 0 || k <= 0 || (k % 32) != 0) return false;
+  launch_quant_fp8_swizzled_bf16(act_bf16, act_fp8_ws, act_sf_ws, m, k, stream);
+  return cublaslt_gemm_prequant_tn(act_fp8_ws, act_sf_ws, weight_fp8, weight_sf_swizzled, 1.0f,
+                                   nullptr, out_bf16, m, n, k, /*mxfp8=*/true, stream);
+}
+
+float mxfp8_gemm_error() {
+  constexpr int m = 200, n = 256, k = 512;
+  constexpr int cols = k / 32;
+  const std::size_t sf_bytes = nvfp4_swizzled_sf_bytes(n, k / 2);
+  std::vector<std::uint16_t> host(static_cast<std::size_t>(m + n) * k);
+  std::uint32_t seed = 1;
+  for (std::size_t i = 0; i < host.size(); ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    const float v = (static_cast<float>(seed >> 8) / 8388608.0f - 1.0f) * ldexpf(1.0f, (i / 32) % 9);
+    std::uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    host[i] = static_cast<std::uint16_t>(bits >> 16);
+  }
+  // act, weight, its bytes, its scales twice, act bytes, act scales, two results
+  const std::size_t sizes[] = {static_cast<std::size_t>(m) * k * 2, static_cast<std::size_t>(n) * k * 2,
+                               static_cast<std::size_t>(n) * k, sf_bytes, static_cast<std::size_t>(n) * cols,
+                               sf_bytes, static_cast<std::size_t>(m) * k, sf_bytes,
+                               static_cast<std::size_t>(m) * n * 2, static_cast<std::size_t>(m) * n * 2};
+  std::uint8_t* p[10];
+  std::size_t total = 0;
+  for (const std::size_t s : sizes) total += ltx_align256(s);
+  std::uint8_t* buf = nullptr;
+  if (cudaMalloc(&buf, total) != cudaSuccess) return -1.0f;
+  std::size_t at = 0;
+  for (int i = 0; i < 10; ++i) {
+    p[i] = buf + at;
+    at += ltx_align256(sizes[i]);
+  }
+  float err = -1.0f;
+  (void)cudaMemcpy(p[0], host.data(), sizes[0], cudaMemcpyHostToDevice);
+  (void)cudaMemcpy(p[1], host.data() + static_cast<std::size_t>(m) * k, sizes[1], cudaMemcpyHostToDevice);
+  launch_quant_fp8_swizzled_bf16(p[1], p[2], p[3], n, k, nullptr);
+  // As a pack holds them, row by row, and as the loader places them.
+  std::vector<std::uint8_t> placed(sf_bytes), rows(static_cast<std::size_t>(n) * cols);
+  (void)cudaMemcpy(placed.data(), p[3], sf_bytes, cudaMemcpyDeviceToHost);
+  for (int r = 0; r < n; ++r) {
+    for (int c = 0; c < cols; ++c) rows[static_cast<std::size_t>(r) * cols + c] = placed[mx_sf_offset(r, c, cols)];
+  }
+  (void)cudaMemcpy(p[4], rows.data(), rows.size(), cudaMemcpyHostToDevice);
+  launch_swizzle_sf_nvfp4(p[4], p[5], n, k / 2, nullptr);
+  if (gemm_bf16_tn(p[0], p[1], p[8], m, n, k, nullptr) &&
+      mxfp8_cublaslt_gemm_tn(p[0], p[6], p[7], p[2], p[5], p[9], m, n, k, nullptr) &&
+      cudaDeviceSynchronize() == cudaSuccess) {
+    std::vector<std::uint16_t> want(static_cast<std::size_t>(m) * n), got(want.size());
+    (void)cudaMemcpy(want.data(), p[8], sizes[8], cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(got.data(), p[9], sizes[9], cudaMemcpyDeviceToHost);
+    const auto f = [](std::uint16_t h) {
+      const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
+      float v;
+      std::memcpy(&v, &bits, sizeof(v));
+      return v;
+    };
+    double off = 0.0, all = 0.0;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      const double w = f(want[i]), d = f(got[i]) - w;
+      off += d * d;
+      all += w * w;
+    }
+    err = static_cast<float>(std::sqrt(off / all));
+  }
+  cudaFree(buf);
+  return err;
 }
 
 bool nvfp4_cublaslt_gemm_prequant_gelu_bias_fp4out_tn(
@@ -3957,6 +4098,11 @@ void launch_copy_clean_prefix_bf16(const void* clean_seq_bf16, void* latent_seq_
   cudaMemcpyAsync(latent_seq_bf16, clean_seq_bf16,
                   static_cast<std::size_t>(n_tokens) * channels * 2, cudaMemcpyDeviceToDevice,
                   stream);
+}
+
+void launch_guide_velocity_bf16(void* vel_bf16, const void* wanted_bf16, float scale, int n, cudaStream_t stream) {
+  guide_velocity_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+      static_cast<__nv_bfloat16*>(vel_bf16), static_cast<const __nv_bfloat16*>(wanted_bf16), scale, n);
 }
 
 void launch_euler_rf_step_bf16(void* sample_seq_bf16, const void* vel_seq_bf16, float sigma,

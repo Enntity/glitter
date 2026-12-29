@@ -8,10 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "glitter/aside.hpp"
 #include "glitter/cuda_ctx.hpp"
 #include "glitter/format.hpp"
 #include "glitter/model.hpp"
@@ -35,6 +37,12 @@ struct JVal {
       if (k == key) return &v;
     }
     return nullptr;
+  }
+
+  std::string describe() const {
+    if (kind == String) return sval;
+    if (kind == Null) return {};
+    return raw_slice;
   }
 };
 
@@ -230,9 +238,12 @@ class SparkQwenModelSlot final : public ModelSlot {
     const std::string effort = pack.option("default_reasoning_effort", "low");
 
     WeightOwnerScope own(*rt.weights, id_);
-    return engine_.load(pack.weights_path, tok_path, tok_cfg_path, ple_bin_path, ple_mode,
-                        *rt.weights, max_ctx, chunk, effort, err_out, dflash2_path, bg_max_ctx,
-                        aux_max_ctx);
+    if (!engine_.load(pack.weights_path, tok_path, tok_cfg_path, ple_bin_path, ple_mode,
+                      *rt.weights, max_ctx, chunk, effort, err_out, dflash2_path, bg_max_ctx,
+                      aux_max_ctx)) return false;
+    const char* eager = std::getenv("GLITTER_SPARKQWEN_LIVE_GRAPHS");
+    if (!eager || std::string_view(eager) != "0") engine_.prepare_live_graphs(active_stream());
+    return true;
   }
 
   void unload(SparkleRuntime& rt) noexcept override {
@@ -371,6 +382,27 @@ class SparkQwenModelSlot final : public ModelSlot {
       if (json_out) *json_out = std::move(resp);
       return true;
     }
+    if (cmd == "systemone" || cmd == "systemone_interactive") {
+      if (in_flight_.exchange(true, std::memory_order_acq_rel)) {
+        if (err_out) *err_out = "SparkQwen concurrent re-entry rejected";
+        return false;
+      }
+      struct ClearBusy {
+        std::atomic<bool>& flag;
+        ~ClearBusy() { flag.store(false, std::memory_order_release); }
+      } clear_busy{in_flight_};
+      std::string resp;
+      if (!exec_systemone(json_args, cmd == "systemone_interactive", resp, err_out)) return false;
+      if (json_out) *json_out = std::move(resp);
+      return true;
+    }
+    if (cmd == "systemone_aside") {
+      using Outcome = Aside::Outcome;
+      const Outcome outcome =
+          aside_.ask(json_args, json_out, err_out, std::chrono::steady_clock::now() + kAsideWait);
+      if (outcome == Outcome::kUnheard && err_out) *err_out = "unheard";
+      return outcome == Outcome::kAnswered;
+    }
     if (err_out) *err_out = "Unknown SparkQwen command: " + std::string(cmd);
     return false;
   }
@@ -394,6 +426,8 @@ class SparkQwenModelSlot final : public ModelSlot {
     }
 
     sparkqwen::GenerateParams params;
+    const auto* open = root.get("continue_final_message");
+    params.last_message_open = open && open->kind == JVal::Bool && open->bval;
     if (warm_only) {
       params.max_tokens = 0;
     } else if (const auto* v = root.get("max_tokens"); v && v->kind == JVal::Number) {
@@ -429,6 +463,11 @@ class SparkQwenModelSlot final : public ModelSlot {
     }
     if (const auto* v = root.get("repetition_penalty"); v && v->kind == JVal::Number) {
       params.repetition_penalty = static_cast<float>(std::clamp(v->nval, 0.5, 4.0));
+    }
+    if (const auto* v = root.get("opens_with"); v && v->kind == JVal::String) params.opens_with = v->sval;
+    if (const auto* v = root.get("prediction")) {
+      if (v->kind == JVal::Object) v = v->get("content");
+      if (v && v->kind == JVal::String) params.prediction = v->sval;
     }
     if (const auto* v = root.get("opener_repetition_penalty"); v && v->kind == JVal::Number) {
       params.opener_repetition_penalty = static_cast<float>(std::clamp(v->nval, 0.0, 20.0));
@@ -466,6 +505,9 @@ class SparkQwenModelSlot final : public ModelSlot {
       }
     }
 
+    // A client that acts on an argument while the rest is written can have the first one of each tool come first.
+    const auto* ordered = root.get("first_argument_first");
+    const bool in_order = ordered && ordered->kind == JVal::Bool && ordered->bval;
     // Parse OpenAI `tools` into raw per-tool JSON strings matching Qwen4's `<tools>` schema.
     std::vector<std::string> declared_tools;
     if (const auto* v = root.get("tools"); v && v->kind == JVal::Array && !v->arr.empty()) {
@@ -479,9 +521,19 @@ class SparkQwenModelSlot final : public ModelSlot {
         if (!t.raw_slice.empty()) {
           params.tool_schema_jsons.push_back(t.raw_slice);
         }
+        const auto* schema = in_order ? fn->get("parameters") : nullptr;
+        const auto* args = schema ? schema->get("properties") : nullptr;
+        const auto* needed = schema ? schema->get("required") : nullptr;
+        if (args && needed && !args->obj.empty() &&
+            std::ranges::any_of(needed->arr, [&](const JVal& v) { return v.sval == args->obj[0].first; })) {
+          params.first_arguments[nm->sval] = args->obj[0].first;
+        }
       }
     }
 
+    if (const auto* v = root.get("tool_first"); v && v->kind == JVal::Bool) {
+      params.tool_first = v->bval;
+    }
     // Parse OpenAI `tool_choice`.
     if (const auto* tc = root.get("tool_choice")) {
       if (tc->kind == JVal::String) {
@@ -557,6 +609,15 @@ class SparkQwenModelSlot final : public ModelSlot {
       params.on_token = [&streamer, this](std::uint32_t id, std::string_view piece) {
         return streamer.on_token(id, piece, engine_.tokenizer());
       };
+    }
+
+    // A bounded score runs in the aux bank, so any reply that is not written there can answer one midway.
+    std::optional<Aside::Writer> writer;
+    if (!warm_only && params.kv_bank != 2) {
+      params.aside = &aside_;
+      writer.emplace(aside_, [this](std::string_view question, std::string& answer, std::string* err) {
+        return exec_systemone(question, true, answer, err);
+      });
     }
 
     sparkqwen::GenerateResult out;
@@ -712,10 +773,167 @@ class SparkQwenModelSlot final : public ModelSlot {
     return true;
   }
 
+  bool exec_systemone(std::string_view payload, bool interactive, std::string& resp,
+                      std::string* err_out) {
+    JVal root;
+    JParser jp{payload.data(), payload.data() + payload.size()};
+    if (!jp.parse(root) || root.kind != JVal::Object) {
+      if (err_out) *err_out = "sparkqwen systemone: invalid JSON payload";
+      return false;
+    }
+
+    sparkqwen::SystemOneRequest req;
+    req.interactive = interactive;
+    if (const auto* m = root.get("model"); m && m->kind == JVal::String) req.model = m->sval;
+    if (const auto* st = root.get("state")) {
+      req.state_is_empty = (st->kind == JVal::Null);
+      req.state = st->describe();
+    } else {
+      req.state_is_empty = true;
+    }
+    if (const auto* kn = root.get("knowledge"); kn && kn->kind == JVal::String) {
+      req.knowledge = kn->sval;
+    }
+    if (const auto* perm = root.get("permutation_average"); perm && perm->kind == JVal::Bool) {
+      req.permutation_average = perm->bval;
+    }
+    if (const auto* tv = root.get("temperature"); tv && tv->kind == JVal::Number && tv->nval > 0.05) {
+      req.temperature = static_cast<float>(tv->nval);
+    }
+    if (const auto* imgs = root.get("images"); imgs && imgs->kind == JVal::Array) {
+      req.image_urls.reserve(imgs->arr.size());
+      for (const auto& im : imgs->arr) {
+        if (im.kind != JVal::String) {
+          if (err_out) *err_out = "sparkqwen systemone: image must be a data URL string";
+          return false;
+        }
+        req.image_urls.push_back(im.sval);
+      }
+    }
+
+    const auto* qs = root.get("questions");
+    if (!qs || qs->kind != JVal::Object || qs->obj.empty()) {
+      if (err_out) *err_out = "sparkqwen systemone: missing or empty 'questions' object";
+      return false;
+    }
+
+    for (const auto& [qname, qv] : qs->obj) {
+      if (qv.kind != JVal::Object) continue;
+      sparkqwen::SystemOneQuestion q;
+      q.name = qname;
+      if (const auto* tp = qv.get("type"); tp && tp->kind == JVal::String) q.type = tp->sval;
+      if (const auto* ins = qv.get("instructions")) q.instructions = ins->describe();
+      const auto* crit = qv.get("criteria");
+
+      if (q.type == "noul") {
+        std::string f_desc = "No / false";
+        std::string t_desc = "Yes / true";
+        if (crit && crit->kind == JVal::Object) {
+          if (const auto* fv = crit->get("false")) {
+            auto d = fv->describe();
+            if (!d.empty()) f_desc = d;
+          }
+          if (const auto* tv = crit->get("true")) {
+            auto d = tv->describe();
+            if (!d.empty()) t_desc = d;
+          }
+        }
+        q.option_keys = {"false", "true"};
+        q.option_texts = {f_desc, t_desc};
+      } else if (q.type == "score") {
+        if (!crit || crit->kind != JVal::Array || crit->arr.empty()) {
+          if (err_out) *err_out = "score question requires non-empty criteria array: " + qname;
+          return false;
+        }
+        for (const auto& lv : crit->arr) {
+          const std::string text = lv.describe();
+          q.option_keys.push_back(text);
+          q.option_texts.push_back(text);
+          q.score_legend_raw.push_back(text);
+        }
+      } else if (q.type == "choice") {
+        if (!crit || crit->kind != JVal::Object || crit->obj.empty()) {
+          if (err_out) *err_out = "choice question requires non-empty criteria object: " + qname;
+          return false;
+        }
+        for (const auto& [ck, cv] : crit->obj) {
+          q.option_keys.push_back(ck);
+          const std::string desc = cv.describe();
+          q.option_texts.push_back(desc.empty() ? ck : (ck + ": " + desc));
+        }
+      } else {
+        if (err_out) *err_out = "unsupported question type: " + q.type;
+        return false;
+      }
+      req.questions.push_back(std::move(q));
+    }
+
+    if (gpu_yield_) {
+      req.on_quantum_yield = [h = gpu_yield_]() {
+        if (h->fn) h->fn(h->user);
+      };
+    }
+    const CancelHook cancel = current_thread_cancel_hook();
+    if (cancel.is_cancelled) {
+      req.should_cancel = [cancel]() { return cancel.is_cancelled(cancel.user); };
+    }
+
+    sparkqwen::SystemOneResult out;
+    if (!engine_.score_systemone(req, out, active_stream(), err_out)) return false;
+
+    std::ostringstream oss;
+    oss << std::setprecision(6);
+    oss << "{\"model\":\"" << json::escape(out.model)
+        << "\",\"backend\":\"qwen4-bank2\",\"answers\":{";
+    for (std::size_t i = 0; i < out.answers.size(); ++i) {
+      if (i) oss << ",";
+      const auto& a = out.answers[i];
+      oss << "\"" << json::escape(a.name) << "\":{\"type\":\"" << json::escape(a.type) << "\"";
+      if (a.type == "noul") {
+        oss << ",\"noul\":" << a.noul;
+      } else if (a.type == "score") {
+        oss << ",\"score\":" << a.score << ",\"confidence\":" << a.confidence << ",\"legend\":{";
+        for (std::size_t j = 0; j < a.legend.size(); ++j) {
+          if (j) oss << ",";
+          oss << "\"" << json::escape(a.legend[j].first) << "\":\""
+              << json::escape(a.legend[j].second) << "\"";
+        }
+        oss << "},\"probabilities\":{";
+        for (std::size_t j = 0; j < a.probabilities.size(); ++j) {
+          if (j) oss << ",";
+          oss << "\"" << json::escape(a.probabilities[j].first) << "\":" << a.probabilities[j].second;
+        }
+        oss << "}";
+      } else {
+        oss << ",\"choice\":\"" << json::escape(a.choice) << "\",\"confidence\":" << a.confidence
+            << ",\"probabilities\":{";
+        for (std::size_t j = 0; j < a.probabilities.size(); ++j) {
+          if (j) oss << ",";
+          oss << "\"" << json::escape(a.probabilities[j].first) << "\":" << a.probabilities[j].second;
+        }
+        oss << "}";
+      }
+      oss << "}";
+    }
+    oss << "},\"usage\":{\"input_tokens\":" << out.input_tokens
+        << ",\"output_tokens\":0},\"timing\":{\"vision_ms\":" << out.vision_ms
+        << ",\"render_ms\":" << out.render_ms
+        << ",\"engine_ms\":" << out.engine_ms << ",\"answer_ms\":" << out.answer_ms
+        << ",\"total_ms\":" << out.total_ms << "},\"passes\":" << out.passes
+        << ",\"prefix_tokens\":" << out.prefix_tokens
+        << ",\"cached_prefix_tokens\":" << out.cached_prefix_tokens
+        << ",\"pack_tokens\":" << out.pack_tokens << "}";
+    resp = oss.str();
+    return true;
+  }
+
   ModelId id_;
   std::string name_;
   const CudaContext* cuda_ref_{nullptr};
   const GpuYieldHook* gpu_yield_{nullptr};
+  Aside aside_;
+  // Longer than any step of a reply, shorter than anyone would notice.
+  static constexpr std::chrono::milliseconds kAsideWait{100};
   std::atomic<bool> in_flight_{false};
   sparkqwen::SparkQwenEngine engine_;
 };

@@ -11,6 +11,7 @@
 
 #include "glitter/audio_io.hpp"
 #include "glitter/sparkle.hpp"
+#include "glitter/speech_onset.hpp"
 
 namespace glitter {
 
@@ -53,6 +54,10 @@ bool probe_drama3(const SparklePack& pack, SparkleFootprint* out, std::string* e
   out->private_state_bytes =
       (140ull * 1024ull * 1024ull) + static_cast<std::size_t>(max_seq) * 200ull * 1024ull +
       (pack.asset("dac_plan").empty() ? 0ull : 800ull * 1024ull * 1024ull);
+  for (const auto& t : gf.tensors()) {  // the tower's layers, once more in 8 bits
+    if ((t.name.starts_with("ts") || t.name.starts_with("tr")) && t.name.ends_with(".w") && t.dtype == DType::BF16 && t.rank == 2)
+      out->private_state_bytes += q8_bytes(t.shape[0], t.shape[1]);
+  }
   out->scratch_bytes = 16ull * 1024ull * 1024ull;
   // 10 FullAttn layers x 2 sequences (cond + CFG uncond) x max_seq x 1024B/tok (K+V)
   out->kv_bytes_min = 64ull * 1024ull * 1024ull;
@@ -153,6 +158,7 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
       ss << "\"" << json::escape(ents[i]) << "\"";
     }
     ss << "],\"active\":" << (active_ ? "true" : "false")
+       << ",\"causal_preview\":" << (dac_trt_.valid() ? "true" : "false")
        << ",\"graph_captured\":" << (graph_captured() ? "true" : "false")
        << ",\"tower_graph_captured\":" << (tower_graph_captured_ ? "true" : "false")
        << ",\"cfg_gamma\":" << active_cfg_gamma()
@@ -276,25 +282,33 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
         targets.push_back(k);
       }
     }
-    int warmed = 0;
+    // One at a time: somebody may want to speak in between.
+    std::size_t warmed = 0;
+    bool read = false;
     for (const auto& voice_key : targets) {
       std::vector<std::array<std::uint32_t, 11>> prompt;
       std::size_t plen = 0;
       if (!prompt_builder_.build_prompt(voice_key, "Hi.", prompt, err_out, &plen)) return false;
-      set_max_gen_frames(1);
-      set_stop_on_eos(true);
-      if (!begin_utterance(prompt, *cuda_ref_, 1.0f, 0.9f, 42, err_out, static_cast<int>(plen),
-                           nullptr, 1.0f)) {
-        return false;
+      const int len = static_cast<int>(plen);
+      if (!kept_prefix(prompt, len)) {
+        if (std::exchange(read, true)) break;
+        set_max_gen_frames(1);
+        set_stop_on_eos(true);
+        if (!begin_utterance(prompt, *cuda_ref_, 1.0f, 0.9f, 42, err_out, len, nullptr, 1.0f)) return false;
+        if (kv_pool_) reset_utterance(*kv_pool_);
+        pcm_read_cursor_ = 0;
+        if (!kept_prefix(prompt, len)) {
+          if (err_out) *err_out = "no room to keep the beginning of this voice";
+          return false;
+        }
       }
-      if (kv_pool_) reset_utterance(*kv_pool_);
       ++warmed;
     }
-    pcm_read_cursor_ = 0;
     if (json_out) {
       std::ostringstream ss;
       ss << "{\"ok\":true,\"entity\":\"" << json::escape(base_ent)
          << "\",\"warmed\":" << warmed
+         << ",\"more\":" << (warmed < targets.size() ? "true" : "false")
          << ",\"prefix_cache_slots\":" << prefix_cache_slots_valid() << ",\"keys\":[";
       for (std::size_t i = 0; i < targets.size(); ++i) {
         if (i > 0) ss << ",";
@@ -339,10 +353,85 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
   }
 
   if (cmd == "barge_in") {
-    reset_conversation();
+    staged_paused_ = false;
+    bool keep_history = false;
+    (void)json::get_bool(json_args, "keep_history", keep_history);
+    if (!keep_history) {
+      reset_conversation();
+    } else {
+      active_utterance_text_.clear();
+      record_active_turn_ = false;
+    }
     if (kv_pool_) reset_utterance(*kv_pool_);
     pcm_read_cursor_ = 0;
     if (json_out) *json_out = "{\"ok\":true}";
+    return true;
+  }
+
+  if (cmd == "resume_staged") {
+    staged_paused_ = false;
+    if (!active_) {
+      commit_current_turn_to_history();
+    }
+    double buf_ms = 0.0;
+    (void)json::get_number(json_args, "buffered_audio_ms", buf_ms);
+    buffered_audio_ms_ = std::clamp(buf_ms, 0.0, 1200.0);
+    if (json_out) {
+      std::ostringstream ss;
+      ss << "{\"ok\":true,\"active\":" << (active_ ? "true" : "false")
+         << ",\"frames\":" << emitted_frames_.size()
+         << ",\"buffered_audio_ms\":" << buffered_audio_ms_
+         << ",\"pcm_samples\":" << pcm_44k_stream_.size() << "}";
+      *json_out = ss.str();
+    }
+    return true;
+  }
+
+  if (cmd == "step_frames") {
+    if (!cuda_ref_) {
+      if (err_out) *err_out = "Drama3 CUDA not initialized";
+      return false;
+    }
+    int max_f = 2;
+    (void)json::get_int(json_args, "max_frames", max_f);
+    max_f = std::clamp(max_f, 1, 32);
+    int stepped = 0;
+    for (int i = 0; i < max_f && active_; ++i) {
+      std::array<std::uint32_t, 11> frame{};
+      double bb_ms = 0.0, tw_ms = 0.0;
+      bool eof = false;
+      if (!step_frame(*cuda_ref_, stop_on_eos_, frame, &bb_ms, &tw_ms, &eof, err_out)) {
+        return false;
+      }
+      if (!eof) {
+        std::array<std::uint32_t, 10> ac{};
+        for (int cb = 0; cb < 10; ++cb) ac[cb] = frame[1 + cb];
+        dac_pending_.push_back(ac);
+        ++stepped;
+      }
+      const int target_stride = dac_history_.empty() ? kDacFirstStride : kDacNewStride;
+      if (dac_trt_.valid() &&
+          (static_cast<int>(dac_pending_.size()) >= target_stride ||
+           (!active_ && !dac_pending_.empty()))) {
+        std::vector<float> pcm;
+        if (decode_dac_chunk(dac_pending_, *cuda_ref_, pcm, nullptr, err_out)) {
+          pcm_44k_stream_.insert(pcm_44k_stream_.end(), pcm.begin(), pcm.end());
+        }
+        dac_pending_.clear();
+      }
+    }
+    const std::size_t unread =
+        (pcm_44k_stream_.size() > pcm_read_cursor_) ? (pcm_44k_stream_.size() - pcm_read_cursor_) : 0;
+    if (json_out) {
+      std::ostringstream ss;
+      ss << "{\"ok\":true,\"stepped\":" << stepped
+         << ",\"active\":" << (active_ ? "true" : "false")
+         << ",\"frames\":" << emitted_frames_.size()
+         << ",\"dac_pending\":" << dac_pending_.size()
+         << ",\"pcm_samples\":" << pcm_44k_stream_.size()
+         << ",\"unread_pcm_samples\":" << unread << "}";
+      *json_out = ss.str();
+    }
     return true;
   }
 
@@ -369,8 +458,40 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
     bool as_i16 = false;
     (void)json::get_bool(json_args, "all", all);
     (void)json::get_bool(json_args, "i16", as_i16);
-    const std::size_t start = all ? 0 : std::min(pcm_read_cursor_, pcm_44k_stream_.size());
-    const std::size_t count = pcm_44k_stream_.size() - start;
+    const auto complete = pcm_44k_stream_.size();
+    const auto count = all ? complete : unread_pcm(complete, pcm_read_cursor_);
+    const auto start = complete - count;
+#if GLITTER_HAS_CUDA
+    // A live face can consume a prefix before the regular 21-code DAC flush.
+    // Leave the decoder window, conditioning, RNG and next-frame state intact.
+    int need = 0;
+    if (!all && !as_i16 && !count && active_ && bin_out && cuda_ref_ &&
+        json::get_int(json_args, "preview_samples", need) && need > 0) {
+      const auto offset = pcm_read_cursor_ - complete;
+      // step_frame samples the next code in advance. It is safe to include
+      // that code in a causal decode, but never consume it here or expose EOS.
+      const bool next = has_pending_frame_ && pending_frame_[0] != cfg_.eos_token_id;
+      const auto available = (dac_pending_.size() + (next ? 1u : 0u)) * kDacHopSamples;
+      if (available >= offset + static_cast<std::size_t>(need)) {
+        auto frames = dac_pending_;
+        if (next) {
+          auto& code = frames.emplace_back();
+          std::copy_n(pending_frame_.begin() + 1, code.size(), code.begin());
+        }
+        auto history = dac_history_;
+        std::vector<float> pcm;
+        const bool decoded = decode_dac_chunk(frames, *cuda_ref_, pcm, nullptr, nullptr);
+        dac_history_ = std::move(history);
+        if (decoded && pcm.size() == available) {
+          bin_out->resize((available - offset) * sizeof(float));
+          std::memcpy(bin_out->data(), pcm.data() + offset, bin_out->size());
+          pcm_read_cursor_ = complete + available;
+          if (json_out) *json_out = "{\"active\":true}";
+          return true;
+        }
+      }
+    }
+#endif
     if (bin_out && count > 0) {
       if (as_i16) {
         bin_out->resize(count * sizeof(std::int16_t));
@@ -386,7 +507,7 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
     } else if (bin_out) {
       bin_out->clear();
     }
-    if (!all) pcm_read_cursor_ = pcm_44k_stream_.size();
+    if (!all) pcm_read_cursor_ += count;
     float rms = 0.0f, peak = 0.0f;
     audio_stats(pcm_44k_stream_, rms, peak);
     if (json_out) {
@@ -442,6 +563,7 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
     bool continue_conv = false;
     bool reset_conv = false;
     bool record_hist = false;
+    bool staged = false;
     int max_hist_frames = max_history_frames_;
     std::string extra_refs_csv;
     (void)json::get_int(json_args, "max_frames", max_frames);
@@ -464,6 +586,7 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
     (void)json::get_bool(json_args, "bypass_prefix_cache", bypass_prefix_cache);
     (void)json::get_bool(json_args, "continue_conversation", continue_conv);
     (void)json::get_bool(json_args, "reset_conversation", reset_conv);
+    (void)json::get_bool(json_args, "staged", staged);
     const bool has_record_hist = json::get_bool(json_args, "record_history", record_hist);
     if (!has_record_hist) record_hist = continue_conv;
     if (json::get_int(json_args, "max_history_frames", max_hist_frames) && max_hist_frames > 0) {
@@ -527,9 +650,10 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
       uncond_ptr = &uncond_prompt;
     }
 
-    set_max_gen_frames(max_frames);
+    set_max_gen_frames(stop_eos ? std::min(max_frames, longest_speech(text)) : max_frames);
     set_stop_on_eos(stop_eos);
     pcm_read_cursor_ = 0;
+    staged_paused_ = false;
     const int cache_plen = bypass_prefix_cache ? 0 : static_cast<int>(prefix_len);
     if (!begin_utterance(prompt, *cuda_ref_, sp.temperature, sp.top_p, seed, err_out, cache_plen,
                          uncond_ptr, static_cast<float>(cfg_gamma), &sp)) {
@@ -539,6 +663,7 @@ bool Drama3ModelSlot::command(std::string_view cmd, std::string_view json_args,
     record_active_turn_ = record_hist;
 
     if (cmd == "speak") {
+      staged_paused_ = staged;
       if (json_out) {
         std::ostringstream ss;
         ss << "{\"ok\":true,\"entity\":\"" << json::escape(ent)

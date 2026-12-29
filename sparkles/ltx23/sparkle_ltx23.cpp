@@ -1,9 +1,14 @@
 #include "ltx23.hpp"
+#include "adaptive_cut.hpp"
+#if GLITTER_HAS_CUDA
+#include "kernels_ltx23.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -20,11 +25,23 @@
 
 #include "glitter/audio_io.hpp"
 #include "glitter/clip_tone.hpp"
+#include "glitter/film_pass.hpp"
 #include "glitter/sparkle.hpp"
 
 namespace glitter {
 
 namespace {
+
+// 1 + 8 * (T - 1) frames. Above the one-shot budget retain the standard chunk schedule.
+constexpr int cinema_latents(int frames, std::string_view setting) {
+  const int limit = setting == "64" ? 64 : (setting == "32" ? 32 : 16);
+  if (limit == 16 || frames <= 129 || frames > 1 + (limit - 1) * 8 + 1) return 16;
+  return std::clamp(1 + (frames - 1 + 4) / 8, 17, limit);
+}
+static_assert(cinema_latents(250, "") == 16 && cinema_latents(125, "64") == 16);
+static_assert(cinema_latents(250, "32") == 32 && cinema_latents(500, "32") == 16);
+static_assert(cinema_latents(500, "64") == 63 && cinema_latents(505, "64") == 64);
+static_assert(cinema_latents(510, "64") == 16 && cinema_latents(250, "96") == 16);
 
 inline std::uint32_t ltx_read_be32(const std::uint8_t* p) noexcept {
   return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
@@ -278,16 +295,51 @@ bool read_raw_rgb24(const std::string& path, int w, int h, std::vector<std::uint
   return true;
 }
 
+/// How the full model is asked for a film: many guided steps, and a prompt to stay away from.
+struct GuidedArgs {
+  static constexpr int kFinisherAlone = 8;  // the distilled model's whole schedule
+  int steps{0}, negative_steps{0}, finish_steps{0};
+  double guidance{Ltx23RunConfig{}.guidance};
+  std::string negative;
+
+  bool read(std::string_view args, bool has_finisher, std::string* err_out) {
+    (void)json::get_int(args, "guided_steps", steps);
+    (void)json::get_int(args, "negative_steps", negative_steps);
+    (void)json::get_int(args, "finish_steps", finish_steps);
+    (void)json::get_number(args, "guidance", guidance);
+    (void)json::get_string(args, "negative", negative);
+    if (steps != 0 && (steps < 2 || steps > 60 || negative.empty())) {
+      if (err_out) *err_out = "guided_steps must be 2 to 60, with a negative prompt";
+      return false;
+    }
+    if (finish_steps < 0 || finish_steps > kFinisherAlone || (finish_steps > 0 && (steps == 0 || !has_finisher))) {
+      if (err_out) *err_out = "finish_steps must be 0 to 8, with guided_steps, and with a finisher_glit in the pack";
+      return false;
+    }
+    return true;
+  }
+  void put(Ltx23RunConfig& to) const {
+    to.guided_steps = steps;
+    to.negative_steps = negative_steps;
+    to.finish_steps = finish_steps;
+    to.guidance = static_cast<float>(guidance);
+  }
+};
+
 bool probe_ltx23(const SparklePack& pack, SparkleFootprint* out, std::string* err_out) {
   if (pack.weights_path.empty()) {
     if (err_out) *err_out = "LTX-2.3 SparklePack missing weights (.glit)";
     return false;
   }
-  GlitFile gf;
-  if (!gf.open(pack.weights_path, err_out)) return false;
-  const bool is_nvfp4 = (gf.metadata_json().find("\"nvfp4\"") != std::string_view::npos);
-  // Pre-swizzled 128x4 NVFP4 SFB scales (~1.25 GiB) + calibrated NVFP4 gate weights (~42 MiB).
-  out->weight_bytes = gf.payload_bytes() + (is_nvfp4 ? (1464ull * 1024ull * 1024ull) : 0ull);
+  for (const std::string& path : {pack.weights_path, pack.asset("finisher_glit")}) {
+    if (path.empty()) continue;
+    GlitFile gf;
+    if (!gf.open(path, err_out)) return false;
+    const bool scaled = gf.metadata_json().find("\"nvfp4\"") != std::string_view::npos ||
+                        gf.metadata_json().find("\"mxfp8\"") != std::string_view::npos;
+    // Pre-swizzled 128x4 NVFP4 SFB scales (~1.25 GiB) + calibrated NVFP4 gate weights (~42 MiB).
+    out->weight_bytes += gf.payload_bytes() + (scaled ? (1464ull * 1024ull * 1024ull) : 0ull);
+  }
   // Workspace slab (~1.1 GiB) + TRT VideoDec/VideoEnc/AudioEnc plans (~1.8 GiB)
   out->private_state_bytes = 3072ull * 1024ull * 1024ull;
   out->scratch_bytes = 16ull * 1024ull * 1024ull;
@@ -392,6 +444,10 @@ bool Ltx23ModelSlot::load_pack(const SparklePack& pack, SparkleRuntime& rt, std:
   const std::string vdec = pack.asset("vae_dec_plan");
   const std::string venc = pack.asset("vae_enc_plan");
   const std::string aenc = pack.asset("audio_enc_plan");
+  if (const std::string quick = pack.asset("finisher_glit");
+      !quick.empty() && !load_finisher(quick, *rt.weights, *rt.cuda, err_out)) {
+    return false;
+  }
   if (!load(pack.weights_path, prompts, vdec, venc, aenc, *rt.weights, *rt.cuda, err_out,
             /*init_default_prompt=*/false)) {
     return false;
@@ -498,14 +554,35 @@ void Ltx23ModelSlot::unload(SparkleRuntime& /*rt*/) noexcept {
   cached_idle_chunk_.clear();
   cached_idle_valid_ = false;
   live_stage_ = LiveStage::Idle;
+  parked_.reset();
   cuda_ref_ = nullptr;
   bus_ref_ = nullptr;
   gpu_yield_ = nullptr;
 }
 
+void Ltx23ModelSlot::go_back_to(const Ltx23RunConfig& cfg, const std::string& prompt, bool reconfigure) {
+  if (!cuda_ref_ || !cuda_ref_->ready()) return;
+#if GLITTER_HAS_CUDA
+  (void)set_guide_rope_frame(0, -1, cuda_ref_->stream());
+#endif
+  if (reconfigure) (void)configure(cfg, *cuda_ref_, nullptr);
+  if (!prompt.empty() && prompt != active_prompt_ && prompts_.count(prompt) > 0) {
+    (void)set_prompt(prompt, *cuda_ref_, nullptr);
+  }
+}
+
 bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
                              std::string* json_out, std::vector<std::byte>* bin_out,
                              std::string* err_out) {
+  // Setting the model up for a take and back costs as much as half the take. Between takes made
+  // while somebody waits it stays as it is, until something else needs it.
+  bool park = false;
+  if (cmd == "render_forge_clip") (void)json::get_bool(json_args, "park", park);
+  if (parked_ && !park && !filming_ && cmd != "status" && cmd != "list_prompts" && cmd != "register_prompt" &&
+      cmd != "entity_ref" && cmd != "cancel_idle" && cmd != "pop_chunk" && cmd != "barge_in") {
+    const auto back = *std::exchange(parked_, std::nullopt);
+    go_back_to(back.first, back.second, true);
+  }
   if (cmd == "status") {
     const double n_ch = std::max(1, chunks_rendered_);
     const double avg_ms = chunks_rendered_ > 0 ? sum_chunk_ms_ / n_ch : 0.0;
@@ -1078,6 +1155,14 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
   }
 
   if (cmd == "barge_in") {
+    if (live_world_mode_ || non_face_scene_) {
+      // Nothing here follows her voice. The place goes on from what is already painted: the next
+      // block continues from the last one, so dropping any of it would jump to another view.
+      std::fill(rendered_is_speech_.begin(), rendered_is_speech_.end(), false);
+      live_cur_is_idle_gen_ = true;
+      if (json_out) *json_out = "{\"ok\":true}";
+      return true;
+    }
     pending_live_chunks_.clear();
     rendered_chunks_.clear();
     rendered_timings_.clear();
@@ -1233,6 +1318,13 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     (void)json::get_int(json_args, "trim_frame_multiple", trim_frame_multiple);
     trim_frame_multiple = std::max(1, trim_frame_multiple);
     (void)json::get_int(json_args, "bookend_frame", bookend_frame);
+    // A picture of the gesture at its height, and the frame of the first pass that shows it.
+    std::string pose_path;
+    int pose_frame = 32;
+    (void)json::get_string(json_args, "pose_path", pose_path);
+    (void)json::get_int(json_args, "pose_frame", pose_frame);
+    int home_frame = -1;
+    (void)json::get_int(json_args, "home_frame", home_frame);
     (void)json::get_int(json_args, "tail_blend_frames", tail_blend_frames);
     (void)json::get_bool(json_args, "match_portrait_tone", match_portrait_tone);
     (void)json::get_int(json_args, "steps", req_steps);
@@ -1249,6 +1341,37 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     }
     if (target_frames < 8) target_frames = decoupled_return ? 96 : 72;
 
+    bool adaptive_cut = false, accent = false;
+    (void)json::get_bool(json_args, "adaptive_cut", adaptive_cut);
+    (void)json::get_bool(json_args, "accent", accent);
+    bool rests = false;  // another such film follows it
+    (void)json::get_bool(json_args, "rests", rests);
+    if (adaptive_cut) {
+      if (!cfg_.is_ltx25 || !bookend_home || !decoupled_return || img_path.empty() ||
+          rcfg_.carry_lat != 2 || !cfg_.v_in_ch || prompt_name.empty() || return_prompt.empty()) {
+        if (err_out) *err_out = "Adaptive cuts require LTX-2.5, a source image and a separate return";
+        return false;
+      }
+      // A shorter retry still selects the cut after seeing all 105 frames.
+      int requested = 0;
+      req_t_lat = json::get_int(json_args, "pass_latents", requested) && requested == 14
+                      ? 14 : (accent ? 24 : 32);
+      trim_idle_bookends = false;
+    }
+
+    // The full model films what she does. The distilled one, which needs no guide, brings her home.
+    GuidedArgs guided;
+    if (!guided.read(json_args, has_finisher(), err_out)) return false;
+    if (guided.steps > 0) {
+      if (!adaptive_cut || !has_finisher()) {
+        if (err_out) *err_out = "Guided steps film a gesture with adaptive_cut, and need a finisher_glit in the pack";
+        return false;
+      }
+      int free_latents = 16;
+      (void)json::get_int(json_args, "pass_latents", free_latents);
+      req_t_lat = std::clamp(free_latents, 10, 32);
+    }
+
     const Ltx23RunConfig saved_rcfg = rcfg_;
     const std::string saved_prompt = active_prompt_;
     const float eff_forge_eta =
@@ -1262,25 +1385,21 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       bool& did_reconf;
       bool want_restore;
       ~ForgeRestoreGuard() {
-        if (!self || !self->cuda_ref_ || !self->cuda_ref_->ready()) return;
-#if GLITTER_HAS_CUDA
-        (void)self->set_guide_rope_frame(-1, self->cuda_ref_->stream());
-#endif
-        if (want_restore && did_reconf) {
-          (void)self->configure(orig_cfg, *self->cuda_ref_, nullptr);
-        }
-        if (want_restore && !orig_prompt.empty() && orig_prompt != self->active_prompt_ &&
-            self->prompts_.count(orig_prompt) > 0) {
-          (void)self->set_prompt(orig_prompt, *self->cuda_ref_, nullptr);
-        }
+        self->filming_ = false;
+        self->clear_end_reference();
+        self->go_back_to(orig_cfg, want_restore ? orig_prompt : std::string{}, want_restore && did_reconf);
       }
-    } forge_guard{this, saved_rcfg, saved_prompt, reconfigured_for_forge, restore_config};
+    } forge_guard{this, saved_rcfg, saved_prompt, reconfigured_for_forge, restore_config && !park};
+    if (park && !parked_) parked_.emplace(rcfg_, active_prompt_);
+    filming_ = true;
 
-    const bool want_forge_guide = bookend_home;
-    const bool want_forge_kv_sink = !bookend_home && rcfg_.ref_kv_sink;
-    if (req_steps != rcfg_.num_steps || req_max_ctx != rcfg_.max_ctx || req_t_lat != rcfg_.t_lat ||
+    const bool want_forge_guide = (bookend_home && !adaptive_cut) || !pose_path.empty();
+    const bool want_forge_kv_sink = !want_forge_guide && !bookend_home && rcfg_.ref_kv_sink;
+    const FilmPlan film{target_frames, 1 + 8 * (req_t_lat - 1), pose_path.empty() ? -1 : pose_frame, home_frame, bookend_home, rests};
+    const int want_forge_guides = film.home(0) >= 0 ? 2 : 1;
+    if (guided.steps > 0 || rcfg_.guided_steps > 0 || req_steps != rcfg_.num_steps || req_max_ctx != rcfg_.max_ctx || req_t_lat != rcfg_.t_lat ||
         req_v2a_steps != rcfg_.v2a_steps || req_fp8_attn != rcfg_.use_fp8_attn ||
-        want_forge_guide != rcfg_.ref_guide_neg1 || want_forge_kv_sink != rcfg_.ref_kv_sink ||
+        want_forge_guide != rcfg_.ref_guide_neg1 || want_forge_guides != rcfg_.guides || want_forge_kv_sink != rcfg_.ref_kv_sink ||
         std::fabs(eff_forge_eta - rcfg_.ancestral_eta) > 1e-5f) {
       Ltx23RunConfig next = rcfg_;
       next.num_steps = req_steps;
@@ -1289,14 +1408,17 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       next.v2a_steps = req_v2a_steps;
       next.use_fp8_attn = req_fp8_attn;
       next.ref_guide_neg1 = want_forge_guide;
+      next.guides = want_forge_guides;
       next.ref_kv_sink = want_forge_kv_sink;
       next.ancestral_eta = eff_forge_eta;
+      guided.put(next);
       reconfigured_for_forge = true;  // before the call: a configure that fails half-way is undone too
       if (!configure(next, *cuda_ref_, err_out)) return false;
     }
     if (!prompt_name.empty() && prompts_.count(prompt_name) > 0) {
       if (!set_prompt(prompt_name, *cuda_ref_, err_out)) return false;
     }
+    if (guided.steps > 0 && !stay_away_from(guided.negative, err_out)) return false;
     std::vector<std::uint8_t> anchor_rgb;
     if (!img_path.empty()) {
       std::vector<std::uint8_t> rgb;
@@ -1325,6 +1447,16 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
                         static_cast<const std::uint8_t*>(bt->ptr) + fb_anc);
     }
 
+    if (!pose_path.empty()) {
+      std::vector<std::uint8_t> rgb;
+      int rw = 0, rh = 0;
+      if (!decode_image_file_rgb24(pose_path, rgb, rw, rh, err_out) ||
+          // As painted. Compressed the way a still to start from is, it left ghosts of the hands.
+          !set_end_reference_rgb24(rgb.data(), rw, rh, *cuda_ref_, err_out, /*crf=*/0)) {
+        return false;
+      }
+    }
+
     const int f_pix = 1 + 8 * (rcfg_.t_lat - 1);
     const int carry_f = std::max(1, rcfg_.carry_lat) * 8 + 1;
     const int new_f_steady = std::max(8, (rcfg_.t_lat - std::max(1, rcfg_.carry_lat)) * 8);
@@ -1335,6 +1467,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
 
     std::vector<std::uint8_t> out_rgb;
     out_rgb.reserve(static_cast<std::size_t>(target_frames) * fb);
+    double dit_ms = 0.0, vae_ms = 0.0;
     const auto t0 = std::chrono::steady_clock::now();
     std::uint64_t cur_seed = static_cast<std::uint64_t>(std::max(0.0, seed_d));
     int chunk_i = 0;
@@ -1343,7 +1476,115 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     int used_return_frames = 0;
     const bool use_two_stage = decoupled_return && bookend_home && rcfg_.carry_lat > 0 &&
                                rcfg_.carry_lat < rcfg_.t_lat;
-    if (use_two_stage) {
+    int performance_frames = 0, return_attempts = 0;
+    const StreamSink sink = current_thread_stream_sink();
+    const auto match_tones = [&](std::uint8_t* frames, int count) {
+      if (!match_portrait_tone || anchor_rgb.size() != fb) return;
+      ScopedGpuIoSuspend io_guard(gpu_yield_);
+      match_clip_tone(frames, count, rcfg_.width, rcfg_.height, anchor_rgb.data());
+      match_skin_tone(frames, count, rcfg_.width, rcfg_.height, anchor_rgb.data());
+    };
+    if (adaptive_cut) {
+#if GLITTER_HAS_CUDA
+      // Render once with no endpoint constraint. Cache the clean latent history
+      // before resizing the workspace for the much shorter return.
+      // A crisp portrait alone may be taken for a photograph, and slowly zoomed in on. With a second pose to
+      // go through, in the same framing, it is somebody on camera, who moves as far as that pose.
+      const bool posed = !pose_path.empty();
+      std::vector<std::uint8_t> performance;
+      Ltx23ChunkTimings timing{};
+      if (!render_chunk(zero_pcm.data(), nullptr, chunk_samp, cfg_.audio_sr, true,
+                        cur_seed, *cuda_ref_, performance, &timing, err_out, nullptr, nullptr, 0, true, 0,
+                        posed ? std::clamp(pose_frame, 8, f_pix - 1) : -1)) return false;
+      clear_end_reference();  // the return ends at the portrait
+      performance_frames = static_cast<int>(performance.size() / fb);
+      // Weighing frames takes no GPU, so a call in progress has it meanwhile.
+      const auto cuts = [&] {
+        ScopedGpuIoSuspend io_guard(gpu_yield_);
+        return studio::rank_cuts(performance, rcfg_.width, rcfg_.height, accent);
+      }();
+      if (cuts.empty() || performance_frames != f_pix || (cur_guides_ > 0) != posed || anchor_rgb.size() != fb) {
+        if (err_out) *err_out = "Missing complete adaptive performance";
+        return false;
+      }
+      const int hw = (rcfg_.height / 32) * (rcfg_.width / 32);
+      const std::size_t plane = static_cast<std::size_t>(hw) * cfg_.v_in_ch * 2;
+      std::vector<std::byte> history(plane * rcfg_.t_lat);
+      const auto* filmed = static_cast<const std::byte*>(v_lat_seq_) + (posed ? plane : 0);  // after the pose
+      if (cudaMemcpy(history.data(), filmed, history.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (err_out) *err_out = "Could not save the performance latents";
+        return false;
+      }
+      auto bridge_cfg = rcfg_;
+      bridge_cfg.t_lat = accent ? 10 : 14;
+      bridge_cfg.ref_guide_neg1 = true;
+      if (guided.steps > 0) bridge_cfg.finish_steps = GuidedArgs::kFinisherAlone;
+      reconfigured_for_forge = true;
+      if (!configure(bridge_cfg, *cuda_ref_, err_out) ||
+          !set_prompt(return_prompt, *cuda_ref_, err_out) ||
+          !set_reference_rgb24(anchor_rgb.data(), rcfg_.width, rcfg_.height, *cuda_ref_,
+                               err_out, ref_crf)) return false;
+      constexpr int overlap = 9;
+      double best = 1e9;
+      double mean = 0, squares = 0;
+      for (std::size_t i = 0; i < fb; i += 3) {
+        const double v = (performance[i] + 2 * performance[i+1] + performance[i+2]) / 4.0;
+        mean += v;
+        squares += v * v;
+      }
+      mean /= fb / 3;
+      const double contrast = std::sqrt(std::max(1., squares / (fb / 3) - mean * mean));
+      for (const auto cut : cuts) {
+        const auto stream = cuda_ref_->stream();
+        const int last = (cut.keep - 1) / 8;
+        const auto* prefix = history.data() + (last - 1) * plane;
+        if (cudaMemcpyAsync(v_carry_seq_, prefix, 2 * plane, cudaMemcpyHostToDevice, stream)
+            != cudaSuccess) return false;
+        kernels::ltx23::launch_compute_latent_channel_stats_bf16(
+            v_carry_seq_, v_anchor_mu_, v_anchor_std_, 2 * hw, cfg_.v_in_ch, stream);
+        has_carry_anchor_ = has_carry_latent_ = true;
+        carry_valid_lat_ = 2;
+        const int pin = overlap + studio::landing_index(cut.bridge, tail_blend_frames);
+        std::vector<std::uint8_t> bridge;
+        ++return_attempts;
+        if (!render_chunk(zero_pcm.data(), nullptr, chunk_samp, cfg_.audio_sr, false,
+                          cur_seed + 0x9e3779b97f4a7c15ULL, *cuda_ref_, bridge, &timing, err_out,
+                          nullptr, nullptr, 0, true, 0, pin, -1)) return false;
+        if (bridge.size() < (overlap + cut.bridge) * fb) {
+          if (err_out) *err_out = "Incomplete return";
+          return false;
+        }
+        ScopedGpuIoSuspend io_guard(gpu_yield_);
+        const auto* tail = bridge.data() + overlap * fb;
+        const auto* before = performance.data() + (cut.keep - 1) * fb;
+        // A single matching endpoint can conceal a last-frame snap.
+        auto distance = [&](int back) {
+          return studio::change(performance.data(), tail + (cut.bridge - 1 - back) * fb,
+                                rcfg_.width, rcfg_.height) / contrast;
+        };
+        const double landing = tail_blend_frames > 0 ? distance(10)
+            : (2 * distance(0) + distance(2) + distance(4)) / 4;
+        const double seam = studio::change(before, tail - fb, rcfg_.width, rcfg_.height) / contrast;
+        const double cost = landing + 0.5 * seam;
+        std::fprintf(stderr, "[ltx25] adaptive cut %d + %d, landing %.3f seam %.3f\n",
+                     cut.keep, cut.bridge, landing, seam);
+        if (cost < best) {
+          best = cost;
+          used_gesture_frames = cut.keep;
+          used_return_frames = cut.bridge;
+          used_bookend_frame = pin;
+          out_rgb.assign(performance.data(), performance.data() + cut.keep * fb);
+          out_rgb.insert(out_rgb.end(), tail, tail + cut.bridge * fb);
+          apply_seam_residual_rgb24(before, tail - fb, out_rgb.data() + cut.keep * fb,
+                                    cut.bridge, fb, 3);
+        }
+        if (landing <= 0.18 && seam <= 0.18) break;
+      }
+      chunk_i = 1 + return_attempts;
+#else
+      return false;
+#endif
+    } else if (use_two_stage) {
       // Stage 1: 100% unconstrained natural gesture (NO end-frame pinning!) so head, neck,
       // shoulders, torso, and hair move freely with real biomechanics.
       const int min_g_lat = std::min(rcfg_.t_lat, std::max(1, rcfg_.carry_lat) + 1);
@@ -1407,19 +1648,21 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     } else {
       while (static_cast<int>(out_rgb.size() / fb) < target_frames) {
         const int emitted_so_far = static_cast<int>(out_rgb.size() / fb);
-        const int remain_f = target_frames - emitted_so_far;
         const int start_f =
             (chunk_i == 0) ? 0 : std::min(carry_f, std::max(0, f_pix - new_f_steady));
-        const int max_from_chunk = f_pix - start_f;
-        const bool is_final_chunk = (remain_f <= max_from_chunk);
-        int chunk_end_frame = -1;
-        if (bookend_home && is_final_chunk) {
-          const int default_end = std::clamp(start_f + remain_f - 1, 8, f_pix - 1);
-          chunk_end_frame =
-              (bookend_frame >= 0) ? std::clamp(bookend_frame, 8, f_pix - 1) : default_end;
+        const int take_f = std::min(target_frames - emitted_so_far, f_pix - start_f);
+        const bool is_final_chunk = emitted_so_far + take_f >= target_frames;
+        const auto lead = film.lead(emitted_so_far - start_f, emitted_so_far);
+        int chunk_end_frame = lead.frame;
+        if (lead.picture == FilmLead::Picture::Home) {
+          const auto* end = anchor_rgb.size() == fb ? anchor_rgb.data() : out_rgb.data();
+          if (!set_end_reference_rgb24(end, rcfg_.width, rcfg_.height, *cuda_ref_, err_out, 0)) return false;
+        } else if (lead.picture == FilmLead::Picture::Portrait) {
+          clear_end_reference();  // from the pose to the portrait
+          if (bookend_frame >= 0) chunk_end_frame = std::clamp(bookend_frame, 8, f_pix - 1);
           used_bookend_frame = chunk_end_frame;
         }
-        if (is_final_chunk && chunk_i > 0 && !return_prompt.empty() &&
+        if (chunk_i > 0 && is_final_chunk && !return_prompt.empty() &&
             prompts_.count(return_prompt) > 0) {
           if (!set_prompt(return_prompt, *cuda_ref_, err_out)) return false;
         }
@@ -1428,22 +1671,30 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
         Ltx23ChunkTimings tm{};
         if (!render_chunk(zero_pcm.data(), nullptr, chunk_samp,
                           static_cast<std::uint32_t>(cfg_.audio_sr), chunk_i == 0, cur_seed,
-                          *cuda_ref_, chunk_rgb, &tm, err_out, nullptr, nullptr, 0, true, 0,
-                          chunk_end_frame, -1)) {
+                          *cuda_ref_, chunk_rgb, &tm, err_out, nullptr, nullptr, 0, true,
+                          lead.picture == FilmLead::Picture::Pose ? 4 : 0,
+                          chunk_end_frame, (start_f + take_f + 6) / 8 + 1, film.home(emitted_so_far))) {
           return false;
         }
-        const int avail_f = static_cast<int>(chunk_rgb.size() / fb) - start_f;
-        const int take_f = std::min(avail_f, remain_f);
-        if (take_f > 0) {
-          const std::size_t old_bytes = out_rgb.size();
-          const auto* src = chunk_rgb.data() + static_cast<std::size_t>(start_f) * fb;
-          out_rgb.insert(out_rgb.end(), src, src + static_cast<std::size_t>(take_f) * fb);
-          if (chunk_i > 0 && old_bytes >= fb && start_f >= 1) {
-            apply_seam_residual_rgb24(
-                out_rgb.data() + old_bytes - fb,
-                chunk_rgb.data() + static_cast<std::size_t>(start_f - 1) * fb,
-                out_rgb.data() + old_bytes, take_f, fb, 3);
-          }
+        dit_ms += tm.dit_ms;
+        vae_ms += tm.vae_dec_ms;
+        match_tones(chunk_rgb.data(), static_cast<int>(chunk_rgb.size() / fb));
+        if (chunk_rgb.size() < static_cast<std::size_t>(start_f + take_f) * fb) {
+          if (err_out) *err_out = "a pass of the film came out short";
+          return false;
+        }
+        const std::size_t old_bytes = out_rgb.size();
+        const auto* src = chunk_rgb.data() + static_cast<std::size_t>(start_f) * fb;
+        out_rgb.insert(out_rgb.end(), src, src + static_cast<std::size_t>(take_f) * fb);
+        if (chunk_i > 0 && old_bytes >= fb && start_f >= 1) {
+          apply_seam_residual_rgb24(
+              out_rgb.data() + old_bytes - fb,
+              chunk_rgb.data() + static_cast<std::size_t>(start_f - 1) * fb,
+              out_rgb.data() + old_bytes, take_f, fb, 3);
+        }
+        if (sink.emit) {  // somebody watches it as it is made
+          (void)sink.emit(sink.user, reinterpret_cast<const char*>(out_rgb.data() + old_bytes), out_rgb.size() - old_bytes);
+          maybe_yield_rt();
         }
         cur_seed += 0x9e3779b97f4a7c15ULL;
         ++chunk_i;
@@ -1526,9 +1777,8 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     double raw_bookend_psnr = 0.0;
     double final_bookend_psnr = 0.0;
     if (!anchor_rgb.empty() && anchor_rgb.size() == fb && n_out >= 1) {
-      if (match_portrait_tone) {
-        match_clip_tone(out_rgb.data(), n_out, rcfg_.width, rcfg_.height, anchor_rgb.data());
-      }
+      ScopedGpuIoSuspend io_guard(gpu_yield_);
+      if (adaptive_cut || use_two_stage) match_tones(out_rgb.data(), n_out);
       const auto* last_f_ptr = out_rgb.data() + static_cast<std::size_t>(n_out - 1) * fb;
       raw_bookend_psnr = compute_psnr_db(last_f_ptr, anchor_rgb.data(), fb);
       final_bookend_psnr = raw_bookend_psnr;
@@ -1558,10 +1808,12 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       std::ostringstream ss;
       ss << "{\"ok\":true,\"frames\":" << n_out << ",\"chunks\":" << chunk_i
          << ",\"decoupled_return\":" << (use_two_stage ? "true" : "false")
+         << ",\"performance_frames\":" << performance_frames << ",\"return_attempts\":" << return_attempts
          << ",\"gesture_frames\":" << used_gesture_frames
          << ",\"return_frames\":" << used_return_frames
          << ",\"trimmed_lead_frames\":" << trimmed_lead
          << ",\"trimmed_tail_frames\":" << trimmed_tail
+         << ",\"dit_ms\":" << dit_ms << ",\"vae_ms\":" << vae_ms
          << ",\"ltx_ms\":" << ms << ",\"bookend_home\":" << (used_bookend_frame >= 0 ? "true" : "false")
          << ",\"bookend_frame\":" << used_bookend_frame
          << ",\"raw_bookend_psnr_db\":" << raw_bookend_psnr
@@ -1738,9 +1990,11 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     tm0.new_frames = emit_f;
     const std::string clip_lbl = (live_world_mode_ ? "world_live_" : "idle_gen_") + active_scene_;
     if ((live_world_mode_ || non_face_scene_) && emit_f >= 32) {
-      // Seed 128 smooth 2x frame-blended frames (4 x 32f sub-chunks) on non-face live worlds
+      // Seed smooth 2x frame-blended frames (32f sub-chunks) on non-face live worlds
       // and photo I2V so voiceover starts with +5.1s of video runway and 0 speech underruns!
-      const std::size_t nf = static_cast<std::size_t>(std::min(emit_f, new_f_steady));
+      // All of them: the next block goes on from the last one.
+      const std::size_t nf = static_cast<std::size_t>(emit_f);
+      shot_blocks_ = 1;
       const std::size_t out_total = nf * 2u;
       std::vector<std::uint8_t> expanded(out_total * frame_bytes);
       for (std::size_t fi = 0; fi < nf; ++fi) {
@@ -1915,10 +2169,32 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     return true;
   }
 
+  if (cmd == "painting") {
+    (void)json::get_bool(json_args, "hold", live_hold_);
+    if (json_out) {
+      *json_out = "{\"painted\":" + std::to_string(rendered_chunks_.size()) + ",\"busy\":" +
+                  (live_stage_ != LiveStage::Idle || !pending_live_chunks_.empty() ? "true" : "false") +
+                  ",\"next_ms\":" + std::to_string(live_stage_ == LiveStage::VaeDecode ? decode_step_ms_ : 40.0) + "}";
+    }
+    return true;
+  }
+
   if (cmd == "request_idle") {
-    if (!rendered_chunks_.empty() &&
+    // Keep a small reserve behind the gateway's playback queue. A fresh
+    // voiceover can use these frames without waiting for a DiT pass.
+    bool reserve = false;
+    (void)json::get_bool(json_args, "reserve_world", reserve);
+    const bool replenish = reserve && (live_world_mode_ || non_face_scene_) &&
+        rendered_chunks_.size() <= 6 && !rendered_chunks_.empty() &&
+        live_stage_ == LiveStage::Idle && pending_live_chunks_.empty();
+    if (!replenish && !rendered_chunks_.empty() &&
         (rendered_is_speech_.empty() || !rendered_is_speech_.front())) {
       if (json_out) *json_out = "{\"ok\":true,\"cached\":true,\"pre_rendered\":true}";
+      return true;
+    }
+    if (!replenish && (live_world_mode_ || non_face_scene_) &&
+        (live_stage_ != LiveStage::Idle || !pending_live_chunks_.empty())) {
+      if (json_out) *json_out = "{\"ok\":true,\"cached\":false}";  // on its way
       return true;
     }
     const int new_f_steady = std::max(8, (rcfg_.t_lat - std::max(1, rcfg_.carry_lat)) * 8);
@@ -1942,15 +2218,24 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     LiveQueuedAudio job;
     job.pcm_16k.assign(chunk_samp, 0.0f);
     job.is_idle_gen = true;
-    job.reset_carry = !has_carry_latent_;
+    // Painted on from its own last pictures, a place decays within half a minute. As in a film,
+    // it changes to a new shot before that.
+    job.reset_carry = !has_carry_latent_ ||
+                      ((live_world_mode_ || non_face_scene_) && shot_blocks_ >= kShotBlocks);
     job.clip_label = (live_world_mode_ ? "world_live_" : "idle_gen_") + active_scene_;
     pending_live_chunks_.push_back(std::move(job));
-    if (json_out) *json_out = "{\"ok\":true,\"cached\":false}";
+    if (json_out) {
+      if (!replenish) *json_out = "{\"ok\":true,\"cached\":false}";
+      else *json_out = "{\"ok\":true,\"cached\":false,\"refilling\":true}";
+    }
     return true;
   }
 
   if (cmd == "pop_chunk") {
-    if (rendered_chunks_.empty()) {
+    bool wait_for_refill = false;
+    (void)json::get_bool(json_args, "wait_for_refill", wait_for_refill);
+    if (rendered_chunks_.empty() || (wait_for_refill &&
+        (live_stage_ != LiveStage::Idle || !pending_live_chunks_.empty()))) {
       if (bin_out) bin_out->clear();
       if (json_out) *json_out = "{\"has_chunk\":false}";
       return true;
@@ -1989,6 +2274,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
          << ",\"wav2vec_ms\":" << tm.audio_mel_ms
          << ",\"audio_proj_ms\":" << tm.audio_vae_ms
          << ",\"total_ms\":" << tm.total_ms
+         << ",\"new_shot\":" << (tm.new_shot ? "true" : "false")
          << ",\"clip\":\"" << json::escape(clip) << "\"}";
       *json_out = ss.str();
     }
@@ -2118,6 +2404,8 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     (void)json::get_number(json_args, "ancestral_eta", ancestral_eta_d);
     (void)json::get_int(json_args, "seed", seed_i);
 
+    GuidedArgs guided;
+    if (!guided.read(json_args, has_finisher(), err_out)) return false;
     if (has_steps_arg && !has_v2a_arg && use_cinema_defaults) {
       v2a_steps = steps;
     }
@@ -2137,6 +2425,13 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
         }
       }
 #endif
+      // Optional offline long shot. Only extend the global denoising window
+      // when the complete shot fits. Never change live/forge timing.
+      if (const char* opt = std::getenv("GLITTER_LTX25_CINEMA_MAX_LATENTS");
+          cfg_.is_ltx25 && opt && max_supported_tlat == 16 && target_f > 129 &&
+          last_frame_path.empty() && prompt_seq_csv.empty()) {
+        want_tlat = max_supported_tlat = cinema_latents(target_f, opt);
+      }
       t_lat = std::min(want_tlat, max_supported_tlat);
     }
     if (!has_chunks_arg && duration_s > 0.0) {
@@ -2158,6 +2453,14 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
                last_frame_path.empty() && prompt_seq_csv.empty()) {
       ref_guide_neg1 = false;
     }
+    if (t_lat > 16) {
+      if (t_lat > 64 || num_chunks != 1 || !cfg_.is_ltx25 || ref_guide_neg1) {
+        if (err_out) *err_out = "Long LTX-2.5 requires one offline pass without an end guide";
+        return false;
+      }
+      std::fprintf(stderr, "[ltx25] One DiT pass, %d latents, %d frames, tiled VAE\n",
+                   t_lat, 1 + 8 * (t_lat - 1));
+    }
     const float eff_eta =
         (ancestral_eta_d >= 0.0) ? std::clamp(static_cast<float>(ancestral_eta_d), 0.0f, 1.0f)
                                  : ((cfg_.is_ltx25 && steps >= 4) ? 1.0f : 0.0f);
@@ -2176,7 +2479,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
         self->clear_end_reference();
         if (!self->cuda_ref_ || !self->cuda_ref_->ready()) return;
 #if GLITTER_HAS_CUDA
-        (void)self->set_guide_rope_frame(-1, self->cuda_ref_->stream());
+        (void)self->set_guide_rope_frame(0, -1, self->cuda_ref_->stream());
 #endif
         if (want_restore && did_reconf) {
           (void)self->configure(orig_cfg, *self->cuda_ref_, nullptr);
@@ -2188,7 +2491,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       }
     } video_guard{this, saved_rcfg, saved_prompt, reconfigured_for_video, restore_config};
 
-    if (steps != rcfg_.num_steps || t_lat != rcfg_.t_lat || carry_lat != rcfg_.carry_lat ||
+    if (guided.steps > 0 || rcfg_.guided_steps > 0 || steps != rcfg_.num_steps || t_lat != rcfg_.t_lat || carry_lat != rcfg_.carry_lat ||
         kv_carry_from_step != rcfg_.kv_carry_from_step || v2a_steps != rcfg_.v2a_steps ||
         max_ctx != rcfg_.max_ctx || ref_crf != rcfg_.ref_crf ||
         overlap_blend != rcfg_.overlap_blend || audio_lookback_lat != rcfg_.audio_lookback_lat ||
@@ -2207,9 +2510,11 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
       next.ref_guide_neg1 = ref_guide_neg1;
       next.use_fp8_attn = use_fp8_attn;
       next.ancestral_eta = eff_eta;
+      guided.put(next);
       if (!configure(next, *cuda_ref_, err_out)) return false;
       reconfigured_for_video = true;
     }
+    if (guided.steps > 0 && !stay_away_from(guided.negative, err_out)) return false;
     if (prompt_seq_csv.empty() && !prompt_name.empty() && prompt_name != active_prompt_) {
       if (!set_prompt(prompt_name, *cuda_ref_, err_out)) return false;
     }
@@ -2361,7 +2666,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
                         end_pin_f)) {
         clear_end_reference();
 #if GLITTER_HAS_CUDA
-        if (cuda_ref_ && cuda_ref_->ready()) (void)set_guide_rope_frame(-1, cuda_ref_->stream());
+        if (cuda_ref_ && cuda_ref_->ready()) (void)set_guide_rope_frame(0, -1, cuda_ref_->stream());
 #endif
         return false;
       }
@@ -2425,7 +2730,7 @@ bool Ltx23ModelSlot::command(std::string_view cmd, std::string_view json_args,
     }
     clear_end_reference();
 #if GLITTER_HAS_CUDA
-    if (cuda_ref_ && cuda_ref_->ready()) (void)set_guide_rope_frame(-1, cuda_ref_->stream());
+    if (cuda_ref_ && cuda_ref_->ready()) (void)set_guide_rope_frame(0, -1, cuda_ref_->stream());
 #endif
 
     // Compute steady-state stats: when carry_lat >= 2, Chunk 0 is 1f ref, Chunk 1 warms steady n_clean,
@@ -2494,6 +2799,29 @@ extern "C" GLITTER_SPARKLE_EXPORT int glitter_ltx25_selftest() {
 extern "C" GLITTER_SPARKLE_EXPORT int glitter_ltx23_selftest() {
 #endif
   using glitter::Ltx23ModelSlot;
+
+  // The full model's schedule is the one it was published with (LTXVScheduler, 30 steps, 9x16x16 and 16x16x16).
+  for (const auto& [tokens, second, middle] : {std::tuple{2304, 0.99141f, 0.81899f}, {4096, 0.99496f, 0.88448f}}) {
+    const auto s = Ltx23ModelSlot::guided_sigmas(30, tokens);
+    const auto near = [](float got, float want) { return std::fabs(got - want) < 2e-5f; };
+    if (s.size() != 31 || !near(s[0], 1.0f) || !near(s[1], second) || !near(s[14], middle) ||
+        !near(s[29], 0.1f) || s[30] != 0.0f) {
+      return 40;
+    }
+    int guided = 0;
+    const auto f = Ltx23ModelSlot::guided_sigmas(30, tokens, 3, guided);
+    if (guided < 2 || f.size() != static_cast<std::size_t>(guided) + 4 || f[1] != s[1] || !(f[guided - 1] > f[guided]) ||
+        f[guided] != 0.909375f || s[guided] > 0.909375f || f.back() != 0.0f) {
+      return 42;
+    }
+  }
+#if GLITTER_HAS_CUDA
+  if (int gpus = 0; cudaGetDeviceCount(&gpus) == cudaSuccess && gpus > 0) {
+    const float err = glitter::kernels::ltx23::mxfp8_gemm_error();
+    std::fprintf(stderr, "[ltx-selftest] MXFP8 product is off by %.3f%%\n", 100.0f * err);
+    if (!(err > 0.0f && err < 0.04f)) return 41;  // rounding both sides to three bits gives 3.3%
+  }
+#endif
 
   // 1. Adaptive 4->3->4 step controller:
   //    - Healthy 52f runway must NOT degrade even if EMA is temporarily elevated.
@@ -2657,7 +2985,7 @@ extern "C" GLITTER_SPARKLE_EXPORT int glitter_ltx23_selftest() {
     // 7. Cooperative RT GPU yield hook wiring + live-busy refusal guard
     int yield_calls = 0;
     glitter::GpuYieldHook hook{
-        [](void* u) noexcept { ++(*static_cast<int*>(u)); },
+        [](void* u) noexcept { return ++(*static_cast<int*>(u)) > 0; },
         &yield_calls,
     };
     slot.set_gpu_yield_hook(&hook);

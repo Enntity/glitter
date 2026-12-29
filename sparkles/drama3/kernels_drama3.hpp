@@ -131,23 +131,18 @@ void launch_tower_sample_topk_topp_bf16(const void* logits_bf16, const float* in
                                         std::uint32_t* out_code_slot_dev, int vocab_size, int top_k,
                                         cudaStream_t stream);
 
-/// Load-time BF16 -> FP8 E4M3 quantization with per-row FP32 scales (halves tower DRAM bandwidth!).
-void launch_quant_bf16_to_fp8_rowscale(const void* w_bf16, std::uint8_t* w_fp8_out,
-                                       float* row_scales_out, int M, int K, cudaStream_t stream);
-
-/// Hardware SM121 FP8 E4M3 GEMV (`rows >= 1`, 2 rows/warp for `rows == 1`, batched `B <= 4`).
-void launch_fp8_gemv_rows_bf16(void* out_bf16, const void* x_bf16, const std::uint8_t* w_fp8,
-                               const float* row_scales, int rows, int M, int K,
-                               cudaStream_t stream);
-
-/// Fused single-token FP8 E4M3 Gate+Up SwiGLU GEMV (reads `x` ONCE for `w1` & `w3`!).
-void launch_fp8_gemv_swiglu_bf16(void* out_bf16, const void* x_bf16, const std::uint8_t* gate_w_fp8,
-                                 const float* gate_scales, const std::uint8_t* up_w_fp8,
-                                 const float* up_scales, int M, int K, cudaStream_t stream);
+/// BF16 weights as 8-bit integers with a BF16 scale per 32 of them, at half the bytes. Their rounding is
+/// about as small as that of BF16 itself, which FP8 with a scale per row is not. `M` even, `K` a multiple of 32.
+void launch_quant_bf16_to_q8(const void* w_bf16, std::int8_t* q_out, void* scales_out, int M, int K,
+                             cudaStream_t stream);
+void launch_q8_gemv_bf16(void* out_bf16, const void* x_bf16, const std::int8_t* w, const void* scales,
+                         int M, int K, cudaStream_t stream);
+/// Gate and up projection with one read of `x`.
+void launch_q8_gemv_swiglu_bf16(void* out_bf16, const void* x_bf16, const std::int8_t* gate,
+                                const void* gate_scales, const std::int8_t* up, const void* up_scales,
+                                int M, int K, cudaStream_t stream);
 
 /// Fast prefill dequant + cuBLAS BF16 Tensor-Core GEMM (`rows >= 16`).
-void launch_dequant_fp8_to_bf16(const std::uint8_t* w_fp8, const float* row_scales,
-                                void* w_bf16_out, int M, int K, cudaStream_t stream);
 void launch_dequant_nvfp4_to_bf16(const std::uint8_t* w_packed, const std::uint8_t* w_scales,
                                   float s2, void* w_bf16_out, int M, int K, cudaStream_t stream);
 bool gemm_bf16_tn(const void* x_bf16, const void* w_bf16, void* out_bf16, int rows, int M, int K,
