@@ -29,8 +29,10 @@ void each_frame(int count, const Work& work) {
 ///
 /// A video model's renders differ in exposure and contrast (a clip's return to the portrait comes
 /// out darker than its performance), which plays as the light in the room changing. Each frame
-/// gets one gain and offset per channel, fitted over the 16x16 blocks that have not moved since
-/// the portrait: flat in both and near the same level, or the same structure in both. What has
+/// gets one gain, and an offset per channel, fitted over the 16x16 blocks that have not moved since
+/// the portrait: flat in both and near the same level, or the same structure in both. The gain is
+/// shared because a dark wall and dark clothes say little about it: were each channel to have its
+/// own, their small errors would turn a bright face green or yellow for a frame. What has
 /// moved takes the same correction, so a hand passing through does not dim the room. A frame with
 /// too little standing still, or a fit no exposure change explains, keeps the correction of the
 /// frame before it.
@@ -97,7 +99,7 @@ inline void match_clip_tone(std::uint8_t* frames, int count, int width, int heig
 
   each_frame(count, [&](int f) {
     std::vector<Block> now;
-    std::vector<float> corr(blocks), xs, ys, miss;
+    std::vector<float> corr(blocks), miss;
     std::vector<int> still;
     measure(frames + static_cast<std::size_t>(f) * frame_bytes, portrait, &home, now, &corr);
     for (int b = 0; b < blocks; ++b) {
@@ -109,54 +111,64 @@ inline void match_clip_tone(std::uint8_t* frames, int count, int width, int heig
     }
     auto& fitted = fits[f].tone;
     bool ok = static_cast<int>(still.size()) >= std::max(8, blocks / 10);
-    for (int c = 0; c < 3 && ok; ++c) {
-      xs.clear(), ys.clear();
-      for (const int b : still) xs.push_back(now[b].mean[c]), ys.push_back(home[b].mean[c]);
-      float gain = 1, offset = 0;
-      // Least squares, twice more over the blocks the fit before explained best: a block where
-      // something moved across a flat background falls out.
-      for (int round = 0; round < 3 && ok; ++round) {
-        double sx = 0, sy = 0, sxx = 0, sxy = 0;
-        for (std::size_t i = 0; i < xs.size(); ++i) {
-          sx += xs[i], sy += ys[i], sxx += xs[i] * xs[i], sxy += xs[i] * ys[i];
+    float gain = 1;
+    // Least squares, twice more over the blocks the fit before explained best: a block where
+    // something moved across a flat background falls out.
+    for (int round = 0; round < 3 && ok; ++round) {
+      const double n = static_cast<double>(still.size());
+      double spread = 0, along = 0;
+      std::array<double, 3> from{}, to{};
+      for (int c = 0; c < 3; ++c) {
+        for (const int b : still) from[c] += now[b].mean[c] / n, to[c] += home[b].mean[c] / n;
+        for (const int b : still) {
+          const double x = now[b].mean[c] - from[c];
+          spread += x * x, along += x * (home[b].mean[c] - to[c]);
         }
-        const double n = static_cast<double>(xs.size());
-        const double spread = sxx - sx * sx / n;
-        if (xs.size() < 4 || spread < n) {  // nothing to tell gain from offset
-          ok = false;
-          break;
-        }
-        gain = static_cast<float>((sxy - sx * sy / n) / spread);
-        offset = static_cast<float>((sy - gain * sx) / n);
-        if (round == 2) break;
-        miss.resize(xs.size());
-        for (std::size_t i = 0; i < xs.size(); ++i) miss[i] = std::fabs(gain * xs[i] + offset - ys[i]);
-        auto sorted = miss;
-        const std::size_t cut = static_cast<std::size_t>(kKeep * (sorted.size() - 1));
-        std::nth_element(sorted.begin(), sorted.begin() + cut, sorted.end());
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < xs.size(); ++i) {
-          if (miss[i] <= sorted[cut]) xs[kept] = xs[i], ys[kept] = ys[i], ++kept;
-        }
-        xs.resize(kept), ys.resize(kept);
       }
-      ok = ok && gain >= kMinGain && gain <= kMaxGain;
-      fitted[c] = {gain, offset};
+      if (still.size() < 4 || spread < 3 * n) {  // nothing to tell gain from offset
+        ok = false;
+        break;
+      }
+      gain = static_cast<float>(along / spread);
+      for (int c = 0; c < 3; ++c) fitted[c] = {gain, static_cast<float>(to[c] - gain * from[c])};
+      if (round == 2) break;
+      miss.assign(still.size(), 0);
+      for (std::size_t i = 0; i < still.size(); ++i) {
+        for (int c = 0; c < 3; ++c) {
+          miss[i] += std::fabs(gain * now[still[i]].mean[c] + fitted[c][1] - home[still[i]].mean[c]);
+        }
+      }
+      auto sorted = miss;
+      const std::size_t cut = static_cast<std::size_t>(kKeep * (sorted.size() - 1));
+      std::nth_element(sorted.begin(), sorted.begin() + cut, sorted.end());
+      std::size_t kept = 0;
+      for (std::size_t i = 0; i < still.size(); ++i) {
+        if (miss[i] <= sorted[cut]) still[kept++] = still[i];
+      }
+      still.resize(kept);
     }
+    ok = ok && gain >= kMinGain && gain <= kMaxGain;
     fits[f].ok = ok;
   });
   for (int f = 0; f < count; ++f) {
     if (!fits[f].ok) fits[f].tone = f ? fits[f - 1].tone : Fit{}.tone;
   }
+  // The middle one of the frames around: a cut stays where it is, and one odd fit does not flash.
+  const auto steady = [&fits, count](int f, int c, int part) {
+    std::array<float, 5> of{};
+    for (int k = 0; k < 5; ++k) of[k] = fits[std::clamp(f + k - 2, 0, count - 1)].tone[c][part];
+    std::nth_element(of.begin(), of.begin() + 2, of.end());
+    return of[2];
+  };
 
   each_frame(count, [&](int f) {
     std::uint8_t* frame = frames + static_cast<std::size_t>(f) * frame_bytes;
-    const auto& tone = fits[f].tone;
     std::array<std::array<std::uint8_t, 256>, 3> lut;
     for (int c = 0; c < 3; ++c) {
+      const float gain = steady(f, c, 0), offset = steady(f, c, 1);
       for (int v = 0; v < 256; ++v) {
         lut[c][v] = static_cast<std::uint8_t>(
-            std::clamp(std::lround(tone[c][0] * v + tone[c][1]), 0L, 255L));
+            std::clamp(std::lround(gain * v + offset), 0L, 255L));
       }
     }
     for (std::size_t p = 0; p < frame_bytes; p += 3) {

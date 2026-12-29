@@ -704,6 +704,42 @@ void test_clip_tone_follows_the_portrait() {
   GLIT_CHECK(furthest(same.data(), 0, w) <= 1);
 }
 
+void test_a_dark_room_does_not_colour_a_bright_face() {
+  // All that stands still is a charcoal wall, never quite the same from frame to frame. The face has moved.
+  constexpr int w = 128, h = 128, count = 24;
+  constexpr std::array<int, 3> skin{190, 140, 110};
+  std::vector<std::uint8_t> portrait(w * h * 3), clip;
+  std::uint32_t dice = 1;
+  for (int f = -1; f < count; ++f) {
+    std::array<std::array<int, 3>, 64> grain{};
+    for (auto& block : grain) {
+      for (int& c : block) c = f < 0 ? 0 : static_cast<int>((dice = dice * 1664525u + 1013904223u) >> 16) % 5 - 2;
+    }
+    const int moved = f < 0 ? 0 : 9;
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const bool face = x >= 40 + moved && x < 88 + moved && y >= 24 && y < 100;
+        const int block = (y / 16) * 8 + x / 16, line = ((x - moved) / 5 + y / 7) % 2 ? 25 : -25;
+        for (int c = 0; c < 3; ++c) {
+          const auto v = static_cast<std::uint8_t>(face ? skin[c] + line : 24 + block % 9 + grain[block][c]);
+          if (f < 0) portrait[(y * w + x) * 3 + c] = v; else clip.push_back(v);
+        }
+      }
+    }
+  }
+  glitter::match_clip_tone(clip.data(), count, w, h, portrait.data());
+  for (int f = 0; f < count; ++f) {
+    std::array<double, 3> mean{};
+    for (int y = 40; y < 84; ++y) {
+      for (int x = 56; x < 84; ++x) {
+        for (int c = 0; c < 3; ++c) mean[c] += clip[((f * h + y) * w + x) * 3 + c] / (44.0 * 28);
+      }
+    }
+    GLIT_CHECK(std::fabs(mean[0] / mean[1] - 190.0 / 140) < 0.04);
+    GLIT_CHECK(std::fabs(mean[2] / mean[1] - 110.0 / 140) < 0.04);
+  }
+}
+
 void test_accents_come_sooner_when_the_moment_is_lively() {
   GLIT_CHECK(std::fabs(glitter::accent_pace(0.5) - 1.0) < 1e-9);
   GLIT_CHECK(std::fabs(glitter::accent_pace(1.0) - 2.5) < 1e-9);
@@ -3129,6 +3165,7 @@ int main(int argc, char** argv) {
   test_pose_hold();
   test_short_speech_onset();
   test_clip_tone_follows_the_portrait();
+  test_a_dark_room_does_not_colour_a_bright_face();
   test_a_worn_block_is_pulled_towards_its_portrait();
   test_a_new_block_takes_over_the_tones_on_screen();
   test_a_film_goes_through_its_pose_to_home();
