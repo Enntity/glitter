@@ -1350,9 +1350,10 @@ struct LiveEngineState {
     }
   }
 
-  /// Something for a dream of herself: before she enters it, or while she is there.
-  bool for_scene(const char* cmd, const std::string& args, bool opens, std::string* json_out = nullptr, std::string* err_out = nullptr) {
-    const GivesWay scope(15000, false, opens);
+  /// Something for a dream of herself: before she enters it, or while she is there. What her next word needs is `now`.
+  bool for_scene(const char* cmd, const std::string& args, bool opens, std::string* json_out = nullptr, std::string* err_out = nullptr,
+                 bool now = false) {
+    const GivesWay scope(now ? 0 : 15000, false, opens);
     BgMediaGpuGuard lk(gpu_lock);
     return flashhead_id != kInvalidModelId && host->command(flashhead_id, cmd, args, json_out, nullptr, err_out);
   }
@@ -5035,7 +5036,13 @@ void handle_client(int fd, LiveEngineState* st) {
     if (req.method == "POST") {
       (void)json::get_string(body_sv, "scene", scene);
       if (scene != st->active_scene) err = LiveEngineState::kSceneOver;
-      else if (!st->for_scene("rests", "{}", false, &reply, &err) && err.empty()) err = "no face is on stage";
+      else {
+        std::string face, args = "{}", seen;
+        if (json::get_string(body_sv, "face_path", face)) args = "{\"image_path\":\"" + json::escape(face) + "\"}";
+        if ((!st->for_scene("scene_face", args, false, &seen, &err, true) || (face.empty() && !st->for_scene("rests", "{}", false, &reply, &err))) &&
+            err.empty()) err = "no face is on stage";
+        if (err.empty()) reply = face.empty() ? reply.substr(0, reply.size() - 1) + "," + seen.substr(seen.find("\"face\"")) : seen;
+      }
     } else if (st->stage_portrait(reply, staged, &err) && read_file_bytes(staged.path, picture)) {
       reply = "{\"ok\":true,\"image_b64\":\"" + base64_encode_bytes(picture.data(), picture.size()) + "\"}";
     } else if (err.empty()) {
@@ -5765,6 +5772,7 @@ void handle_client(int fd, LiveEngineState* st) {
           }
           std::error_code ec;
           std::filesystem::remove(cached_path + ".rests", ec);  // films of the picture before
+          std::filesystem::remove(cached_path + ".face", ec);
         }
       }
 

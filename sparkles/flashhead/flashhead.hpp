@@ -426,6 +426,14 @@ class FlashHeadModelSlot final : public ModelSlot {
   };
   Scene next_;  // the one she is about to enter
   bool prepare_scene(const std::string& image, std::string* err_out);
+  /// A figure whose mouth is a drawn line speaks from a picture with it open, in a scene as at home (`face.<mood>`).
+  bool scene_face_{false};
+  bool scene_face(const std::string& image, std::string* err_out);
+  void load_scene_face();
+  /// What she looks like in it when she says nothing.
+  [[nodiscard]] const std::vector<std::uint16_t>& quiet_face() const noexcept {
+    return scene_face_ && !live_home_.video.empty() ? live_home_.video : cur_ref_anchor_;
+  }
   /// In a live scene she rests on films of herself there, as she does at home. They are kept beside its picture, in the
   /// form of a pack's, for the next time she goes there.
   static constexpr std::size_t kRests = 5;

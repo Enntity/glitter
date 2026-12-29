@@ -234,6 +234,11 @@ and left unfinished when another picture or film waits. Three of them take turns
 Until there is one she sits quietly. This needs the clip encoder of the FlashHead
 pack.
 
+A drawn figure whose mouth is a closed line hardly opens it when it speaks. In a scene,
+`POST /v1/live/stage` with a `face_path` has it speak from that picture: the scene's own,
+in the middle of a word. It is kept beside the scene, and `face` in the answer says
+whether there is one.
+
 The engine scores possible exits on the decoded performance, saving two
 latents at the selected exit for the return. It can rerender the bridge
 at a different exit without repeating the free pass. Omit fixed timing
@@ -250,7 +255,7 @@ frames. For custom timing, leave `adaptive_cut` unset.
 
 - **Models come as packs, each under its own license.** This repository holds no weights. `glitter install <name>` fetches a published pack from Hugging Face, checks every file, and prints the pack's license; [`sparkles/catalog.json`](sparkles/catalog.json) lists the packs and the bundles made of them. Read the license before you use a pack. In short: the FlashHead pack's video decoder and the Qwen-Image pack are for research use only; Drama 3 (Fish Audio) and LTX-2.5 (Lightricks) are free for research and for commercial use under a revenue cap (USD 500,000 and USD 10,000,000 a year); Nemotron ASR, Parakeet, the scorer, Qwen4-35B-A3B, Qwen3-Embedding and the upscaler (CC BY 4.0, with credit) allow commercial use. Any other model is packed from upstream weights with the `tools/pack_*.py` scripts.
 - **No access control.** `serve-avatar` and `serve-presence` have no authentication and listen on every interface by default (`--host 0.0.0.0`). Run them on a network you trust, bind them to `127.0.0.1`, or put an authenticated proxy in front.
-- **Releases.** The current release is `v0.4.1`, the engine of SparkLive 1.0. The published Nemotron and upscaler packs need `v0.4.0` or later.
+- **Releases.** The current release is `v0.4.2`, the engine of SparkLive 1.0. The published Nemotron and upscaler packs need `v0.4.0` or later.
 
 ## Authoring a New Sparkle
 

@@ -343,6 +343,45 @@ bool FlashHeadModelSlot::prepare_scene(const std::string& image, std::string* er
   return true;
 }
 
+bool FlashHeadModelSlot::scene_face(const std::string& image, std::string* err_out) {
+  if (!live_scene_mode_ || scene_image_.empty() || !cuda_ref_ || !cuda_ref_->ready()) {
+    if (err_out) *err_out = "no scene is on";
+    return false;
+  }
+  const std::string scene = scene_image_;
+  std::vector<std::uint8_t> picture, square;
+  std::vector<std::uint16_t> face;
+  {
+    ScopedGpuIoSuspend away(gpu_yield_);
+    int w = 0, h = 0;
+    if (!fh_decode_png_or_ppm_file(image, picture, w, h, err_out)) return false;
+    fh_resize_center_crop_512(picture.data(), w, h, square);
+  }
+  if (!my_turn(*cuda_ref_, err_out)) return false;
+  if (!encode_still(square.data(), *cuda_ref_, face) || face.size() != kLatentElems) {
+    if (err_out) *err_out = "that face could not be read";
+    return false;
+  }
+  if (!live_scene_mode_ || scene != scene_image_) {
+    if (err_out) *err_out = "that scene is over";
+    return false;
+  }
+  if (std::ofstream kept(scene + ".face", std::ios::binary | std::ios::trunc); kept) {
+    kept.write(reinterpret_cast<const char*>(face.data()), static_cast<std::streamsize>(face.size() * 2));
+  }
+  cur_ref_anchor_ = std::move(face);
+  scene_face_ = true;
+  return true;
+}
+
+void FlashHeadModelSlot::load_scene_face() {
+  std::vector<std::uint16_t> face(kLatentElems);
+  std::ifstream kept(scene_image_ + ".face", std::ios::binary);
+  const auto size = static_cast<std::streamsize>(face.size() * 2);
+  scene_face_ = kept.read(reinterpret_cast<char*>(face.data()), size) && kept.peek() == std::ifstream::traits_type::eof();
+  if (scene_face_) cur_ref_anchor_ = std::move(face);
+}
+
 void FlashHeadModelSlot::unload(SparkleRuntime& /*rt*/) noexcept {
   pending_speech_audio_.clear();
   rendered_chunks_.clear();
@@ -1016,6 +1055,14 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
     return true;
   }
 
+  // The picture she speaks from in this scene, kept with it. Without one, whether she has it.
+  if (cmd == "scene_face") {
+    std::string image;
+    if (json::get_string(json_args, "image_path", image) && !scene_face(image, err_out)) return false;
+    if (json_out) *json_out = std::string("{\"ok\":true,\"face\":") + (scene_face_ ? "true" : "false") + "}";
+    return true;
+  }
+
   if (cmd == "set_scene") {
     std::string scene_id, img_path, ent_opt;
     (void)json::get_string(json_args, "scene", scene_id);
@@ -1058,6 +1105,7 @@ bool FlashHeadModelSlot::command(std::string_view cmd, std::string_view json_arg
                              *cuda_ref_, err_out)) {
       return false;
     }
+    load_scene_face();
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (json_out) {

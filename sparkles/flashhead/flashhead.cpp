@@ -987,6 +987,7 @@ bool FlashHeadModelSlot::set_live_anchor_rgb(const std::uint8_t* rgb_512,
 
   if (scene_id != live_scene_id_ || !std::equal(live_anchor_rgb_.begin(), live_anchor_rgb_.end(), rgb_512)) forget_scene_clips();
   live_scene_mode_ = true;
+  scene_face_ = false;
   live_scene_id_ = scene_id.empty() ? "live" : std::move(scene_id);
   live_anchor_rgb_.assign(rgb_512, rgb_512 + kFb);
   at_live_home_ = false;
@@ -1028,6 +1029,7 @@ void FlashHeadModelSlot::restore_bank_anchor(const std::string& mood_opt) {
   live_home_ = {};
   next_ = {};
   scene_image_.clear();
+  scene_face_ = false;
   pending_gestures_.clear();
   pending_speech_audio_.clear();
   pending_speech_valid_frames_.clear();
@@ -1076,7 +1078,7 @@ bool FlashHeadModelSlot::render_settle_from_rgb9(const std::uint8_t* tail9_rgb,
   MotionRestoreGuard restore_guard{cur_motion_prefix_, deferred_enc9_pending_, cur_motion_prefix_};
 
   std::vector<std::uint16_t> target_anchor =
-      !live_scene_mode_ && bank_ && bank_->loaded() ? bank_->pure_anchor(mood_) : cur_ref_anchor_;
+      !live_scene_mode_ && bank_ && bank_->loaded() ? bank_->pure_anchor(mood_) : quiet_face();
   float target_lab[6]{};
   bool use_lab = has_color_lab_;
   if (use_lab) std::memcpy(target_lab, cur_color_lab_, sizeof(target_lab));
@@ -2199,6 +2201,8 @@ QuantumOutcome FlashHeadModelSlot::execute_quantum(ExecContext& ctx, const Quant
       if (!live_scene_mode_ && bank_ && bank_->loaded()) {
         anchor = bank_->pure_anchor(settle_target_anchor_);
         use_lab_override = bank_->color_lab(settle_target_anchor_, lab_override);
+      } else {
+        anchor = quiet_face();
       }
     }
 
