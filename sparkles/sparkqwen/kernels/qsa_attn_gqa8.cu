@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Enntity GQA-8 prefill by Jason McCartney, building on Atlas QSA. See CREDITS.md.
 
 // QSA prefill attention on TENSOR CORES, specialized for `gqa = nq / nkv = 8`,
 // `head_dim = 256` (Qwen4-35B-A3B: 16Q / 2KV, hd=256).

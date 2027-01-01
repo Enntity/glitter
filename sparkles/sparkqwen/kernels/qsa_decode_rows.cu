@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Enntity row decode by Jason McCartney, building on Atlas QSA. See CREDITS.md.
 //
 // QSA decode, several rows of ONE sequence per launch
 // (ATLAS_QWEN4EXP_QSA_DECODE_ROWS=1; `layers/qsa_decode_rows.rs`).

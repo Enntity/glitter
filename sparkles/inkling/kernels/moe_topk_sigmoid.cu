@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// GB10 kernel lineage from Thomas Braun and the Atlas contributors. See CREDITS.md.
 
 // Atlas MoE Top-K Sigmoid kernel for Nemotron-H.
 //

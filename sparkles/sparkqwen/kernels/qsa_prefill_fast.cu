@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Enntity fast prefill uses Atlas QSA scoring by Azeez Ishaqui as its reference. See CREDITS.md.
 //
 // Fast long-context QSA prefill kernels for Qwen4-35B-A3B on GB10:
 //

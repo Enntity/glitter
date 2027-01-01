@@ -659,7 +659,7 @@ install(TARGETS ${GLITTER_EXPORT_TARGETS}
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
 )
 install(DIRECTORY include/glitter DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-install(FILES LICENSE sparkles/catalog.json DESTINATION "${CMAKE_INSTALL_DATADIR}/glitter")
+install(FILES LICENSE CREDITS.md sparkles/catalog.json DESTINATION "${CMAKE_INSTALL_DATADIR}/glitter")
 
 install(EXPORT GlitterTargets
   FILE GlitterTargets.cmake

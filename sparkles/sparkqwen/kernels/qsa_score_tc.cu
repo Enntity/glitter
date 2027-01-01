@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas QSA scoring by Azeez Ishaqui and contributors. See CREDITS.md.
 
 // QSA indexer scoring on TENSOR CORES.
 //

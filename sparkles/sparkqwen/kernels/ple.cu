@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas PLE work by Richard Safier and contributors. See CREDITS.md.
 //
 // PLE — hashed n-gram injection into the hyper-connection highway.
 // Qwen3.8-Flash-Next, ONE layer (model layer 1). Avarok #753 item C.

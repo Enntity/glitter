@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// AMD path contributions by Azeez Ishaqui in Atlas. See CREDITS.md.
 
 // Inkling 2 per-head epilogues and the loop's cross-pass message gates. Reference:
 // transformers PR #51050 `Inkling2(Scaled|LogScaled)L2Clip`, `Inkling2UnweightedRMSNorm`,

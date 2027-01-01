@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas mHC work by Richard Safier, Azeez Ishaqui and contributors, with Enntity optimizations. See CREDITS.md.
 //
 // Qwen3.8-Flash-Next multi-hyperconnection (mHC) — the LOW-RANK mixer.
 //

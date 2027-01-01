@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// GB10 kernel lineage from Thomas Braun and the Atlas contributors. See CREDITS.md.
 
 // Atlas W4A16 GEMV — Fused NVFP4 weight dequant + BF16 GEMV for M=1 decode.
 //

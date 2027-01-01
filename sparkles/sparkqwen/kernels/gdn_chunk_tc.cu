@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Enntity GDN kernel with shared Atlas convolution and gated delta rule helpers. See CREDITS.md.
 
 // Fused chunked Gated DeltaNet prefill on BF16 tensor cores
 // (lever ATLAS_GDN_CHUNK_TC=1). One CTA per (stream, value head, 64-column

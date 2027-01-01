@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Enntity YaRN variants of Richard Safier's Atlas QSA indexer helpers. See CREDITS.md.
 
 // Static YaRN variants of qsa_indexer.cu; included after the native helpers.
 // The original entry points and arithmetic remain unchanged.

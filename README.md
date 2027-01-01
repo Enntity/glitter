@@ -3,7 +3,9 @@
 
 # Glitter
 
-**Minimal, ultra-optimized C++20/CUDA multi-model inference runtime with modular dynamic plugins (*Sparkles*), built from scratch for NVIDIA DGX Spark (GB10 / SM121).**
+**Minimal, ultra-optimized C++20/CUDA multi-model inference runtime with modular dynamic plugins (*Sparkles*), built for NVIDIA DGX Spark (GB10 / SM121).**
+
+Enntity develops Glitter and contributes inference kernels to [Atlas](https://github.com/Atlas-Inf/atlas). Inkling, SparkQwen and SparkScore also build on work by Thomas Braun, Richard Safier, Azeez Ishaqui and other Atlas contributors. The ATD plugin ports Fish Audio’s turn detection logic. [See contributors and source history](CREDITS.md).
 
 Glitter treats a single unified-memory Spark box as one cohesive neural host rather than N competing inference processes — and via **Sparkles**, it supports any combination of models that fit in memory with **0% performance penalty**, dynamically `dlopen()`-ing support **only** for the architectures you actually load.
 
@@ -316,7 +318,7 @@ An avatar made by hand (voice references loaded with the voice pack, a motion ba
 ## Ecosystem
 
 - **[SparkLive](https://github.com/Enntity/sparklive)** — Open-source real-time voice & 25 fps neural video avatar stack powered by Glitter (WebRTC/WS gateway, real-time Voice-Call Bridge for external bots, Avatar Studio, browser/Python SDKs, and macOS SwiftUI reference app).
-- **[SparkScore](https://github.com/Enntity/sparkscore)** — Typed, calibrated System One decisions (`d3-ultra` 27B NVFP4 with native ViT vision). The product runs on Atlas; Glitter carries the same model as the in-tree `sparkscore` Sparkle.
+- **[SparkScore](https://github.com/Enntity/sparkscore)** — Typed, calibrated System One decisions (`d3-ultra` 27B NVFP4 with native ViT vision). Glitter carries the same model as the in-tree `sparkscore` Sparkle.
 
 ## License
 

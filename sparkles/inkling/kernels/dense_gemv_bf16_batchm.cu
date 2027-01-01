@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas batched GEMV work by Thomas Braun, Azeez Ishaqui and contributors. See CREDITS.md.
 
 // Atlas Dense BF16 batched GEMV (M rows) for SM121 (GB10).
 //
