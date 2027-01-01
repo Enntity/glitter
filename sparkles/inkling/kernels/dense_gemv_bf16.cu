@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// GB10 kernel lineage from Thomas Braun and the Atlas contributors. See CREDITS.md.
 
 // Atlas Dense BF16 GEMV kernel for SM121 (GB10).
 //

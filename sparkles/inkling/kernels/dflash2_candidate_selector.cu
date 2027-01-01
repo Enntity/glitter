@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas DFlash2 selection by Azeez Ishaqui and contributors, with Enntity optimizations. See CREDITS.md.
 #include <cuda_bf16.h>
 
 // DFlash2 on-device bilinear candidate selector — full checkpoint geometry.

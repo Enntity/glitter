@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// AMD path contributions by Azeez Ishaqui in Atlas. See CREDITS.md.
 
 // Inkling 2 routed-expert GEMVs for decode/verify rows, read straight from the
 // checkpoint's stacked expert tensors. Reference: transformers PR #51050

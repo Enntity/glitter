@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// GB10 kernel lineage from Thomas Braun and the Atlas contributors. See CREDITS.md.
 
 // reshape_and_cache_flash — Write K/V tokens to paged KV cache (NHD layout).
 //

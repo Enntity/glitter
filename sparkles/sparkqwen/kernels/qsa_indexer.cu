@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas QSA indexing by Richard Safier, Azeez Ishaqui and contributors, with Enntity extensions. See CREDITS.md.
 //
 // Qwen3.8-Flash-Next QSA indexer — the decode-side selection machinery.
 //

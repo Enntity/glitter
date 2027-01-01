@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas radix selection by Azeez Ishaqui, extracted for wide QSA by Jason McCartney. See CREDITS.md.
 //
 // QSA decode block selection by radix select: the body of
 // `qsa_select_topk_radix` (qsa_indexer.cu) and of the per-row

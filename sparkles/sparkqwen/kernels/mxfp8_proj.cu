@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas MXFP8 projection by Azeez Ishaqui and contributors. See CREDITS.md.
 
 // Native MXFP8 projections for nvidia/Qwen3.8-Flash-Next-FP4-Local.
 //

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Enntity fused decode shares GDN update logic with the Atlas gated delta rule kernel. See CREDITS.md.
 //
 // Qwen3.8-Flash-Next exact fused decode kernels (ATLAS_QWEN4EXP_DECODE_FUSE=1):
 // the GDN mixer's small kernels as one launch, and the EP MoE shared-expert

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Enntity row prefill builds on the Atlas paged attention work. See CREDITS.md.
 
 // Batched paged prefill attention, BF16 KV cache, HDIM 256: 128 query rows a
 // CTA (lever ATLAS_ATTN_ROWS128=1). Same arguments, masks (causal, sliding

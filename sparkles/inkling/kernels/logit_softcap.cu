@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas Gemma logit softcap via the Inkling port. See CREDITS.md.
 
 // Logit softcapping: logits = cap * tanh(logits / cap), in place on BF16 logits.
-// Copied unchanged from gemma-4-26b-a4b/nvfp4/logit_softcap.cu (this repository);
+// Adapted from the Atlas Gemma kernel gemma-4-26b-a4b/nvfp4/logit_softcap.cu.
 // Inkling 2 Mini caps at final_logit_softcapping = 30.
 //
 // Grid: (ceil(N/256), 1, 1)  Block: (256, 1, 1); vectorized uint4 (8 BF16/thread).

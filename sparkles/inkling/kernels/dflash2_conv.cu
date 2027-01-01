@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Atlas DFlash2 convolution work by Azeez Ishaqui and contributors. See CREDITS.md.
 #include <cuda_bf16.h>
 #include "atlas_pdl.cuh"
 
